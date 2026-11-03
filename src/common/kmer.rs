@@ -7,17 +7,13 @@
 //!
 //! Features O(1) rolling canonical k-mer updates and `ntHash` 64-bit rolling hash.
 
-use crate::common::bitseq::{
-    rev_comp_word, ASCII_TO_2BIT, COMPLEMENT_2BIT, TWO_BIT_TO_ASCII,
-};
+use crate::common::bitseq::{rev_comp_word, ASCII_TO_2BIT, COMPLEMENT_2BIT, TWO_BIT_TO_ASCII};
 pub use crate::common::sketch::splitmix64;
 use std::fmt::Debug;
 use std::hash::Hash;
 
 /// Trait for compact integer representations of DNA k-mers.
-pub trait KmerInt:
-    Copy + Clone + Eq + Ord + Hash + Send + Sync + 'static + Debug
-{
+pub trait KmerInt: Copy + Clone + Eq + Ord + Hash + Send + Sync + 'static + Debug {
     /// Maximum k-mer size supported by this integer type.
     const MAX_K: usize;
 
@@ -56,6 +52,57 @@ pub trait KmerInt:
 
     /// Converts or hashes the k-mer to a 64-bit unsigned integer.
     fn to_u64(&self) -> u64;
+
+    /// Leading 16 bits of this k-mer (the most significant 8 bases).
+    ///
+    /// Monotone with `Ord` for a fixed `k`: `a < b` implies `prefix(a) <= prefix(b)`.
+    /// For `k >= 8` this is `(kmer >> (2*k - 16))`. Shorter k-mers are left-aligned
+    /// into the `u16` so the first bases still occupy the high bits.
+    fn prefix16(&self, k: usize) -> u16;
+}
+
+/// Leading 16 bits of a k-mer stored in the low `2*k` bits of `value`.
+#[inline(always)]
+fn prefix16_low_bits(value: u64, k: usize) -> u16 {
+    let bits = 2 * k;
+    if bits <= 16 {
+        if bits == 0 {
+            0
+        } else {
+            (value as u16) << (16 - bits)
+        }
+    } else {
+        (value >> (bits - 16)) as u16
+    }
+}
+
+/// Leading 16 bits of a k-mer stored in the low `2*k` bits of a big-endian 256-bit word.
+///
+/// `words[0]` holds bits `[192, 256)` and `words[3]` holds bits `[0, 64)`.
+#[inline(always)]
+fn prefix16_be_words(words: &[u64; 4], k: usize) -> u16 {
+    let bits = 2 * k;
+    if bits == 0 {
+        return 0;
+    }
+    if bits <= 16 {
+        return (words[3] as u16) << (16 - bits);
+    }
+    let start = bits - 16;
+    debug_assert!(start + 16 <= 256);
+    let word_from_lsb = start / 64;
+    let offset = start % 64;
+    let w_lo = words[3 - word_from_lsb];
+    if offset + 16 <= 64 {
+        ((w_lo >> offset) & 0xFFFF) as u16
+    } else {
+        let low_bits = 64 - offset;
+        let high_bits = 16 - low_bits;
+        let w_hi = words[3 - (word_from_lsb + 1)];
+        let low = w_lo >> offset;
+        let high = w_hi & ((1u64 << high_bits) - 1);
+        (low | (high << low_bits)) as u16
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -91,7 +138,11 @@ impl KmerInt for u64 {
 
     #[inline(always)]
     fn push_base(&self, base: u8, k: usize) -> Self {
-        let mask = if k >= 32 { !0u64 } else { (1u64 << (2 * k)) - 1 };
+        let mask = if k >= 32 {
+            !0u64
+        } else {
+            (1u64 << (2 * k)) - 1
+        };
         ((*self << 2) | ((base & 0b11) as u64)) & mask
     }
 
@@ -104,7 +155,11 @@ impl KmerInt for u64 {
     fn roll_next(fwd: Self, rev: Self, base: u8, k: usize) -> (Self, Self) {
         let b = (base & 0b11) as u64;
         let comp_b = (COMPLEMENT_2BIT[b as usize] as u64) << (2 * (k - 1));
-        let mask = if k >= 32 { !0u64 } else { (1u64 << (2 * k)) - 1 };
+        let mask = if k >= 32 {
+            !0u64
+        } else {
+            (1u64 << (2 * k)) - 1
+        };
 
         let next_fwd = ((fwd << 2) | b) & mask;
         let next_rev = (rev >> 2) | comp_b;
@@ -114,6 +169,12 @@ impl KmerInt for u64 {
     #[inline(always)]
     fn to_u64(&self) -> u64 {
         *self
+    }
+
+    #[inline(always)]
+    fn prefix16(&self, k: usize) -> u16 {
+        debug_assert!(k <= Self::MAX_K);
+        prefix16_low_bits(*self, k)
     }
 }
 
@@ -150,7 +211,11 @@ impl KmerInt for u128 {
 
     #[inline(always)]
     fn push_base(&self, base: u8, k: usize) -> Self {
-        let mask = if k >= 64 { !0u128 } else { (1u128 << (2 * k)) - 1 };
+        let mask = if k >= 64 {
+            !0u128
+        } else {
+            (1u128 << (2 * k)) - 1
+        };
         ((*self << 2) | ((base & 0b11) as u128)) & mask
     }
 
@@ -181,7 +246,11 @@ impl KmerInt for u128 {
     fn roll_next(fwd: Self, rev: Self, base: u8, k: usize) -> (Self, Self) {
         let b = (base & 0b11) as u128;
         let comp_b = (COMPLEMENT_2BIT[b as usize] as u128) << (2 * (k - 1));
-        let mask = if k >= 64 { !0u128 } else { (1u128 << (2 * k)) - 1 };
+        let mask = if k >= 64 {
+            !0u128
+        } else {
+            (1u128 << (2 * k)) - 1
+        };
 
         let next_fwd = ((fwd << 2) | b) & mask;
         let next_rev = (rev >> 2) | comp_b;
@@ -191,6 +260,21 @@ impl KmerInt for u128 {
     #[inline(always)]
     fn to_u64(&self) -> u64 {
         (*self as u64) ^ ((*self >> 64) as u64)
+    }
+
+    #[inline(always)]
+    fn prefix16(&self, k: usize) -> u16 {
+        debug_assert!(k <= Self::MAX_K);
+        let bits = 2 * k;
+        if bits <= 16 {
+            if bits == 0 {
+                0
+            } else {
+                (*self as u16) << (16 - bits)
+            }
+        } else {
+            (*self >> (bits - 16)) as u16
+        }
     }
 }
 
@@ -331,6 +415,12 @@ impl KmerInt for [u64; 4] {
     #[inline(always)]
     fn to_u64(&self) -> u64 {
         self[0] ^ self[1] ^ self[2] ^ self[3]
+    }
+
+    #[inline(always)]
+    fn prefix16(&self, k: usize) -> u16 {
+        debug_assert!(k <= Self::MAX_K);
+        prefix16_be_words(self, k)
     }
 }
 
@@ -628,7 +718,9 @@ mod tests {
         let alphabet = [b'A', b'C', b'G', b'T'];
         let mut rng: u64 = 0xCAFE_BABE_DEAD_BEEF;
         let mut rand_base = || {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             alphabet[(rng % 4) as usize]
         };
 
