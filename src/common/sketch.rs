@@ -119,6 +119,15 @@ impl HyperLogLog {
 // ----------------------------------------------------------------------------
 
 const CMS_ROWS: usize = 4;
+
+/// Stage-3 Count-Min Sketch floor: 2^25 counters per row.
+///
+/// Four rows of 4-bit counters pack into `2 * width` bytes, so this width is
+/// exactly 64 MiB = 67_108_864 bytes. The previous floor (2^21, 4 MiB) is what
+/// saturated over the CS-SE01 library.
+pub const STAGE3_CMS_MIN_WIDTH: usize = 1 << 25;
+/// Byte size of [`STAGE3_CMS_MIN_WIDTH`] (64 MiB).
+pub const STAGE3_CMS_MIN_BYTES: usize = 67_108_864;
 const CMS_SEEDS: [u64; 4] = [
     0x243f6a8885a308d3,
     0x13198a2e03707344,
@@ -162,9 +171,13 @@ impl CountMinSketch {
     }
 
     /// Computes the CMS row width (in counters) for a given genome size in bp.
+    ///
+    /// The floor is `STAGE3_CMS_MIN_WIDTH` (2^25 counters per row). With 4 rows
+    /// of 4-bit counters that is 64 MiB = 67_108_864 bytes, so a collapsed
+    /// genome-size estimate can no longer shrink Stage 3 to the old 4 MiB floor.
     pub fn width_for_genome_size(est_genome_size: u64) -> usize {
         let target = (est_genome_size * 16).next_power_of_two() as usize;
-        target.clamp(1 << 21, 1 << 27)
+        target.clamp(STAGE3_CMS_MIN_WIDTH, 1 << 27)
     }
 
     /// Computes the total CMS table size in bytes for a given genome size in bp.
@@ -179,7 +192,7 @@ impl CountMinSketch {
     }
 
     /// Dynamically sizes CountMinSketch according to estimated genome size in bp.
-    /// Allocates between 4 MB (width 1<<21) for small/test genomes and 256 MB (width 1<<27) for full genomes.
+    /// Allocates between 64 MiB (width 1<<25) and 256 MiB (width 1<<27).
     pub fn for_genome_size(est_genome_size: u64) -> Self {
         let width = Self::width_for_genome_size(est_genome_size);
         Self::new(width)
@@ -404,5 +417,29 @@ mod tests {
                 est
             );
         }
+    }
+
+    #[test]
+    fn test_stage3_cms_floor_is_64_mib() {
+        // 15,998 bp is the CS-SE01 collapse. The old floor was width 2^21 (4 MiB).
+        let width = CountMinSketch::width_for_genome_size(15_998);
+        let bytes = CountMinSketch::allocated_bytes_for_genome_size(15_998);
+        assert!(width >= STAGE3_CMS_MIN_WIDTH);
+        assert_eq!(width, 1 << 25);
+        assert_eq!(STAGE3_CMS_MIN_BYTES, 67_108_864);
+        assert_eq!(bytes, STAGE3_CMS_MIN_BYTES);
+        assert_eq!(bytes, 64 * 1024 * 1024);
+        // Four rows of 4-bit counters: bytes = 2 * width.
+        assert_eq!(bytes, 2 * width);
+
+        assert_eq!(CountMinSketch::width_for_genome_size(500_000), 1 << 25);
+        assert_eq!(
+            CountMinSketch::allocated_bytes_for_genome_size(500_000),
+            67_108_864
+        );
+        // Cap stays 256 MiB (width 2^27).
+        assert_eq!(CountMinSketch::width_for_genome_size(50_000_000), 1 << 27);
+        let cap_bytes = CountMinSketch::allocated_bytes_for_genome_size(50_000_000);
+        assert_eq!(cap_bytes, 256 * 1024 * 1024);
     }
 }

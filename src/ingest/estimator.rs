@@ -29,6 +29,23 @@ impl std::fmt::Display for EstimatorConfidence {
     }
 }
 
+/// Smallest bacterial genome accepted as a trusted size prior.
+/// *Mycoplasma genitalium* is about 580 kb; 500 kb leaves a little headroom.
+pub const MIN_BACTERIAL_GENOME_BP: u64 = 500_000;
+/// Largest bacterial genome accepted as a trusted size prior.
+pub const MAX_BACTERIAL_GENOME_BP: u64 = 15_000_000;
+/// Implied coverage above this means the raw estimate collapsed (CS-SE01 was ~62,881×).
+const ESTIMATOR_GUARD_COVERAGE_CEILING: f64 = 1500.0;
+
+/// Result of the bacterial plausibility clamp and the 1500× coverage guard.
+struct EstimatorGuardOutcome {
+    raw_genome_size: u64,
+    genome_size: u64,
+    estimated_cov: f64,
+    subsample_factor: f64,
+    guard_triggered: bool,
+}
+
 /// Statistics from exact streaming FASTQ parsing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExactCountStats {
@@ -80,6 +97,11 @@ pub struct GenomeEstimate {
     pub u_ge_2: u64,
     /// Average k-mer depth across solid k-mers in the sample window
     pub sample_kmer_depth: f64,
+    /// Poisson genome-size estimate before the bacterial clamp / coverage guard.
+    pub raw_genome_size: u64,
+    /// `ESTIMATOR_GUARD_TRIGGERED`: `total_bases / raw_genome_size` exceeded 1500×.
+    /// Subsampling is refused and `genome_size` is a `total_bases / 100` fallback.
+    pub guard_triggered: bool,
 }
 
 /// Extracts read identifier prefix for paired-end synchronization checks.
@@ -282,6 +304,93 @@ pub fn count_fastx_exact<P: AsRef<Path>>(
     })
 }
 
+/// Early-stop predicate for the genome-size sample.
+///
+/// A repeat-only prefix (rRNA, transposons) can reach λ_s ≥ 15 after a few
+/// thousand pairs because those k-mers have a high copy number while `u_solid`
+/// is still tiny. CS-SE01 stopped there and froze the estimate at 15,998 bp.
+/// Breaking is allowed only after a real slice of the library has been seen
+/// and the solid cardinality is too large to be repeats alone. Libraries with
+/// fewer than 30,000 pairs are always read up to `sample_target`.
+pub(crate) fn should_stop_estimator_sampling(
+    total_pairs: usize,
+    pair_count: usize,
+    m_sample: u64,
+    u_solid: u64,
+    lambda_s: f64,
+) -> bool {
+    if total_pairs < 30_000 {
+        return false;
+    }
+    if pair_count < 5_000 || pair_count % 2_000 != 0 {
+        return false;
+    }
+    if lambda_s < 15.0 {
+        return false;
+    }
+    let sampled_enough = pair_count >= 30_000 || m_sample >= 9_000_000;
+    sampled_enough && u_solid >= 200_000
+}
+
+/// Clamp a raw Poisson genome size into the bacterial window, or refuse it.
+///
+/// When `total_bases / raw_genome_size > 1500`, the estimate is marked
+/// `ESTIMATOR_GUARD_TRIGGERED`. The reported size becomes
+/// `(total_bases / 100)` clamped to `[500 kb, 15 Mb]`, and the subsampling
+/// factor is forced to 1.0. Clamping the collapsed value and then subsampling
+/// against it would keep only a few-fold coverage of the true genome.
+fn apply_estimator_guard(
+    raw_genome_size: u64,
+    total_bases: u64,
+    target_cov: f64,
+) -> EstimatorGuardOutcome {
+    let implied_cov = if raw_genome_size == 0 {
+        f64::INFINITY
+    } else {
+        total_bases as f64 / raw_genome_size as f64
+    };
+
+    if implied_cov > ESTIMATOR_GUARD_COVERAGE_CEILING {
+        let genome_size =
+            (total_bases / 100).clamp(MIN_BACTERIAL_GENOME_BP, MAX_BACTERIAL_GENOME_BP);
+        let estimated_cov = total_bases as f64 / genome_size as f64;
+        return EstimatorGuardOutcome {
+            raw_genome_size,
+            genome_size,
+            estimated_cov,
+            subsample_factor: 1.0,
+            guard_triggered: true,
+        };
+    }
+
+    let genome_size = raw_genome_size.clamp(MIN_BACTERIAL_GENOME_BP, MAX_BACTERIAL_GENOME_BP);
+    let estimated_cov = total_bases as f64 / genome_size as f64;
+    let subsample_factor = if target_cov > 0.0 && estimated_cov > 1.5 * target_cov {
+        (target_cov / estimated_cov).clamp(0.01, 1.0)
+    } else {
+        1.0
+    };
+    EstimatorGuardOutcome {
+        raw_genome_size,
+        genome_size,
+        estimated_cov,
+        subsample_factor,
+        guard_triggered: false,
+    }
+}
+
+/// `High` is not a legal confidence while the coverage guard has fired.
+fn confidence_after_guard(
+    guard_triggered: bool,
+    provisional: EstimatorConfidence,
+) -> EstimatorConfidence {
+    if guard_triggered {
+        EstimatorConfidence::Unreliable
+    } else {
+        provisional
+    }
+}
+
 /// Estimates genome size and coverage by streaming initial read pairs and utilizing exact counting.
 pub fn estimate_genome<P: AsRef<Path>>(
     r1_path: P,
@@ -360,16 +469,24 @@ pub fn estimate_genome<P: AsRef<Path>>(
                     }
                 }
 
-                // Adaptive sampling: if solid k-mer sample depth lambda_s >= 15.0,
-                // the sample has reached sufficient Poisson saturation (>99.99% of genome is solid c>=2)
-                // Stop sampling early to avoid accumulating recurrent sequencing errors into c>=2.
+                // Adaptive sampling. λ_s >= 15 used to stop the sample, but a
+                // repeat-only prefix reaches that depth while u_solid is still
+                // the repeat copy set (CS-SE01 froze at 15,998 bp). Break only
+                // when the library is large enough and the solid cardinality
+                // cannot be explained by repeats alone.
                 if pair_count >= 5_000 && pair_count % 2_000 == 0 {
                     let u1 = hll_total.estimate().round() as u64;
                     let u2 = hll_solid.estimate().round() as u64;
                     let e1 = u1.saturating_sub(u2);
                     let m_tr = m_sample.saturating_sub(e1);
                     let lam = if u2 > 0 { m_tr as f64 / u2 as f64 } else { 0.0 };
-                    if lam >= 15.0 {
+                    if should_stop_estimator_sampling(
+                        count_stats.exact_read_pairs,
+                        pair_count,
+                        m_sample,
+                        u2,
+                        lam,
+                    ) {
                         break;
                     }
                 }
@@ -387,55 +504,63 @@ pub fn estimate_genome<P: AsRef<Path>>(
     let u_ge_2 = hll_solid.estimate().round() as u64;
     let e_1 = u_ge_1.saturating_sub(u_ge_2);
     let m_true = m_sample.saturating_sub(e_1);
-    let lambda_s = if u_ge_2 > 0 { m_true as f64 / u_ge_2 as f64 } else { 0.0 };
+    let lambda_s = if u_ge_2 > 0 {
+        m_true as f64 / u_ge_2 as f64
+    } else {
+        0.0
+    };
 
     // Zero/one-truncated Poisson correction:
     // P(X >= 2) = 1 - (1 + lambda_s) * exp(-lambda_s)
+    // The biological estimate is kept unfloored. The old 10 kb floor hid
+    // sub-10 kb collapses from the coverage guard.
     let p_ge_2 = 1.0 - (1.0 + lambda_s) * (-lambda_s).exp();
-    let mut est_g = if p_ge_2 > 0.05 {
+    let raw_g = if u_ge_2 == 0 {
+        0
+    } else if p_ge_2 > 0.05 {
         (u_ge_2 as f64 / p_ge_2).round() as u64
     } else {
-        u_ge_2.max(10_000)
+        u_ge_2
     };
-    if est_g < 10_000 {
-        est_g = 10_000;
-    }
+    let guarded = apply_estimator_guard(raw_g, count_stats.total_bases, target_cov);
 
-    // Full library estimated sequencing coverage
-    let estimated_cov = count_stats.total_bases as f64 / (est_g as f64);
-    let d_k = estimated_cov * ((count_stats.mean_read_len - k as f64 + 1.0) / count_stats.mean_read_len);
-    let solid_ratio = if u_ge_1 > 0 { u_ge_2 as f64 / u_ge_1 as f64 } else { 0.0 };
+    // Coverage and confidence are computed from the guarded size. A collapsed
+    // raw estimate must not remain High, or the CLI would subsample against it.
+    let estimated_cov = guarded.estimated_cov;
+    let d_k =
+        estimated_cov * ((count_stats.mean_read_len - k as f64 + 1.0) / count_stats.mean_read_len);
+    let solid_ratio = if u_ge_1 > 0 {
+        u_ge_2 as f64 / u_ge_1 as f64
+    } else {
+        0.0
+    };
 
-    // Confidence state machine
-    let confidence = if d_k < 5.0 || solid_ratio < 0.05 || u_ge_2 < 1_000 {
+    let provisional = if d_k < 5.0 || solid_ratio < 0.05 || u_ge_2 < 1_000 {
         EstimatorConfidence::Unreliable
     } else if d_k < 20.0 || solid_ratio < 0.15 {
         EstimatorConfidence::LowCoverageWarning
     } else {
         EstimatorConfidence::High
     };
-
-    let subsample_factor = if target_cov > 0.0 && estimated_cov > 1.5 * target_cov {
-        (target_cov / estimated_cov).clamp(0.01, 1.0)
-    } else {
-        1.0
-    };
+    let confidence = confidence_after_guard(guarded.guard_triggered, provisional);
 
     let kmers = compute_dynamic_kmers(count_stats.median_read_len, None);
 
     Ok(GenomeEstimate {
-        genome_size: est_g,
+        genome_size: guarded.genome_size,
         exact_read_pairs: count_stats.exact_read_pairs,
         total_bases: count_stats.total_bases,
         median_read_len: count_stats.median_read_len,
         max_read_len: count_stats.max_read_len,
         estimated_cov,
-        subsample_factor,
+        subsample_factor: guarded.subsample_factor,
         kmers,
         confidence,
         u_ge_1,
         u_ge_2,
         sample_kmer_depth: lambda_s,
+        raw_genome_size: guarded.raw_genome_size,
+        guard_triggered: guarded.guard_triggered,
     })
 }
 
@@ -543,5 +668,273 @@ mod tests {
         for &k in &kmers {
             assert_eq!(k % 2, 1);
         }
+    }
+
+    #[test]
+    fn test_early_stop_requires_depth_sample_and_solid_cardinality() {
+        // CS-SE01 shape: λ_s is already huge at 6,000 pairs, but u_solid is
+        // only the repeat set. Stopping here froze the estimate at 15,998 bp.
+        assert!(!should_stop_estimator_sampling(
+            3_000_000, 6_000, 1_500_000, 15_998, 93.0
+        ));
+        // Same collapse later in the file still must not stop.
+        assert!(!should_stop_estimator_sampling(
+            3_000_000, 30_000, 9_000_000, 15_998, 93.0
+        ));
+        // Solid cardinality one below the repeat floor.
+        assert!(!should_stop_estimator_sampling(
+            200_000, 32_000, 10_000_000, 199_999, 16.0
+        ));
+        // Depth not yet saturated.
+        assert!(!should_stop_estimator_sampling(
+            200_000, 32_000, 10_000_000, 4_000_000, 14.9
+        ));
+        // Off the 2,000-pair cadence.
+        assert!(!should_stop_estimator_sampling(
+            200_000, 31_000, 10_000_000, 4_000_000, 16.0
+        ));
+        // Small libraries are read through sample_target. No premature break.
+        assert!(!should_stop_estimator_sampling(
+            29_999, 20_000, 20_000_000, 5_000_000, 40.0
+        ));
+        // Healthy large library: enough pairs, enough solid k-mers, λ_s >= 15.
+        assert!(should_stop_estimator_sampling(
+            200_000, 32_000, 10_000_000, 200_000, 16.0
+        ));
+        // pair_count can be under 30,000 when the base budget is already met.
+        assert!(should_stop_estimator_sampling(
+            80_000, 10_000, 9_000_000, 250_000, 20.0
+        ));
+        assert!(!should_stop_estimator_sampling(
+            80_000, 10_000, 8_999_999, 250_000, 20.0
+        ));
+    }
+
+    #[test]
+    fn test_clamp_window_and_guard_refuses_subsample() {
+        let healthy = apply_estimator_guard(4_898_381, 4_898_381 * 205, 120.0);
+        assert!(!healthy.guard_triggered);
+        assert_eq!(healthy.genome_size, 4_898_381);
+        assert!(healthy.genome_size >= MIN_BACTERIAL_GENOME_BP);
+        assert!(healthy.genome_size <= MAX_BACTERIAL_GENOME_BP);
+        let healthy_cov = (4_898_381u64 * 205) as f64 / 4_898_381.0;
+        assert!(healthy_cov > 1.5 * 120.0);
+        let expected_factor = 120.0 / healthy_cov;
+        assert!((healthy.subsample_factor - expected_factor).abs() < 1e-9);
+
+        let low = apply_estimator_guard(100_000, 10_000_000, 120.0);
+        assert!(
+            !low.guard_triggered,
+            "100x on a 100 kb raw estimate is not a collapse"
+        );
+        assert_eq!(low.genome_size, MIN_BACTERIAL_GENOME_BP);
+        assert_eq!(low.subsample_factor, 1.0);
+
+        let high = apply_estimator_guard(20_000_000, 2_000_000_000, 120.0);
+        assert!(!high.guard_triggered);
+        assert_eq!(high.genome_size, MAX_BACTERIAL_GENOME_BP);
+
+        // CS-SE01: clamping 15,998 bp up to 500 kb and then subsampling would
+        // keep ~0.06 of a 1.006 Gbp library. The guard must refuse that.
+        let total = 1_006_000_000u64;
+        let collapsed = apply_estimator_guard(15_998, total, 120.0);
+        assert!(collapsed.guard_triggered);
+        assert_eq!(collapsed.raw_genome_size, 15_998);
+        assert_eq!(
+            collapsed.genome_size,
+            (total / 100).clamp(MIN_BACTERIAL_GENOME_BP, MAX_BACTERIAL_GENOME_BP)
+        );
+        assert_eq!(collapsed.genome_size, 10_060_000);
+        assert_eq!(collapsed.subsample_factor, 1.0);
+        assert_eq!(
+            confidence_after_guard(true, EstimatorConfidence::High),
+            EstimatorConfidence::Unreliable
+        );
+        let naive_g = 15_998u64.clamp(MIN_BACTERIAL_GENOME_BP, MAX_BACTERIAL_GENOME_BP);
+        let naive_cov = total as f64 / naive_g as f64;
+        let naive_factor = (120.0 / naive_cov).clamp(0.01, 1.0);
+        assert!(
+            naive_factor < 0.1,
+            "clamp-and-subsample counterexample should be destructive, got {naive_factor}"
+        );
+        assert_ne!(collapsed.subsample_factor, naive_factor);
+
+        let edges = apply_estimator_guard(MIN_BACTERIAL_GENOME_BP, 50_000_000, 120.0);
+        assert!(!edges.guard_triggered);
+        assert_eq!(edges.genome_size, MIN_BACTERIAL_GENOME_BP);
+        let edges_hi = apply_estimator_guard(MAX_BACTERIAL_GENOME_BP, 1_000_000_000, 120.0);
+        assert!(!edges_hi.guard_triggered);
+        assert_eq!(edges_hi.genome_size, MAX_BACTERIAL_GENOME_BP);
+    }
+
+    fn write_pair(f1: &mut impl Write, f2: &mut impl Write, idx: usize, r1: &[u8], r2: &[u8]) {
+        writeln!(
+            f1,
+            "@pair_{idx}/1\n{}\n+\n{}",
+            std::str::from_utf8(r1).unwrap(),
+            "I".repeat(r1.len())
+        )
+        .unwrap();
+        writeln!(
+            f2,
+            "@pair_{idx}/2\n{}\n+\n{}",
+            std::str::from_utf8(r2).unwrap(),
+            "I".repeat(r2.len())
+        )
+        .unwrap();
+    }
+
+    fn random_genome(len: usize, seed: u64) -> Vec<u8> {
+        const ALPHA: [u8; 4] = *b"ACGT";
+        let mut genome = vec![0u8; len];
+        let mut state = seed;
+        for base in &mut genome {
+            state = splitmix64(state);
+            *base = ALPHA[(state & 3) as usize];
+        }
+        genome
+    }
+
+    #[test]
+    fn test_normal_estimation_on_simulated_reads() {
+        let genome_len = 700_000usize;
+        let read_len = 150usize;
+        // 8× keeps solid depth above the unreliable cutoff (D_k >= 5) without
+        // approaching the 1500× guard.
+        let n_pairs = genome_len * 8 / (read_len * 2);
+        let genome = random_genome(genome_len, 0xA11C_E5u64);
+        let mut f1 = NamedTempFile::new().unwrap();
+        let mut f2 = NamedTempFile::new().unwrap();
+        let mut rng = 0x5151_0001u64;
+        for i in 0..n_pairs {
+            rng = splitmix64(rng);
+            let start = (rng as usize) % (genome_len - read_len);
+            let r1 = &genome[start..start + read_len];
+            rng = splitmix64(rng);
+            let start2 = (rng as usize) % (genome_len - read_len);
+            let r2 =
+                crate::common::bitseq::reverse_complement_ascii(&genome[start2..start2 + read_len]);
+            write_pair(f1.as_file_mut(), f2.as_file_mut(), i, r1, &r2);
+        }
+        f1.flush().unwrap();
+        f2.flush().unwrap();
+
+        let est = estimate_genome(f1.path(), f2.path(), 250_000, 120.0).unwrap();
+        assert!(
+            !est.guard_triggered,
+            "diverse 8x library must not trip the guard"
+        );
+        assert!(est.genome_size >= MIN_BACTERIAL_GENOME_BP);
+        assert!(est.genome_size <= MAX_BACTERIAL_GENOME_BP);
+        assert_eq!(
+            est.genome_size,
+            est.raw_genome_size
+                .clamp(MIN_BACTERIAL_GENOME_BP, MAX_BACTERIAL_GENOME_BP)
+        );
+        let lo = (genome_len as f64 * 0.70) as u64;
+        let hi = (genome_len as f64 * 1.35) as u64;
+        assert!(
+            est.raw_genome_size >= lo && est.raw_genome_size <= hi,
+            "raw genome size {} outside [{lo}, {hi}] for a {genome_len} bp simulation",
+            est.raw_genome_size
+        );
+        assert_ne!(est.confidence, EstimatorConfidence::Unreliable);
+    }
+
+    #[test]
+    fn test_repeat_collapse_triggers_guard_and_refuses_subsample() {
+        let mut motif = Vec::new();
+        while motif.len() < 150 {
+            motif.extend_from_slice(b"ACGT");
+        }
+        motif.truncate(150);
+        let rc = crate::common::bitseq::reverse_complement_ascii(&motif);
+        let n_pairs = 4_000usize;
+        let mut f1 = NamedTempFile::new().unwrap();
+        let mut f2 = NamedTempFile::new().unwrap();
+        for i in 0..n_pairs {
+            write_pair(f1.as_file_mut(), f2.as_file_mut(), i, &motif, &rc);
+        }
+        f1.flush().unwrap();
+        f2.flush().unwrap();
+
+        // target_cov = 1 makes a clamp-and-subsample implementation return a
+        // factor below 1. The guard must still refuse and keep every pair.
+        let est = estimate_genome(f1.path(), f2.path(), 250_000, 1.0).unwrap();
+        assert!(
+            est.guard_triggered,
+            "repeat-only sample must trip ESTIMATOR_GUARD_TRIGGERED"
+        );
+        assert!(est.raw_genome_size < 50_000, "raw={}", est.raw_genome_size);
+        assert_eq!(est.subsample_factor, 1.0);
+        assert_eq!(est.confidence, EstimatorConfidence::Unreliable);
+        assert_ne!(est.confidence, EstimatorConfidence::High);
+        assert_eq!(
+            est.genome_size,
+            (est.total_bases / 100).clamp(MIN_BACTERIAL_GENOME_BP, MAX_BACTERIAL_GENOME_BP)
+        );
+        assert!(est.genome_size >= MIN_BACTERIAL_GENOME_BP);
+        assert!(est.genome_size <= MAX_BACTERIAL_GENOME_BP);
+        let implied = est.total_bases as f64 / est.raw_genome_size.max(1) as f64;
+        assert!(
+            implied > 1500.0,
+            "implied coverage {implied} should exceed the guard"
+        );
+    }
+
+    #[test]
+    fn test_repeat_prefix_does_not_freeze_the_estimate() {
+        let mut motif = Vec::new();
+        while motif.len() < 150 {
+            motif.extend_from_slice(b"ACGT");
+        }
+        motif.truncate(150);
+        let rc = crate::common::bitseq::reverse_complement_ascii(&motif);
+
+        let genome_len = 180_000usize;
+        let read_len = 150usize;
+        let unique_pairs = genome_len * 8 / (read_len * 2);
+        let repeat_pairs = 6_000usize;
+        assert!(repeat_pairs + unique_pairs < 30_000);
+
+        let genome = random_genome(genome_len, 0xB10_u64);
+        let mut f1 = NamedTempFile::new().unwrap();
+        let mut f2 = NamedTempFile::new().unwrap();
+        for i in 0..repeat_pairs {
+            write_pair(f1.as_file_mut(), f2.as_file_mut(), i, &motif, &rc);
+        }
+        let mut rng = 0xC0FFEE_u64;
+        for j in 0..unique_pairs {
+            rng = splitmix64(rng);
+            let start = (rng as usize) % (genome_len - read_len);
+            let r1 = &genome[start..start + read_len];
+            rng = splitmix64(rng);
+            let start2 = (rng as usize) % (genome_len - read_len);
+            let r2 =
+                crate::common::bitseq::reverse_complement_ascii(&genome[start2..start2 + read_len]);
+            write_pair(
+                f1.as_file_mut(),
+                f2.as_file_mut(),
+                repeat_pairs + j,
+                r1,
+                &r2,
+            );
+        }
+        f1.flush().unwrap();
+        f2.flush().unwrap();
+
+        let est = estimate_genome(f1.path(), f2.path(), 250_000, 120.0).unwrap();
+        assert!(
+            !est.guard_triggered,
+            "reading past the repeat prefix should see the unique sequence, raw={}",
+            est.raw_genome_size
+        );
+        assert!(
+            est.raw_genome_size > 100_000,
+            "early-stop on the repeat prefix would leave raw near 0, got {}",
+            est.raw_genome_size
+        );
+        assert!(est.genome_size >= MIN_BACTERIAL_GENOME_BP);
+        assert!(est.genome_size <= MAX_BACTERIAL_GENOME_BP);
     }
 }

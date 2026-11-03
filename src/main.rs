@@ -63,6 +63,15 @@ fn main() -> Result<()> {
     info!("[Stage 1/6] Estimating genome size and coverage from reads...");
     let t_s1 = Instant::now();
     let estimate = estimate_genome(&args.r1, &args.r2, 250_000, args.depth)?;
+    if estimate.guard_triggered {
+        warn!(
+            "[ESTIMATOR_GUARD_TRIGGERED] raw_genome_size={} bp implies coverage above 1500x on {} sequenced bases. Refusing to subsample. Fallback genome size={} bp (total_bases/100 clamped to [500000, 15000000]). Confidence={}.",
+            estimate.raw_genome_size,
+            estimate.total_bases,
+            estimate.genome_size,
+            estimate.confidence
+        );
+    }
 
     // B2-C1b-3B Decoupled Subsampling Policy:
     // 1) --no-subsample has highest priority -> 100% data retention.
@@ -185,6 +194,15 @@ fn main() -> Result<()> {
     info!("  median_read_len: {} bp", estimate.median_read_len);
     info!("  max_read_len: {} bp", estimate.max_read_len);
     info!("  estimated_genome_size: {} bp", estimate.genome_size);
+    info!("  raw_genome_size: {} bp", estimate.raw_genome_size);
+    info!(
+        "  estimator_guard: {}",
+        if estimate.guard_triggered {
+            "ESTIMATOR_GUARD_TRIGGERED"
+        } else {
+            "PASS"
+        }
+    );
     info!("  estimated_coverage: {:.1}x", estimate.estimated_cov);
     info!("  estimator_confidence: {}", estimate.confidence);
     info!("  solid_unique_kmers_u2: {}", estimate.u_ge_2);
@@ -252,6 +270,9 @@ fn main() -> Result<()> {
     } else {
         "ESTIMATOR_HLL"
     };
+    // width_for_genome_size floors at 2^25 counters/row (64 MiB = 67_108_864 bytes).
+    // build_cdbg_ext allocates through the same function, so the logged width
+    // and the Stage 3 sketch cannot diverge.
     let k1_cms_width = fastbact::common::sketch::CountMinSketch::width_for_genome_size(effective_g);
     let k1_cms_bytes = fastbact::common::sketch::CountMinSketch::allocated_bytes_for_genome_size(effective_g);
     info!(
