@@ -6,7 +6,7 @@ use crate::common::sketch::CountMinSketch;
 use crate::diag::inspect_graph;
 use crate::graph::build::build_cdbg_with_contigs_ext;
 use crate::graph::cdbg::{CdbgGraph, DirUnitigId, GraphEdge, UnitigNode};
-use crate::graph::simplify::simplify_graph;
+use crate::graph::simplify::{simplify_graph, simplify_graph_with, SimplifyParams};
 
 /// Detailed telemetry result for a local multi-k upgrade attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,20 +26,28 @@ pub struct MultiKUpgradeResult {
 /// Upgrades an existing cDBG graph from k1 to k2 (where k2 > k1, e.g. 31 -> 79).
 ///
 /// Uses documented fallback if no explicit genome size is passed.
-pub fn upgrade_multik<K2: KmerInt>(
-    prev_graph: &mut CdbgGraph,
-    bank: &ReadBank,
-    k2: usize,
-) {
-    upgrade_multik_ext::<K2>(prev_graph, bank, k2, None);
+pub fn upgrade_multik<K2: KmerInt>(prev_graph: &mut CdbgGraph, bank: &ReadBank, k2: usize) {
+    upgrade_multik_ext::<K2>(prev_graph, bank, k2, None, None);
+}
+
+/// Apply the caller's simplification policy, or the legacy wrapper when unset.
+fn simplify_upgraded_graph(graph: &mut CdbgGraph, params: Option<&SimplifyParams>) {
+    if let Some(params) = params {
+        simplify_graph_with(graph, params);
+    } else {
+        simplify_graph(graph);
+    }
 }
 
 /// Upgrades an existing cDBG graph from k1 to k2 with explicit genome size propagation.
+///
+/// `simplify_params` is applied to the rebuilt graph. `None` keeps `simplify_graph`.
 pub fn upgrade_multik_ext<K2: KmerInt>(
     prev_graph: &mut CdbgGraph,
     bank: &ReadBank,
     k2: usize,
     genome_size: Option<u64>,
+    simplify_params: Option<&SimplifyParams>,
 ) -> MultiKUpgradeResult {
     let (u_before, e_before, _, _) = inspect_graph(prev_graph);
     if k2 <= prev_graph.k {
@@ -98,13 +106,17 @@ pub fn upgrade_multik_ext<K2: KmerInt>(
     let (est_g, source) = if let Some(g) = genome_size {
         (g.max(50_000), "EXPLICIT_PASSED")
     } else {
-        ((bank.total_bases() as u64 / 60).max(50_000), "FALLBACK_READ_BASES_DIV_60")
+        (
+            (bank.total_bases() as u64 / 60).max(50_000),
+            "FALLBACK_READ_BASES_DIV_60",
+        )
     };
     let cms_width = CountMinSketch::width_for_genome_size(est_g);
     let cms_allocated_bytes = CountMinSketch::allocated_bytes_for_genome_size(est_g);
 
-    let mut new_graph = build_cdbg_with_contigs_ext::<K2>(&active_bank, &prior_contigs, k2, Some(4), Some(est_g));
-    simplify_graph(&mut new_graph);
+    let mut new_graph =
+        build_cdbg_with_contigs_ext::<K2>(&active_bank, &prior_contigs, k2, Some(4), Some(est_g));
+    simplify_upgraded_graph(&mut new_graph, simplify_params);
 
     // 4. Preserve isolated circular plasmids from prev_graph if not present in new_graph
     for old_node in &prev_graph.nodes {
@@ -112,14 +124,17 @@ pub fn upgrade_multik_ext<K2: KmerInt>(
             let old_seq = prev_graph.get_unitig_seq(old_node.id);
             // Check if this circular plasmid already exists in new_graph (within k2 bp length tolerance)
             let exists_in_new = new_graph.nodes.iter().any(|n| {
-                !n.is_deleted && n.is_circular && ((n.seq_len as i64 - old_seq.len() as i64).abs() <= (k2 as i64 + 10))
+                !n.is_deleted
+                    && n.is_circular
+                    && ((n.seq_len as i64 - old_seq.len() as i64).abs() <= (k2 as i64 + 10))
             });
 
             if !exists_in_new {
                 // Transfer circular node to new_graph
                 let seq_id = new_graph.arena.push_seq(&old_seq);
                 let node_id = new_graph.nodes.len() as u32;
-                let mut node = UnitigNode::new(node_id, seq_id, old_seq.len() as u32, old_node.kmer_cov);
+                let mut node =
+                    UnitigNode::new(node_id, seq_id, old_seq.len() as u32, old_node.kmer_cov);
                 node.is_circular = true;
                 let self_dir = DirUnitigId::new(node_id, false);
                 node.add_edge(false, GraphEdge::new(self_dir, (k2 - 1) as u8, 10));
@@ -128,7 +143,7 @@ pub fn upgrade_multik_ext<K2: KmerInt>(
         }
     }
 
-    simplify_graph(&mut new_graph);
+    simplify_upgraded_graph(&mut new_graph, simplify_params);
     let (u_after, e_after, _, _) = inspect_graph(&new_graph);
     *prev_graph = new_graph;
 
@@ -147,10 +162,13 @@ pub fn upgrade_multik_ext<K2: KmerInt>(
 }
 
 /// Upgrades an existing cDBG graph from k1 to k2 using the legacy Var 1 capacity sizing (prior contigs length sum).
+///
+/// `simplify_params` is applied to the rebuilt graph. `None` keeps `simplify_graph`.
 pub fn upgrade_multik_legacy<K2: KmerInt>(
     prev_graph: &mut CdbgGraph,
     bank: &ReadBank,
     k2: usize,
+    simplify_params: Option<&SimplifyParams>,
 ) -> MultiKUpgradeResult {
     let (u_before, e_before, _, _) = inspect_graph(prev_graph);
     if k2 <= prev_graph.k {
@@ -204,27 +222,40 @@ pub fn upgrade_multik_legacy<K2: KmerInt>(
 
     // Legacy formula from Var 1 / dac6a57: sum of prior contigs lengths
     let legacy_est_g = if !prior_contigs.is_empty() {
-        prior_contigs.iter().map(|c| c.len() as u64).sum::<u64>().max(50_000)
+        prior_contigs
+            .iter()
+            .map(|c| c.len() as u64)
+            .sum::<u64>()
+            .max(50_000)
     } else {
         (bank.total_bases() as u64 / 60).max(50_000)
     };
     let cms_width = CountMinSketch::width_for_genome_size(legacy_est_g);
     let cms_allocated_bytes = CountMinSketch::allocated_bytes_for_genome_size(legacy_est_g);
 
-    let mut new_graph = build_cdbg_with_contigs_ext::<K2>(&active_bank, &prior_contigs, k2, Some(4), Some(legacy_est_g));
-    simplify_graph(&mut new_graph);
+    let mut new_graph = build_cdbg_with_contigs_ext::<K2>(
+        &active_bank,
+        &prior_contigs,
+        k2,
+        Some(4),
+        Some(legacy_est_g),
+    );
+    simplify_upgraded_graph(&mut new_graph, simplify_params);
 
     for old_node in &prev_graph.nodes {
         if !old_node.is_deleted && old_node.is_circular {
             let old_seq = prev_graph.get_unitig_seq(old_node.id);
             let exists_in_new = new_graph.nodes.iter().any(|n| {
-                !n.is_deleted && n.is_circular && ((n.seq_len as i64 - old_seq.len() as i64).abs() <= (k2 as i64 + 10))
+                !n.is_deleted
+                    && n.is_circular
+                    && ((n.seq_len as i64 - old_seq.len() as i64).abs() <= (k2 as i64 + 10))
             });
 
             if !exists_in_new {
                 let seq_id = new_graph.arena.push_seq(&old_seq);
                 let node_id = new_graph.nodes.len() as u32;
-                let mut node = UnitigNode::new(node_id, seq_id, old_seq.len() as u32, old_node.kmer_cov);
+                let mut node =
+                    UnitigNode::new(node_id, seq_id, old_seq.len() as u32, old_node.kmer_cov);
                 node.is_circular = true;
                 let self_dir = DirUnitigId::new(node_id, false);
                 node.add_edge(false, GraphEdge::new(self_dir, (k2 - 1) as u8, 10));
@@ -233,7 +264,7 @@ pub fn upgrade_multik_legacy<K2: KmerInt>(
         }
     }
 
-    simplify_graph(&mut new_graph);
+    simplify_upgraded_graph(&mut new_graph, simplify_params);
     let (u_after, e_after, _, _) = inspect_graph(&new_graph);
     *prev_graph = new_graph;
 
@@ -270,7 +301,11 @@ pub fn filter_active_reads(bank: &ReadBank, graph: &CdbgGraph) -> ReadBank {
             continue;
         }
 
-        if node.seq_len < 2000 || node.is_circular || node.edges_fwd.len() > 1 || node.edges_rev.len() > 1 {
+        if node.seq_len < 2000
+            || node.is_circular
+            || node.edges_fwd.len() > 1
+            || node.edges_rev.len() > 1
+        {
             // Keep all k-mers for short, circular, or branching unitigs
             for i in 0..=seq.len() - k {
                 let h = crate::common::kmer::RollingNtHash::new(&seq[i..i + k]).canonical();
@@ -409,12 +444,255 @@ mod tests {
         // Verify:
         // 1. The 5 kb plasmid is preserved intact with circular=true
         let plasmid_node = graph.nodes.iter().find(|n| !n.is_deleted && n.is_circular);
-        assert!(plasmid_node.is_some(), "5 kb circular plasmid must be preserved intact!");
+        assert!(
+            plasmid_node.is_some(),
+            "5 kb circular plasmid must be preserved intact!"
+        );
         let p_node = plasmid_node.unwrap();
-        assert!(p_node.seq_len >= 4900 && p_node.seq_len <= 5100, "Plasmid length should be ~5000 bp");
+        assert!(
+            p_node.seq_len >= 4900 && p_node.seq_len <= 5100,
+            "Plasmid length should be ~5000 bp"
+        );
 
         // 2. The 20 kb sequence assembles into a large contig (>= 19.5 kb)
-        let chrom_node = graph.nodes.iter().find(|n| !n.is_deleted && !n.is_circular && n.seq_len >= 19000);
-        assert!(chrom_node.is_some(), "20 kb chromosome must be resolved into a single contig at k=79!");
+        let chrom_node = graph
+            .nodes
+            .iter()
+            .find(|n| !n.is_deleted && !n.is_circular && n.seq_len >= 19000);
+        assert!(
+            chrom_node.is_some(),
+            "20 kb chromosome must be resolved into a single contig at k=79!"
+        );
+    }
+
+    fn revcomp(seq: &[u8]) -> Vec<u8> {
+        seq.iter()
+            .rev()
+            .map(|base| match base {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' => b'A',
+                other => *other,
+            })
+            .collect()
+    }
+
+    fn graph_contains(graph: &CdbgGraph, needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return false;
+        }
+        let rc = revcomp(needle);
+        graph.nodes.iter().any(|node| {
+            if node.is_deleted || node.seq_len < needle.len() as u32 {
+                return false;
+            }
+            let seq = graph.get_unitig_seq(node.id);
+            seq.windows(needle.len())
+                .any(|window| window == needle || window == rc.as_slice())
+        })
+    }
+
+    fn push_node(graph: &mut CdbgGraph, seq: &[u8]) -> u32 {
+        let id = graph.nodes.len() as u32;
+        let seq_id = graph.arena.push_seq(seq);
+        graph
+            .nodes
+            .push(UnitigNode::new(id, seq_id, seq.len() as u32, 40.0));
+        id
+    }
+
+    fn link_fwd(graph: &mut CdbgGraph, from: u32, to: u32) {
+        let overlap = graph.k.saturating_sub(1).min(255) as u8;
+        graph.nodes[from as usize].add_edge(
+            false,
+            GraphEdge::new(DirUnitigId::new(to, false), overlap, 10),
+        );
+        graph.nodes[to as usize].add_edge(
+            true,
+            GraphEdge::new(DirUnitigId::new(from, true), overlap, 10),
+        );
+    }
+
+    struct AlleleMarks {
+        major: Vec<u8>,
+        minor: Vec<u8>,
+        spur: Vec<u8>,
+    }
+
+    /// Branching k=15 graph plus reads that rebuild a SNP bubble and a short spur at k=21.
+    fn allele_upgrade(
+        minor_copies: usize,
+        params: Option<&SimplifyParams>,
+    ) -> (CdbgGraph, CdbgGraph, AlleleMarks) {
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let gen = |seed: u64, len: usize| {
+            let mut buf = Vec::with_capacity(len);
+            for i in 0..len {
+                let mixed = splitmix64(seed.wrapping_add(i as u64));
+                buf.push(alphabet[(mixed % 4) as usize]);
+            }
+            buf
+        };
+        let left = gen(0xA11CE, 80);
+        let right = gen(0xB0B, 80);
+        let mut spur = gen(0x5A11, 30);
+        spur[0] = b'G';
+
+        let mut major_read = left.clone();
+        major_read.push(b'A');
+        major_read.extend_from_slice(&right);
+        let mut minor_read = left.clone();
+        minor_read.push(b'C');
+        minor_read.extend_from_slice(&right);
+        let mut spur_read = left.clone();
+        spur_read.extend_from_slice(&spur);
+
+        let mut major = left[left.len() - 10..].to_vec();
+        major.push(b'A');
+        major.extend_from_slice(&right[..10]);
+        let mut minor = left[left.len() - 10..].to_vec();
+        minor.push(b'C');
+        minor.extend_from_slice(&right[..10]);
+
+        let mut graph = CdbgGraph::new(15);
+        let left_id = push_node(&mut graph, &left);
+        let right_id = push_node(&mut graph, &right);
+        let echo_id = push_node(&mut graph, &left[..40]);
+        link_fwd(&mut graph, left_id, right_id);
+        link_fwd(&mut graph, left_id, echo_id);
+
+        let mut bank = ReadBank::new();
+        for _ in 0..40 {
+            bank.merged_reads.push_seq(&major_read);
+        }
+        for _ in 0..minor_copies {
+            bank.merged_reads.push_seq(&minor_read);
+        }
+        for _ in 0..8 {
+            bank.merged_reads.push_seq(&spur_read);
+        }
+
+        let mut ext = graph.clone();
+        let mut legacy = graph;
+        let ext_res = upgrade_multik_ext::<u64>(&mut ext, &bank, 21, Some(50_000), params);
+        let legacy_res = upgrade_multik_legacy::<u64>(&mut legacy, &bank, 21, params);
+        assert!(
+            ext_res.executed,
+            "ext upgrade did not run: {:?}",
+            ext_res.early_stop_reason
+        );
+        assert!(
+            legacy_res.executed,
+            "legacy upgrade did not run: {:?}",
+            legacy_res.early_stop_reason
+        );
+        (ext, legacy, AlleleMarks { major, minor, spur })
+    }
+
+    fn expect_mark(graph: &CdbgGraph, needle: &[u8], present: bool, what: &str) {
+        let found = graph_contains(graph, needle);
+        if found != present {
+            let summary: Vec<String> = graph
+                .nodes
+                .iter()
+                .filter(|node| !node.is_deleted)
+                .map(|node| {
+                    let seq = graph.get_unitig_seq(node.id);
+                    let head: String = seq.iter().take(40).map(|b| *b as char).collect();
+                    format!(
+                        "id={} len={} cov={:.2} fwd={} rev={} {}",
+                        node.id,
+                        node.seq_len,
+                        node.kmer_cov,
+                        node.edges_fwd.len(),
+                        node.edges_rev.len(),
+                        head
+                    )
+                })
+                .collect();
+            panic!(
+                "{what}: expected present={present}, found={found}. active=[{}]",
+                summary.join(" || ")
+            );
+        }
+    }
+
+    #[test]
+    fn test_multik_upgrade_respects_careful_bulge_and_cli_flags() {
+        let careful = SimplifyParams::isolate(150, 4.0);
+        assert!((careful.bulge_coverage_ratio - 0.5).abs() < f32::EPSILON);
+        assert!(careful.enable_careful_bulge);
+        assert!(careful.enable_bubble_pop);
+        assert!(careful.enable_tip_clip);
+
+        let (ext, legacy, marks) = allele_upgrade(30, Some(&careful));
+        for (route, graph) in [("ext", &ext), ("legacy-cms", &legacy)] {
+            expect_mark(
+                graph,
+                &marks.major,
+                true,
+                &format!("{route} keeps the 40x arm"),
+            );
+            expect_mark(
+                graph,
+                &marks.minor,
+                true,
+                &format!("{route} keeps the 30x arm under the 0.5 bulge ratio"),
+            );
+            expect_mark(
+                graph,
+                &marks.spur,
+                false,
+                &format!("{route} still clips the spur when tip clipping is on"),
+            );
+        }
+
+        let (ext, legacy, marks) = allele_upgrade(8, Some(&careful));
+        for (route, graph) in [("ext", &ext), ("legacy-cms", &legacy)] {
+            expect_mark(
+                graph,
+                &marks.major,
+                true,
+                &format!("{route} keeps the 40x arm"),
+            );
+            expect_mark(
+                graph,
+                &marks.minor,
+                false,
+                &format!("{route} pops the 8x arm below the 0.5 bulge ratio"),
+            );
+            expect_mark(
+                graph,
+                &marks.spur,
+                false,
+                &format!("{route} clips the spur"),
+            );
+        }
+
+        let mut flags_off = careful;
+        flags_off.enable_bubble_pop = false;
+        flags_off.enable_tip_clip = false;
+        let (ext, legacy, marks) = allele_upgrade(8, Some(&flags_off));
+        for (route, graph) in [("ext", &ext), ("legacy-cms", &legacy)] {
+            expect_mark(
+                graph,
+                &marks.major,
+                true,
+                &format!("{route} keeps the 40x arm with CLI flags off"),
+            );
+            expect_mark(
+                graph,
+                &marks.minor,
+                true,
+                &format!("{route} honors --no-bubble-pop inside multi-k"),
+            );
+            expect_mark(
+                graph,
+                &marks.spur,
+                true,
+                &format!("{route} honors --no-tip-clip inside multi-k"),
+            );
+        }
     }
 }
