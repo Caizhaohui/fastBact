@@ -309,7 +309,14 @@ fn main() -> Result<()> {
     );
     let t_s3 = Instant::now();
     let mut graph = build_cdbg_ext::<u64>(&bank, k1, None, Some(effective_g));
+    let construct_elapsed = t_s3.elapsed();
+    let construct_unitigs = graph.num_active_nodes();
+    info!(
+        "[Stage 3/6] cDBG construction at k={}: {} unitigs (elapsed: {:.2?})",
+        k1, construct_unitigs, construct_elapsed
+    );
 
+    let mut sim_elapsed = std::time::Duration::ZERO;
     if let Some(ref dump_dir) = args.dump_stages {
         fastbact::diag::dump_graph_fasta(&graph, dump_dir.join("stage_01_raw_k1_cdbg.fa"))?;
         let (u, e, c, bp) = fastbact::diag::inspect_graph(&graph);
@@ -337,11 +344,13 @@ fn main() -> Result<()> {
             args.no_tip_clip,
             args.no_bubble_pop,
         );
+        let t_clip = Instant::now();
         let (tips, tip_bp) = if k1_params.enable_tip_clip {
             fastbact::graph::simplify::clip_tips_with_params(&mut graph, &k1_params)
         } else {
             (0, 0)
         };
+        sim_elapsed += t_clip.elapsed();
         fastbact::diag::dump_graph_fasta(&graph, dump_dir.join("stage_02_k1_tip_clipped.fa"))?;
         let (u2, e2, c2, bp2) = fastbact::diag::inspect_graph(&graph);
         stage_telemetries.push(fastbact::diag::StageGraphTelemetry {
@@ -356,7 +365,9 @@ fn main() -> Result<()> {
             ..Default::default()
         });
 
+        let t_sim = Instant::now();
         let sim_stats = fastbact::graph::simplify::simplify_graph_with(&mut graph, &k1_params);
+        sim_elapsed += t_sim.elapsed();
         fastbact::diag::dump_graph_fasta(&graph, dump_dir.join("stage_03_k1_bubble_popped.fa"))?;
         let (u3, e3, c3, bp3) = fastbact::diag::inspect_graph(&graph);
         stage_telemetries.push(fastbact::diag::StageGraphTelemetry {
@@ -379,8 +390,16 @@ fn main() -> Result<()> {
             args.no_tip_clip,
             args.no_bubble_pop,
         );
+        let t_sim = Instant::now();
         fastbact::graph::simplify::simplify_graph_with(&mut graph, &k1_params);
+        sim_elapsed = t_sim.elapsed();
     }
+    info!(
+        "[Stage 3b/6] Initial graph simplification at k={}: {} unitigs (elapsed: {:.2?})",
+        k1,
+        graph.num_active_nodes(),
+        sim_elapsed
+    );
     info!(
         "Initial cDBG at k={}: {} active unitigs (elapsed: {:.2?})",
         k1,
@@ -393,12 +412,16 @@ fn main() -> Result<()> {
         info!("[Stage 4/6] Iterative local multi-k repeat bridging...");
         let t_s4 = Instant::now();
         for &next_k in &kmers[1..] {
-            let later_params = isolate_simplify_params(
+            let mut later_params = isolate_simplify_params(
                 estimate.median_read_len,
                 4.0,
                 args.no_tip_clip,
                 args.no_bubble_pop,
             );
+            // Intermediate multi-k graphs are not a calibrated depth signal.
+            // RDE stays on at k1 (subject to the length cap) and off here, so
+            // both the in-upgrade simplify and the post-upgrade pass skip it.
+            later_params.enable_relative_dead_ends = false;
             let upgrade_res = if args.legacy_multik_cms {
                 info!(
                     "Upgrading graph to k={} (LEGACY Var 1 capacity path)...",

@@ -31,9 +31,16 @@ pub fn upgrade_multik<K2: KmerInt>(prev_graph: &mut CdbgGraph, bank: &ReadBank, 
 }
 
 /// Apply the caller's simplification policy, or the legacy wrapper when unset.
+///
+/// Relative dead-end filtering is forced off. In an intermediate multi-k graph
+/// repeat extensions are still incomplete, so a long genuine unitig legitimately
+/// ends at an unresolved junction and k-mer coverage is not a calibrated depth
+/// signal. That judgment belongs at k1, where the graph is built from all reads.
 fn simplify_upgraded_graph(graph: &mut CdbgGraph, params: Option<&SimplifyParams>) {
     if let Some(params) = params {
-        simplify_graph_with(graph, params);
+        let mut params = params.clone();
+        params.enable_relative_dead_ends = false;
+        simplify_graph_with(graph, &params);
     } else {
         simplify_graph(graph);
     }
@@ -372,7 +379,8 @@ mod tests {
     use super::*;
     use crate::common::bitseq::ReadBank;
     use crate::common::sketch::splitmix64;
-    use crate::graph::build::build_cdbg;
+    use crate::graph::build::{build_cdbg, build_cdbg_with_contigs_ext};
+    use crate::graph::simplify::filter_relative_dead_ends;
 
     #[test]
     fn test_verification_gate_multik_resolution_and_plasmid() {
@@ -694,5 +702,161 @@ mod tests {
                 &format!("{route} honors --no-tip-clip inside multi-k"),
             );
         }
+    }
+
+    fn push_len(graph: &mut CdbgGraph, len: u32, cov: f32) -> u32 {
+        let stored = len.min(64).max(1) as usize;
+        let id = push_node(graph, &vec![b'A'; stored]);
+        let node = &mut graph.nodes[id as usize];
+        node.seq_len = len;
+        node.kmer_cov = cov;
+        id
+    }
+
+    /// Hand-built k1 graph: a 400 bp shallow dead end that RDE deletes, kept when
+    /// the multi-k helper forces the filter off. Ten fillers make depth defined.
+    #[test]
+    fn test_simplify_upgraded_graph_keeps_shallow_dead_end() {
+        let params = SimplifyParams::isolate(150, 4.0);
+        assert!(params.enable_relative_dead_ends);
+        assert_eq!(params.max_relative_dead_end_len, 500);
+
+        let mut graph = CdbgGraph::new(31);
+        let chrom = push_len(&mut graph, 5000, 40.0);
+        let spur = push_len(&mut graph, 400, 2.0);
+        let side = push_len(&mut graph, 2000, 40.0);
+        link_fwd(&mut graph, chrom, spur);
+        link_fwd(&mut graph, chrom, side);
+        for _ in 0..10 {
+            push_len(&mut graph, 2000, 40.0);
+        }
+        assert!(
+            graph
+                .nodes
+                .iter()
+                .filter(|node| !node.is_deleted && !node.is_circular)
+                .count()
+                >= 10
+        );
+
+        let mut control = graph.clone();
+        let (removed, bp) = filter_relative_dead_ends(&mut control, &params);
+        assert_eq!((removed, bp), (1, 400));
+        assert!(control.nodes[spur as usize].is_deleted);
+
+        simplify_upgraded_graph(&mut graph, Some(&params));
+        assert!(
+            !graph.nodes[spur as usize].is_deleted,
+            "multi-k simplify must keep the shallow dead end"
+        );
+        assert_eq!(graph.nodes[spur as usize].seq_len, 400);
+        assert!(!graph.nodes[chrom as usize].is_deleted);
+        assert!(!graph.nodes[side as usize].is_deleted);
+    }
+
+    #[test]
+    fn test_multik_upgrade_retains_shallow_dead_end_with_rde_disabled() {
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let gen = |seed: u64, len: usize| {
+            let mut buf = Vec::with_capacity(len);
+            for i in 0..len {
+                let mixed = splitmix64(seed.wrapping_add(i as u64));
+                buf.push(alphabet[(mixed % 4) as usize]);
+            }
+            buf
+        };
+
+        let k2 = 21usize;
+        let junction = gen(0xA11C_E001, k2);
+        let mut deep = junction.clone();
+        deep.push(b'A');
+        deep.extend(gen(0xDEE9_0001, 1_600));
+        let mut spur_read = junction.clone();
+        spur_read.push(b'T');
+        let spur_body = gen(0x5B1B_0001, 380);
+        spur_read.extend_from_slice(&spur_body);
+        let marker = spur_body[40..80].to_vec();
+
+        let mut graph = CdbgGraph::new(15);
+        let fork = push_node(&mut graph, &gen(0xF0A0_0001, 40));
+        let arm_a = push_node(&mut graph, &gen(0xF0A0_0002, 40));
+        let arm_b = push_node(&mut graph, &gen(0xF0A0_0003, 40));
+        link_fwd(&mut graph, fork, arm_a);
+        link_fwd(&mut graph, fork, arm_b);
+        push_node(&mut graph, &junction);
+        push_node(&mut graph, &deep);
+        // Seeds are far apart so the filler streams do not share 21-mers.
+        for i in 0..10 {
+            let seed = 0xF000_0000_0000_0000u64.wrapping_add((i as u64 + 1) << 32);
+            push_node(&mut graph, &gen(seed, 900));
+        }
+
+        let mut bank = ReadBank::new();
+        for _ in 0..8 {
+            bank.merged_reads.push_seq(&spur_read);
+        }
+
+        let prior: Vec<Vec<u8>> = graph
+            .nodes
+            .iter()
+            .filter(|node| !node.is_deleted && !node.is_circular)
+            .map(|node| graph.get_unitig_seq(node.id))
+            .collect();
+        let active = filter_active_reads(&bank, &graph);
+        let mut raw =
+            build_cdbg_with_contigs_ext::<u64>(&active, &prior, k2, Some(4), Some(50_000));
+        let non_circular = raw
+            .nodes
+            .iter()
+            .filter(|node| !node.is_deleted && !node.is_circular)
+            .count();
+        assert!(
+            non_circular >= 10,
+            "chromosomal depth undefined with {non_circular} non-circular unitigs (total {})",
+            raw.nodes.len()
+        );
+        assert!(
+            graph_contains(&raw, &marker),
+            "rebuilt graph lost the shallow spur before simplification"
+        );
+
+        let params = SimplifyParams::isolate(150, 4.0);
+        assert!(params.enable_relative_dead_ends);
+        let (removed, _) = filter_relative_dead_ends(&mut raw, &params);
+        assert!(
+            removed >= 1,
+            "RDE control removed nothing; the upgrade assertion would be vacuous"
+        );
+        assert!(
+            !graph_contains(&raw, &marker),
+            "RDE at k1 did not delete the shallow dead-end spur"
+        );
+
+        let mut ext = graph.clone();
+        let mut legacy = graph;
+        let ext_res = upgrade_multik_ext::<u64>(&mut ext, &bank, k2, Some(50_000), Some(&params));
+        let legacy_res = upgrade_multik_legacy::<u64>(&mut legacy, &bank, k2, Some(&params));
+        assert!(
+            ext_res.executed,
+            "ext upgrade did not run: {:?}",
+            ext_res.early_stop_reason
+        );
+        assert!(
+            legacy_res.executed,
+            "legacy upgrade did not run: {:?}",
+            legacy_res.early_stop_reason
+        );
+        expect_mark(
+            &ext,
+            &marker,
+            true,
+            "ext upgrade retains the shallow dead end with RDE disabled",
+        );
+        expect_mark(
+            &legacy,
+            &marker,
+            true,
+            "legacy upgrade retains the shallow dead end with RDE disabled",
+        );
     }
 }

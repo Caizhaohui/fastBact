@@ -99,6 +99,10 @@ pub struct SimplifyParams {
     /// Hard cap on erroneous-connection length. Isolate clamps the k=31 tip
     /// expression at 309 bp so later k cannot widen the bound.
     pub max_ec_length: u32,
+    /// Hard cap on relative dead-end length. `3 * read_length` clamped to
+    /// `[500, 1000]`, so read length 150 admits at most a 500 bp victim.
+    /// Longer unitigs are never pruned by this pass.
+    pub max_relative_dead_end_len: u32,
 }
 
 impl Default for SimplifyParams {
@@ -130,6 +134,7 @@ impl SimplifyParams {
             use_sibling_tip_test: true,
             enable_careful_bulge: true,
             max_ec_length: capped_max_ec_length(read_length),
+            max_relative_dead_end_len: capped_max_relative_dead_end_len(read_length),
         }
     }
 
@@ -156,6 +161,7 @@ impl SimplifyParams {
             use_sibling_tip_test: false,
             enable_careful_bulge: false,
             max_ec_length: capped_max_ec_length(150),
+            max_relative_dead_end_len: capped_max_relative_dead_end_len(150),
         }
     }
 }
@@ -216,6 +222,11 @@ fn max_ec_length(k: u32, read_length: u32) -> u32 {
 fn capped_max_ec_length(read_length: u32) -> u32 {
     let max_tip_len = tip_length_bound(31, read_length, 5.0);
     max_tip_len.saturating_mul(2).saturating_sub(1).min(309)
+}
+
+/// `(3 * read_length).clamp(500, 1000)`. The `min` keeps the multiply in `u32`.
+fn capped_max_relative_dead_end_len(read_length: u32) -> u32 {
+    (3 * read_length.min(u32::MAX / 3)).clamp(500, 1000)
 }
 
 /// Full simplification cycle.
@@ -915,7 +926,11 @@ pub fn filter_relative_dead_ends(graph: &mut CdbgGraph, params: &SimplifyParams)
     let mut victims = Vec::new();
     for id in 0..graph.nodes.len() as u32 {
         let node = &graph.nodes[id as usize];
-        if node.is_deleted || node.is_circular || node.kmer_cov >= cutoff {
+        if node.is_deleted
+            || node.is_circular
+            || node.kmer_cov >= cutoff
+            || node.seq_len > params.max_relative_dead_end_len
+        {
             continue;
         }
         let fwd_empty = live_side_empty(graph, &node.edges_fwd);
@@ -1599,6 +1614,70 @@ mod tests {
             dead_end_change_if_deleted(&graph, arm_b) > 0,
             "surviving arm must be the sole bridge"
         );
+    }
+
+    /// Branch keeps recompact from absorbing the spur, so node identity survives.
+    fn shallow_dead_end(len: u32, cov: f32) -> (CdbgGraph, u32) {
+        let mut graph = CdbgGraph::new(31);
+        let chrom = add_len(&mut graph, 5000, 40.0);
+        let spur = add_len(&mut graph, len, cov);
+        let side = add_len(&mut graph, 2000, 40.0);
+        link(&mut graph, chrom, spur);
+        link(&mut graph, chrom, side);
+        add_fillers(&mut graph, 10);
+        (graph, spur)
+    }
+
+    #[test]
+    fn test_relative_dead_end_keeps_unitig_longer_than_cap() {
+        let p = params();
+        assert_eq!(p.max_relative_dead_end_len, 500);
+
+        let (mut filtered, spur) = shallow_dead_end(30_000, 2.0);
+        let (n, bp) = filter_relative_dead_ends(&mut filtered, &p);
+        assert_eq!((n, bp), (0, 0));
+        assert!(!filtered.nodes[spur as usize].is_deleted);
+        assert_eq!(filtered.nodes[spur as usize].seq_len, 30_000);
+
+        let (mut graph, spur) = shallow_dead_end(30_000, 2.0);
+        let stats = simplify_graph_with(&mut graph, &p);
+        assert!(!graph.nodes[spur as usize].is_deleted);
+        assert_eq!(graph.nodes[spur as usize].seq_len, 30_000);
+        assert_eq!(stats.removed_relative_dead_ends, 0);
+        assert_eq!(stats.removed_relative_dead_end_bp, 0);
+    }
+
+    #[test]
+    fn test_relative_dead_end_cap_boundary_at_read_length_150() {
+        let p = SimplifyParams::isolate(150, 2.0);
+        assert_eq!(p.max_relative_dead_end_len, 500);
+        assert_eq!(
+            SimplifyParams::isolate(250, 4.0).max_relative_dead_end_len,
+            750
+        );
+        assert_eq!(
+            SimplifyParams::isolate(10_000, 2.0).max_relative_dead_end_len,
+            1000
+        );
+        assert_eq!(
+            SimplifyParams::isolate(u32::MAX, 2.0).max_relative_dead_end_len,
+            1000
+        );
+        assert_eq!(
+            SimplifyParams::legacy(true, true).max_relative_dead_end_len,
+            500
+        );
+
+        let (mut at_cap, spur) = shallow_dead_end(500, 2.0);
+        let (n, bp) = filter_relative_dead_ends(&mut at_cap, &p);
+        assert_eq!((n, bp), (1, 500));
+        assert!(at_cap.nodes[spur as usize].is_deleted);
+
+        let (mut over, spur) = shallow_dead_end(501, 2.0);
+        let (n, bp) = filter_relative_dead_ends(&mut over, &p);
+        assert_eq!((n, bp), (0, 0));
+        assert!(!over.nodes[spur as usize].is_deleted);
+        assert_eq!(over.nodes[spur as usize].seq_len, 501);
     }
 
     #[test]
