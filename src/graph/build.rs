@@ -234,7 +234,7 @@ impl<K: KmerInt> SortedSolidKmerShard<K> {
 /// bucket `b` with `b % workers == me` and updates that bucket through a
 /// thread-private map. Foreign events leave in blocks; a full inbox is applied
 /// under the steal lock instead of waiting. Owned tables are moved into staging
-/// at the end of ingestion. Saturating `u16` addition is commutative, and the
+/// at the end of ingestion. Saturating addition is commutative, and the
 /// freeze walks buckets in prefix order, so shard bytes depend only on the
 /// multiset of events.
 const PREFIX_BITS: usize = 10;
@@ -247,14 +247,21 @@ const DRAIN_EVERY: usize = 8;
 /// Soft per-bucket resident budget. Exceeding it logs a warning and keeps growing.
 const BUCKET_RSS_LIMIT: usize = 64 << 20;
 /// Total bytes allowed for in-flight outbound blocks across workers and buckets.
-const OUTBOUND_BUDGET: usize = 128 << 20;
+const OUTBOUND_BUDGET: usize = 32 << 20;
 const NUM_SHARDS: usize = 64;
 const READ_CHUNK: u32 = 4096;
+/// Pre-size is a fraction of the genome-size hint. hashbrown doubles on demand,
+/// so an under-sized start costs a few cheap rehashes while an over-sized start
+/// stays resident for the whole ingest.
+const PRESIZE_DIV: usize = 8;
 
+/// Coverage stays `u16`. Edge lanes are `u8` because every live `min_trans_cov`
+/// is at most 255: a lane that meets that threshold still meets it after
+/// saturating at 255, so the frozen mask is unchanged.
 #[derive(Clone, Copy, Default)]
 struct KmerAcc {
     cov: u16,
-    edge_counts: [u16; 8],
+    edge_counts: [u8; 8],
 }
 
 #[inline(always)]
@@ -276,6 +283,11 @@ fn bucket_capacity_hint(genome_size: u64) -> usize {
 }
 
 #[inline(always)]
+fn initial_bucket_capacity(hint: usize) -> usize {
+    (hint / PRESIZE_DIV).max(16)
+}
+
+#[inline(always)]
 fn outbound_block_len<K>(workers: usize) -> usize {
     let event = std::mem::size_of::<(K, u8)>().max(1);
     let denom = workers
@@ -291,7 +303,8 @@ fn apply_acc<K: KmerInt>(map: &mut FxHashMap<K, KmerAcc>, kmer: K, edge: u8, dc:
     debug_assert!(edge < 8);
     let acc = map.entry(kmer).or_default();
     acc.cov = acc.cov.saturating_add(dc);
-    acc.edge_counts[edge as usize] = acc.edge_counts[edge as usize].saturating_add(de);
+    acc.edge_counts[edge as usize] =
+        acc.edge_counts[edge as usize].saturating_add(de.min(u8::MAX as u16) as u8);
 }
 
 #[inline(always)]
@@ -411,7 +424,12 @@ impl<K: KmerInt> WorkerAccum<K> {
             (NUM_BUCKETS - me + workers - 1) / workers
         };
         let local_maps = (0..n_owned)
-            .map(|_| FxHashMap::with_capacity_and_hasher(hint, Default::default()))
+            .map(|_| {
+                FxHashMap::with_capacity_and_hasher(
+                    initial_bucket_capacity(hint),
+                    Default::default(),
+                )
+            })
             .collect();
         let local_outbound = (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
         Self {
@@ -601,9 +619,10 @@ fn coalesce_bucket<K: KmerInt>(
 }
 
 fn solid_node_from_acc(acc: &KmerAcc, min_trans_cov: u16) -> Option<SolidKmerNode> {
+    debug_assert!(min_trans_cov <= u8::MAX as u16);
     let mut mask = 0u8;
     for e in 0..8 {
-        if acc.edge_counts[e] >= min_trans_cov {
+        if acc.edge_counts[e] as u16 >= min_trans_cov {
             mask |= 1 << e;
         }
     }
@@ -791,9 +810,32 @@ fn ingest_read_range<K: KmerInt>(
     }
 }
 
+/// glibc `mallinfo2` (glibc >= 2.33). Field order matches `<malloc.h>`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[repr(C)]
+#[allow(dead_code)]
+struct Mallinfo2 {
+    arena: usize,
+    ordblks: usize,
+    smblks: usize,
+    hblks: usize,
+    hblkhd: usize,
+    usmblks: usize,
+    fsmblks: usize,
+    uordblks: usize,
+    fordblks: usize,
+    keepcost: usize,
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 extern "C" {
     fn malloc_trim(pad: usize) -> i32;
+    fn mallinfo2() -> Mallinfo2;
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn sample_mallinfo2() -> Mallinfo2 {
+    unsafe { mallinfo2() }
 }
 
 #[inline(always)]
@@ -875,16 +917,39 @@ fn log_build_rss(k: usize, point: &str, baseline: ProcRssSample) -> ProcRssSampl
     let sample = sample_proc_rss();
     let stage_hwm_delta_mb = sample.vm_hwm_kb.saturating_sub(baseline.vm_hwm_kb) as f64 / 1024.0;
     let stage_rss_delta_mb = (sample.vm_rss_kb as i64 - baseline.vm_rss_kb as i64) as f64 / 1024.0;
-    tracing::debug!(
-        "[BUILD_RSS] k={} point={} vmhwm_mb={:.1} vmrss_mb={:.1} rssanon_mb={:.1} stage_hwm_delta_mb={:.1} stage_rss_delta_mb={:.1} vmhwm_is_process_peak=1 vmrss_is_instantaneous=1",
-        k,
-        point,
-        sample.vm_hwm_mb(),
-        sample.vm_rss_mb(),
-        sample.rss_anon_mb(),
-        stage_hwm_delta_mb,
-        stage_rss_delta_mb
-    );
+    // `ProcRssSample` stays a read-only `/proc` snapshot. glibc heap counters
+    // are appended only where `mallinfo2` exists, so other targets keep the
+    // original line.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let heap = sample_mallinfo2();
+        tracing::debug!(
+            "[BUILD_RSS] k={} point={} vmhwm_mb={:.1} vmrss_mb={:.1} rssanon_mb={:.1} stage_hwm_delta_mb={:.1} stage_rss_delta_mb={:.1} vmhwm_is_process_peak=1 vmrss_is_instantaneous=1 uordblks={} fordblks={} hblkhd={}",
+            k,
+            point,
+            sample.vm_hwm_mb(),
+            sample.vm_rss_mb(),
+            sample.rss_anon_mb(),
+            stage_hwm_delta_mb,
+            stage_rss_delta_mb,
+            heap.uordblks,
+            heap.fordblks,
+            heap.hblkhd
+        );
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        tracing::debug!(
+            "[BUILD_RSS] k={} point={} vmhwm_mb={:.1} vmrss_mb={:.1} rssanon_mb={:.1} stage_hwm_delta_mb={:.1} stage_rss_delta_mb={:.1} vmhwm_is_process_peak=1 vmrss_is_instantaneous=1",
+            k,
+            point,
+            sample.vm_hwm_mb(),
+            sample.vm_rss_mb(),
+            sample.rss_anon_mb(),
+            stage_hwm_delta_mb,
+            stage_rss_delta_mb
+        );
+    }
     sample
 }
 
@@ -895,8 +960,22 @@ fn accumulate_solid_shards<K: KmerInt>(
     target_solid_cov: Option<u8>,
     genome_size: Option<u64>,
 ) -> Vec<SortedSolidKmerShard<K>> {
+    trim_allocator();
     let rss_base = sample_proc_rss();
     log_build_rss(k, "build_start", rss_base);
+    let bank_bytes = [&bank.merged_reads, &bank.pe_forward, &bank.pe_reverse]
+        .into_iter()
+        .map(|arena| arena.data.len() * 8 + arena.offsets.len() * 8 + arena.lengths.len() * 4)
+        .sum::<usize>();
+    tracing::debug!(
+        "[BUILD_INPUT] k={} reads={} bases={} bank_bytes={} contigs={} contig_bytes={}",
+        k,
+        bank.total_reads(),
+        bank.total_bases(),
+        bank_bytes,
+        contigs.len(),
+        contigs.iter().map(|c| c.len()).sum::<usize>()
+    );
     let (est_g, source) = if let Some(g) = genome_size {
         (g.max(50_000), "EXPLICIT_PASSED")
     } else {
@@ -2168,8 +2247,30 @@ mod tests {
         min_trans: u16,
         block_len: Option<usize>,
     ) -> Vec<Vec<(K, u16, u8)>> {
+        stream_events_with_hint(
+            k,
+            threads,
+            events,
+            priors,
+            drain_every,
+            min_trans,
+            block_len,
+            64,
+        )
+    }
+
+    fn stream_events_with_hint<K: KmerInt>(
+        k: usize,
+        threads: usize,
+        events: &[(K, u8)],
+        priors: &[(K, u8)],
+        drain_every: Option<usize>,
+        min_trans: u16,
+        block_len: Option<usize>,
+        hint: usize,
+    ) -> Vec<Vec<(K, u16, u8)>> {
         with_threads(threads, || {
-            let owners = broadcast_aggregate_with(k, 64, block_len, |owners, worker| {
+            let owners = broadcast_aggregate_with(k, hint, block_len, |owners, worker| {
                 for &(kmer, edge) in priors {
                     if bucket_of(kmer, k) % worker.workers == worker.me {
                         worker.observe_weighted(owners, kmer, edge, 100, 1000);
@@ -2357,7 +2458,7 @@ mod tests {
                 for (kmer, rec) in bag {
                     let mut mask = 0u8;
                     for e in 0..8 {
-                        if rec.edge_counts[e] >= min_trans_cov {
+                        if rec.edge_counts[e] as u16 >= min_trans_cov {
                             mask |= 1 << e;
                         }
                     }
@@ -2534,7 +2635,9 @@ mod tests {
         apply_acc(&mut map, kmer, 3, u16::MAX - 50, u16::MAX - 500);
         apply_acc(&mut map, kmer, 3, 100, 1_000);
         assert_eq!(map[&kmer].cov, u16::MAX);
-        assert_eq!(map[&kmer].edge_counts[3], u16::MAX);
+        // Edge lanes saturate at 255. The frozen mask still matches a `u16`
+        // lane whenever `min_trans_cov` is at most 255.
+        assert_eq!(map[&kmer].edge_counts[3], u8::MAX);
 
         let priors = [(kmer, 3u8)];
         let mut events = Vec::new();
@@ -2548,6 +2651,104 @@ mod tests {
             let (_, cov, mask) = *got.iter().flatten().find(|row| row.0 == kmer).unwrap();
             assert_eq!(cov, u16::MAX / 2);
             assert_eq!(mask, 1 << 3);
+        }
+    }
+
+    /// `u8` lane saturation keeps the same mask and coverage as `u16` lanes
+    /// for every threshold at most 255, including `de = 1000` and folded partials.
+    #[test]
+    fn test_u8_lane_saturation_matches_u16_when_threshold_at_most_255() {
+        fn mask_u16(lanes: &[u16; 8], min_trans: u16) -> u8 {
+            let mut mask = 0u8;
+            for e in 0..8 {
+                if lanes[e] >= min_trans {
+                    mask |= 1 << e;
+                }
+            }
+            mask
+        }
+
+        let thresholds = [1u16, 2, 3, 4, 15, 255];
+        let deltas = [0u16, 1, 2, 3, 4, 15, 16, 100, 200, 255, 256, 1000, u16::MAX];
+        let key = 0xA11CE_u64;
+
+        for &de in &deltas {
+            for edge in 0..8u8 {
+                for reps in [1u16, 2, 3, 7, 40, 300] {
+                    let mut lanes = [0u16; 8];
+                    let mut cov16 = 0u16;
+                    let mut map = FxHashMap::default();
+                    for _ in 0..reps {
+                        lanes[edge as usize] = lanes[edge as usize].saturating_add(de);
+                        cov16 = cov16.saturating_add(1);
+                        apply_acc(&mut map, key, edge, 1, de);
+                    }
+                    let acc = map[&key];
+                    assert_eq!(acc.cov, cov16);
+                    for &t in &thresholds {
+                        let got = solid_node_from_acc(&acc, t).map(|node| (node.cov, node.mask));
+                        let mask = mask_u16(&lanes, t);
+                        let expect = if mask == 0 {
+                            None
+                        } else {
+                            Some(((cov16 / 2).max(1), mask))
+                        };
+                        assert_eq!(got, expect, "de={de} edge={edge} reps={reps} t={t}");
+                    }
+                }
+            }
+        }
+
+        let mut state = 0xF30A_u64;
+        for trial in 0..64 {
+            let mut lanes_a = [0u16; 8];
+            let mut lanes_b = [0u16; 8];
+            let mut cov_a = 0u16;
+            let mut cov_b = 0u16;
+            let mut map_a: FxHashMap<u64, KmerAcc> = FxHashMap::default();
+            let mut map_b: FxHashMap<u64, KmerAcc> = FxHashMap::default();
+            for step in 0..128 {
+                state = splitmix64(state);
+                let edge = (state % 8) as u8;
+                let mut de = deltas[(state as usize / 8) % deltas.len()];
+                let dc = [1u16, 100, u16::MAX][(state as usize / 64) % 3];
+                if trial % 5 == 0 && step % 3 == 0 {
+                    de = 1000;
+                }
+                if step % 2 == 0 {
+                    lanes_a[edge as usize] = lanes_a[edge as usize].saturating_add(de);
+                    cov_a = cov_a.saturating_add(dc);
+                    apply_acc(&mut map_a, key, edge, dc, de);
+                } else {
+                    lanes_b[edge as usize] = lanes_b[edge as usize].saturating_add(de);
+                    cov_b = cov_b.saturating_add(dc);
+                    apply_acc(&mut map_b, key, edge, dc, de);
+                }
+            }
+            let mut lanes = [0u16; 8];
+            for e in 0..8 {
+                lanes[e] = lanes_a[e].saturating_add(lanes_b[e]);
+            }
+            let cov16 = cov_a.saturating_add(cov_b);
+            let mut folded: FxHashMap<u64, KmerAcc> = FxHashMap::default();
+            if let Some(acc) = map_a.remove(&key) {
+                fold_acc(&mut folded, key, acc);
+            }
+            if let Some(acc) = map_b.remove(&key) {
+                fold_acc(&mut folded, key, acc);
+            }
+            let acc = folded[&key];
+            assert_eq!(acc.cov, cov16, "trial {trial}");
+            for &t in &thresholds {
+                let got = solid_node_from_acc(&acc, t).map(|node| (node.cov, node.mask));
+                let mask = mask_u16(&lanes, t);
+                let expect = if mask == 0 {
+                    None
+                } else {
+                    Some(((cov16 / 2).max(1), mask))
+                };
+                assert_eq!(got, expect, "trial={trial} t={t}");
+            }
         }
     }
 
@@ -2844,6 +3045,22 @@ mod tests {
         assert_eq!(status_field_kb("NoSuchKey: 1 kB", "VmHWM:"), None);
         assert_eq!(status_field_kb("VmHWM: not-a-number kB", "VmHWM:"), None);
         assert_eq!(status_field_kb("VmHWM:\t12345 kB", "VmHWM:"), Some(12345));
+
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            // Below glibc's default mmap threshold, so this lives in `uordblks`.
+            let ballast = vec![1u8; 64 * 1024];
+            std::hint::black_box(ballast.as_ptr());
+            let heap = sample_mallinfo2();
+            assert!(
+                heap.uordblks > ballast.len(),
+                "mallinfo2 uordblks={} fordblks={} hblkhd={} did not see the live heap",
+                heap.uordblks,
+                heap.fordblks,
+                heap.hblkhd
+            );
+            drop(ballast);
+        }
     }
 
     #[test]
@@ -2944,13 +3161,22 @@ mod tests {
         assert_eq!(bucket_capacity_hint(100_000_000), 32_768);
         assert_eq!(bucket_capacity_hint(0), 64);
 
+        assert_eq!(initial_bucket_capacity(0), 16);
+        assert_eq!(initial_bucket_capacity(hint), (hint / PRESIZE_DIV).max(16));
+        assert!(initial_bucket_capacity(hint) < hint);
+
         assert_eq!(outbound_block_len::<u64>(1), 1024);
-        assert_eq!(outbound_block_len::<u64>(8), 1024);
+        assert_eq!(outbound_block_len::<u64>(8), 256);
         let wide = outbound_block_len::<u64>(64);
         assert!((128..=1024).contains(&wide));
-        assert!(wide < 1024);
-        let bytes = 64 * NUM_BUCKETS * wide * std::mem::size_of::<(u64, u8)>();
+        assert_eq!(wide, 128);
+        // Eight workers land inside the clamp, so the soft budget holds.
+        let bytes =
+            8 * NUM_BUCKETS * outbound_block_len::<u64>(8) * std::mem::size_of::<(u64, u8)>();
         assert!(bytes <= OUTBOUND_BUDGET);
+        // The 128-event floor is allowed to exceed that budget at 64 workers.
+        let floored = 64 * NUM_BUCKETS * wide * std::mem::size_of::<(u64, u8)>();
+        assert!(floored > OUTBOUND_BUDGET);
 
         let k = 31usize;
         let keys = distinct_kmers::<u64>(k, 24, 0xB10C, &BTreeSet::new());
@@ -2966,6 +3192,13 @@ mod tests {
             for block in [128usize, 1024] {
                 let got = stream_events(k, threads, &events, &priors, None, 3, Some(block));
                 assert_eq!(got, expected, "threads={threads} block={block}");
+            }
+        }
+        for hint_try in [0usize, hint / PRESIZE_DIV, 32_768] {
+            for threads in [1usize, 8] {
+                let got =
+                    stream_events_with_hint(k, threads, &events, &priors, None, 3, None, hint_try);
+                assert_eq!(got, expected, "threads={threads} hint={hint_try}");
             }
         }
     }
