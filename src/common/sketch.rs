@@ -354,6 +354,40 @@ mod tests {
         assert_eq!(cms.estimate(12345), (num_threads * iters_per_thread) as u8);
     }
 
+    /// Eight threads add disjoint shares of each key. The estimate must be at
+    /// least `min(exact, 15)` because CAS retries cannot lose an increment and
+    /// collisions can only raise a count.
+    #[test]
+    fn test_cms_parallel_estimate_never_underestimates() {
+        let cms = Arc::new(CountMinSketch::new(1 << 14));
+        let keys: Vec<(u64, u32)> = (0..160u64)
+            .map(|i| (splitmix64(0xC0FFEE ^ (i * 0x9E37)), (i % 18) as u32))
+            .collect();
+        let mut handles = Vec::new();
+        for thread in 0..8u32 {
+            let cms = Arc::clone(&cms);
+            let keys = keys.clone();
+            handles.push(std::thread::spawn(move || {
+                for &(key, count) in &keys {
+                    let adds = count / 8 + u32::from(thread < count % 8);
+                    for _ in 0..adds {
+                        cms.add(key);
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        for (key, count) in keys {
+            let est = cms.estimate(key) as u32;
+            assert!(
+                est >= count.min(15),
+                "key {key:#x} estimate {est} fell below min(exact, 15)={count}"
+            );
+        }
+    }
+
     #[test]
     fn test_hll_splitmix64_uniformity_vs_raw_min() {
         // Controlled experiment demonstrating the min(X,Y) left-skew collapse
