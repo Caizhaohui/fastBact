@@ -804,53 +804,88 @@ fn trim_allocator() {
     }
 }
 
-/// Resets `VmHWM` to the current RSS. Linux >= 4.0 accepts `5` on
-/// `/proc/self/clear_refs`. A denied write is ignored.
-fn reset_proc_hwm() {
-    #[cfg(target_os = "linux")]
-    {
-        if std::fs::write("/proc/self/clear_refs", "5\n").is_err() {
-            tracing::debug!("[BUILD_RSS] hwm_reset=failed");
-        }
+/// Read-only snapshot of resident-memory counters from `/proc/self/status`.
+///
+/// `vm_hwm_kb` is the kernel peak since process launch. It is monotonically
+/// non-decreasing. Sampling never writes that counter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ProcRssSample {
+    /// Instantaneous resident set (`VmRSS`), kilobytes.
+    vm_rss_kb: u64,
+    /// Process peak resident set since launch (`VmHWM`), kilobytes.
+    vm_hwm_kb: u64,
+    /// Instantaneous anonymous resident set (`RssAnon`), kilobytes.
+    rss_anon_kb: u64,
+}
+
+impl ProcRssSample {
+    fn vm_rss_mb(self) -> f64 {
+        self.vm_rss_kb as f64 / 1024.0
+    }
+
+    fn vm_hwm_mb(self) -> f64 {
+        self.vm_hwm_kb as f64 / 1024.0
+    }
+
+    fn rss_anon_mb(self) -> f64 {
+        self.rss_anon_kb as f64 / 1024.0
     }
 }
 
-fn proc_status_mb(key: &str) -> f64 {
+fn status_field_kb(line: &str, key: &str) -> Option<u64> {
+    if !line.starts_with(key) {
+        return None;
+    }
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Reads `VmRSS`, `VmHWM`, and `RssAnon` in one pass.
+///
+/// This function only reads `/proc/self/status`. It does not reset the
+/// process high-water mark, and `malloc_trim` must not be treated as a
+/// substitute for that peak: trimming can lower `VmRSS` while `VmHWM` stays.
+fn sample_proc_rss() -> ProcRssSample {
     #[cfg(target_os = "linux")]
     {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            let mut sample = ProcRssSample::default();
             for line in status.lines() {
-                if line.starts_with(key) {
-                    let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 2 {
-                        if let Ok(kb) = parts[1].parse::<f64>() {
-                            return kb / 1024.0;
-                        }
-                    }
+                if let Some(kb) = status_field_kb(line, "VmRSS:") {
+                    sample.vm_rss_kb = kb;
+                } else if let Some(kb) = status_field_kb(line, "VmHWM:") {
+                    sample.vm_hwm_kb = kb;
+                } else if let Some(kb) = status_field_kb(line, "RssAnon:") {
+                    sample.rss_anon_kb = kb;
                 }
             }
+            return sample;
         }
     }
-    0.0
+    ProcRssSample::default()
 }
 
-fn proc_status_anon_mb() -> f64 {
-    proc_status_mb("RssAnon:")
-}
-
-fn log_build_rss(k: usize, point: &str) {
-    reset_proc_hwm();
-    let vmhwm = proc_status_mb("VmHWM:");
-    let vmrss = proc_status_mb("VmRSS:");
-    let rssanon = proc_status_anon_mb();
+/// Logs instantaneous RSS and the untouched process peak.
+///
+/// `baseline` is an earlier read-only snapshot from the same process.
+/// `stage_hwm_delta_mb` is how far the process peak has grown since then.
+/// `stage_rss_delta_mb` is the change in instantaneous RSS and may be
+/// negative after `malloc_trim`. `vmhwm_mb` remains the whole-process peak
+/// in every checkpoint, including post-trim samples.
+fn log_build_rss(k: usize, point: &str, baseline: ProcRssSample) -> ProcRssSample {
+    let sample = sample_proc_rss();
+    let stage_hwm_delta_mb = sample.vm_hwm_kb.saturating_sub(baseline.vm_hwm_kb) as f64 / 1024.0;
+    let stage_rss_delta_mb = (sample.vm_rss_kb as i64 - baseline.vm_rss_kb as i64) as f64 / 1024.0;
     tracing::debug!(
-        "[BUILD_RSS] k={} point={} vmhwm_mb={:.1} vmrss_mb={:.1} rssanon_mb={:.1}",
+        "[BUILD_RSS] k={} point={} vmhwm_mb={:.1} vmrss_mb={:.1} rssanon_mb={:.1} stage_hwm_delta_mb={:.1} stage_rss_delta_mb={:.1} vmhwm_is_process_peak=1 vmrss_is_instantaneous=1",
         k,
         point,
-        vmhwm,
-        vmrss,
-        rssanon
+        sample.vm_hwm_mb(),
+        sample.vm_rss_mb(),
+        sample.rss_anon_mb(),
+        stage_hwm_delta_mb,
+        stage_rss_delta_mb
     );
+    sample
 }
 
 fn accumulate_solid_shards<K: KmerInt>(
@@ -860,7 +895,8 @@ fn accumulate_solid_shards<K: KmerInt>(
     target_solid_cov: Option<u8>,
     genome_size: Option<u64>,
 ) -> Vec<SortedSolidKmerShard<K>> {
-    log_build_rss(k, "build_start");
+    let rss_base = sample_proc_rss();
+    log_build_rss(k, "build_start", rss_base);
     let (est_g, source) = if let Some(g) = genome_size {
         (g.max(50_000), "EXPLICIT_PASSED")
     } else {
@@ -938,7 +974,7 @@ fn accumulate_solid_shards<K: KmerInt>(
         "kmer_cms",
         t_cms.elapsed().as_secs_f64() * 1000.0
     );
-    log_build_rss(k, "after_cms");
+    log_build_rss(k, "after_cms", rss_base);
 
     // Adaptive solid threshold. Mask threshold stays on the historical rule.
     let t_solid = target_solid_cov.unwrap_or(2);
@@ -988,9 +1024,10 @@ fn accumulate_solid_shards<K: KmerInt>(
         }
     });
     let accum_ms = t_accum.elapsed().as_secs_f64() * 1000.0;
-    log_build_rss(k, "after_ingest");
-    // Historical checkpoint name. Field list stays compatible and appends RssAnon.
-    log_build_rss(k, "after_accum");
+    log_build_rss(k, "after_ingest", rss_base);
+    // Historical checkpoint name. Original fields stay in place; stage deltas
+    // and the peak/instantaneous markers are appended.
+    log_build_rss(k, "after_accum", rss_base);
     tracing::debug!(
         "[BUILD_SPAN] k={} span={} ms={:.1}",
         k,
@@ -1000,7 +1037,7 @@ fn accumulate_solid_shards<K: KmerInt>(
 
     // The sketch is only needed while reads are estimated. Drop it before freeze.
     drop(cms);
-    log_build_rss(k, "freeze_start");
+    log_build_rss(k, "freeze_start", rss_base);
     let t_freeze = Instant::now();
     let shards = freeze_owners(owners, k, min_trans_cov);
     tracing::debug!(
@@ -1009,8 +1046,11 @@ fn accumulate_solid_shards<K: KmerInt>(
         "kmer_freeze",
         t_freeze.elapsed().as_secs_f64() * 1000.0
     );
-    log_build_rss(k, "after_freeze");
+    log_build_rss(k, "after_freeze", rss_base);
     trim_allocator();
+    // `vmrss_mb` here is post-trim instantaneous RSS. `vmhwm_mb` is still the
+    // process peak and is not replaced by the trimmed value.
+    log_build_rss(k, "after_freeze_post_trim", rss_base);
     shards
 }
 
@@ -1053,6 +1093,7 @@ pub fn build_cdbg_with_contigs_ext<K: KmerInt>(
     genome_size: Option<u64>,
 ) -> CdbgGraph {
     let t_build = Instant::now();
+    let rss_base = sample_proc_rss();
     let mut shards = accumulate_solid_shards::<K>(bank, contigs, k, target_solid_cov, genome_size);
     let t_walk = Instant::now();
 
@@ -1354,7 +1395,7 @@ pub fn build_cdbg_with_contigs_ext<K: KmerInt>(
         t_walk.elapsed().as_secs_f64() * 1000.0
     );
     drop(shards);
-    log_build_rss(k, "after_walk");
+    log_build_rss(k, "after_walk", rss_base);
 
     // Canonical sequence order is the node-ID order. Circular self-loops are
     // attached here, before the overlap pass, using those final IDs.
@@ -1441,8 +1482,10 @@ pub fn build_cdbg_with_contigs_ext<K: KmerInt>(
         "build_total",
         total_ms
     );
-    log_build_rss(k, "build_end");
+    log_build_rss(k, "build_end", rss_base);
     trim_allocator();
+    // Post-trim instantaneous RSS must not be logged as the whole-process peak.
+    log_build_rss(k, "build_end_post_trim", rss_base);
 
     graph
 }
@@ -2794,22 +2837,101 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_proc_status_mb_linux_vmhwm() {
-        assert!(proc_status_mb("VmHWM:") > 0.0);
-        assert_eq!(proc_status_mb("NoSuchKey:"), 0.0);
+        let sample = sample_proc_rss();
+        assert!(sample.vm_hwm_kb > 0);
+        assert!(sample.vm_hwm_mb() > 0.0);
+        assert!(sample.vm_hwm_kb >= sample.vm_rss_kb);
+        assert_eq!(status_field_kb("NoSuchKey: 1 kB", "VmHWM:"), None);
+        assert_eq!(status_field_kb("VmHWM: not-a-number kB", "VmHWM:"), None);
+        assert_eq!(status_field_kb("VmHWM:\t12345 kB", "VmHWM:"), Some(12345));
     }
 
     #[test]
-    fn test_reset_proc_hwm_tolerates_failure() {
-        reset_proc_hwm();
-        let rss = proc_status_mb("VmRSS:");
-        let anon = proc_status_anon_mb();
-        assert!(rss.is_finite());
-        assert!(anon.is_finite());
-        assert!(anon >= 0.0);
-        #[cfg(target_os = "linux")]
-        {
-            assert!(rss > 0.0);
-            assert!(proc_status_anon_mb() > 0.0 || rss > 0.0);
+    fn test_telemetry_queries_do_not_decrease_vmhwm() {
+        let src_path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/graph/build.rs");
+        let src = std::fs::read_to_string(src_path).expect("read assembly source");
+        let hwm_reset_file = ["clear", "_", "refs"].concat();
+        let hwm_reset_fn = ["reset", "_proc_", "hwm"].concat();
+        let proc_write = ["std::fs::", "write"].concat();
+        assert!(
+            !src.contains(&hwm_reset_file),
+            "assembly telemetry must not reference the kernel HWM reset file"
+        );
+        assert!(
+            !src.contains(&hwm_reset_fn),
+            "assembly telemetry must not keep a high-water reset helper"
+        );
+        assert!(
+            !src.contains(&proc_write),
+            "assembly telemetry must stay read-only"
+        );
+
+        let before = sample_proc_rss();
+        assert!(before.vm_rss_mb().is_finite() && before.vm_rss_mb() >= 0.0);
+        assert!(before.vm_hwm_mb().is_finite() && before.vm_hwm_mb() >= 0.0);
+        assert!(before.rss_anon_mb().is_finite() && before.rss_anon_mb() >= 0.0);
+        assert!(before.vm_hwm_kb >= before.vm_rss_kb);
+
+        let mut ballast = vec![0u8; 64 * 1024 * 1024];
+        for page in ballast.chunks_mut(4096) {
+            page[0] = 1;
+        }
+        std::hint::black_box(ballast.as_ptr());
+        let raised = sample_proc_rss();
+        assert!(raised.vm_hwm_kb >= before.vm_hwm_kb);
+        assert!(raised.vm_hwm_kb >= raised.vm_rss_kb);
+
+        for point in ["build_start", "after_cms", "after_freeze", "build_end"] {
+            let logged = log_build_rss(21, point, before);
+            let now = sample_proc_rss();
+            assert!(
+                logged.vm_hwm_kb >= raised.vm_hwm_kb,
+                "telemetry at {point} reported VmHWM {} below captured peak {}",
+                logged.vm_hwm_kb,
+                raised.vm_hwm_kb
+            );
+            assert!(
+                now.vm_hwm_kb >= raised.vm_hwm_kb,
+                "telemetry at {point} decreased VmHWM from {} to {}",
+                raised.vm_hwm_kb,
+                now.vm_hwm_kb
+            );
+            assert!(logged.vm_hwm_kb >= logged.vm_rss_kb);
+            assert!(now.vm_hwm_kb >= logged.vm_hwm_kb);
+        }
+
+        let peak_kb = sample_proc_rss().vm_hwm_kb;
+        drop(ballast);
+        trim_allocator();
+        let after_trim = sample_proc_rss();
+        let logged = log_build_rss(21, "post_malloc_trim", before);
+        let after_log = sample_proc_rss();
+        assert!(
+            after_trim.vm_hwm_kb >= peak_kb,
+            "malloc_trim decreased VmHWM from {peak_kb} to {}",
+            after_trim.vm_hwm_kb
+        );
+        assert!(
+            logged.vm_hwm_kb >= peak_kb,
+            "post-trim telemetry reported VmHWM {} below process peak {peak_kb}",
+            logged.vm_hwm_kb
+        );
+        assert!(
+            after_log.vm_hwm_kb >= peak_kb,
+            "post-trim telemetry decreased VmHWM from {peak_kb} to {}",
+            after_log.vm_hwm_kb
+        );
+        assert!(after_log.vm_hwm_kb >= logged.vm_hwm_kb);
+        assert!(logged.vm_hwm_kb >= logged.vm_rss_kb);
+        // When the logged instantaneous RSS sits below the captured peak,
+        // the reported peak must remain VmHWM rather than that lower RSS.
+        if logged.vm_rss_kb.saturating_add(4096) < peak_kb {
+            assert!(
+                logged.vm_hwm_kb > logged.vm_rss_kb,
+                "post-trim sample collapsed the process peak onto instantaneous RSS: rss={} hwm={}",
+                logged.vm_rss_kb,
+                logged.vm_hwm_kb
+            );
         }
     }
 
