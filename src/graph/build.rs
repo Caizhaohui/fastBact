@@ -1,6 +1,6 @@
 //! Compacted De Bruijn Graph construction with solid k-mer filtering and unitig compaction.
 
-use crate::common::bitseq::{reverse_complement_ascii, ReadBank, ASCII_TO_2BIT};
+use crate::common::bitseq::{reverse_complement_ascii, BitSeqArena, ReadBank, ASCII_TO_2BIT};
 use crate::common::kmer::KmerInt;
 use crate::common::sketch::CountMinSketch;
 use crate::graph::cdbg::{CdbgGraph, DirUnitigId, GraphEdge, UnitigNode};
@@ -8,6 +8,8 @@ use hashbrown::HashMap;
 use rayon::prelude::*;
 use rustc_hash::FxHasher;
 use std::hash::BuildHasherDefault;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
@@ -224,44 +226,458 @@ impl<K: KmerInt> SortedSolidKmerShard<K> {
     }
 }
 
-/// Builds a Compacted De Bruijn Graph (cDBG) from the `ReadBank`.
-pub fn build_cdbg<K: KmerInt>(
-    bank: &ReadBank,
-    k: usize,
-    target_solid_cov: Option<u8>,
-) -> CdbgGraph {
-    build_cdbg_with_contigs_ext::<K>(bank, &[], k, target_solid_cov, None)
+/// Prefix-owned streaming aggregator (F28-P0, ruling R3).
+///
+/// Counting buckets are the high 10 bits of `prefix16`. Worker `me` owns every
+/// bucket `b` with `b % workers == me` and updates that bucket through a
+/// thread-private map. Foreign events leave in blocks; a full inbox is applied
+/// under the steal lock instead of waiting. Saturating `u16` addition is
+/// commutative, and the freeze re-buckets by `shard_idx` then sorts by `Ord`,
+/// so shard bytes depend only on the multiset of events.
+const PREFIX_BITS: usize = 10;
+const NUM_BUCKETS: usize = 1 << PREFIX_BITS;
+const BLOCK: usize = 1024;
+const INBOX_CAP: usize = 2;
+/// Soft per-bucket resident budget. Exceeding it logs a warning and keeps growing.
+const BUCKET_RSS_LIMIT: usize = 64 << 20;
+const NUM_SHARDS: usize = 64;
+const READ_CHUNK: u32 = 4096;
+
+#[derive(Clone, Copy, Default)]
+struct KmerAcc {
+    cov: u16,
+    edge_counts: [u16; 8],
 }
 
-/// Builds a Compacted De Bruijn Graph (cDBG) from the `ReadBank` with calibrated genome size.
-pub fn build_cdbg_ext<K: KmerInt>(
-    bank: &ReadBank,
-    k: usize,
-    target_solid_cov: Option<u8>,
-    genome_size: Option<u64>,
-) -> CdbgGraph {
-    build_cdbg_with_contigs_ext::<K>(bank, &[], k, target_solid_cov, genome_size)
+#[inline(always)]
+fn shard_idx<K: KmerInt>(kmer: K) -> usize {
+    crate::common::sketch::splitmix64(kmer.to_u64()) as usize & (NUM_SHARDS - 1)
 }
 
-/// Builds a Compacted De Bruijn Graph (cDBG) from the `ReadBank` and optional prior contigs.
-pub fn build_cdbg_with_contigs<K: KmerInt>(
+#[inline(always)]
+fn bucket_of<K: KmerInt>(kmer: K, k: usize) -> usize {
+    (kmer.prefix16(k) as usize) >> (16 - PREFIX_BITS)
+}
+
+#[inline(always)]
+fn bucket_capacity_hint(genome_size: u64) -> usize {
+    let slots = genome_size.saturating_mul(2) / NUM_BUCKETS as u64;
+    usize::try_from(slots).unwrap_or(65_536).clamp(64, 65_536)
+}
+
+#[inline(always)]
+fn apply_acc<K: KmerInt>(map: &mut FxHashMap<K, KmerAcc>, kmer: K, edge: u8, dc: u16, de: u16) {
+    debug_assert!(edge < 8);
+    let acc = map.entry(kmer).or_default();
+    acc.cov = acc.cov.saturating_add(dc);
+    acc.edge_counts[edge as usize] = acc.edge_counts[edge as usize].saturating_add(de);
+}
+
+#[inline(always)]
+fn endpoint_edges<K: KmerInt>(
+    u_can: K,
+    u_rc: bool,
+    v_can: K,
+    v_rc: bool,
+    base: u8,
+    pred: u8,
+) -> [(K, u8); 2] {
+    let edge_u = if !u_rc { base } else { base + 4 };
+    let rc_p = 3 - pred;
+    let edge_v = if !v_rc { rc_p + 4 } else { rc_p };
+    [(u_can, edge_u), (v_can, edge_v)]
+}
+
+fn bucket_resident_bytes<K>(map: &FxHashMap<K, KmerAcc>) -> usize {
+    let slot = std::mem::size_of::<K>()
+        .saturating_add(std::mem::size_of::<KmerAcc>())
+        .saturating_add(1);
+    map.capacity().saturating_mul(slot)
+}
+
+struct PrefixOwners<K: KmerInt> {
+    maps: Vec<Mutex<FxHashMap<K, KmerAcc>>>,
+    inbox: Vec<Mutex<Vec<Vec<(K, u8)>>>>,
+    warned: Vec<AtomicBool>,
+}
+
+impl<K: KmerInt> PrefixOwners<K> {
+    fn new() -> Self {
+        Self {
+            maps: (0..NUM_BUCKETS)
+                .map(|_| Mutex::new(FxHashMap::default()))
+                .collect(),
+            inbox: (0..NUM_BUCKETS)
+                .map(|_| Mutex::new(Vec::with_capacity(INBOX_CAP)))
+                .collect(),
+            warned: (0..NUM_BUCKETS).map(|_| AtomicBool::new(false)).collect(),
+        }
+    }
+
+    fn warn_bytes(&self, bucket: usize, bytes: usize) {
+        if bytes <= BUCKET_RSS_LIMIT {
+            return;
+        }
+        if self.warned[bucket].swap(true, Ordering::Relaxed) {
+            return;
+        }
+        tracing::warn!(
+            "[PREFIX_BUCKET] bucket {} grew to approximately {} bytes (limit {}); continuing to grow",
+            bucket,
+            bytes,
+            BUCKET_RSS_LIMIT
+        );
+    }
+
+    fn note_bucket_growth(&self, bucket: usize, map: &FxHashMap<K, KmerAcc>) {
+        self.warn_bytes(bucket, bucket_resident_bytes(map));
+    }
+
+    /// Returns true when the block was applied under the steal lock.
+    fn deliver(&self, bucket: usize, block: Vec<(K, u8)>) -> bool {
+        {
+            let mut inbox = self.inbox[bucket].lock().unwrap();
+            if inbox.len() < INBOX_CAP {
+                inbox.push(block);
+                return false;
+            }
+        }
+        let bytes = {
+            let mut map = self.maps[bucket].lock().unwrap();
+            for (kmer, edge) in block {
+                apply_acc(&mut map, kmer, edge, 1, 1);
+            }
+            bucket_resident_bytes(&map)
+        };
+        self.warn_bytes(bucket, bytes);
+        true
+    }
+
+    fn merge_local(&self, bucket: usize, local: FxHashMap<K, KmerAcc>) {
+        if local.is_empty() {
+            return;
+        }
+        let bytes = {
+            let mut map = self.maps[bucket].lock().unwrap();
+            if map.is_empty() {
+                *map = local;
+            } else {
+                for (kmer, acc) in local {
+                    let dst = map.entry(kmer).or_default();
+                    dst.cov = dst.cov.saturating_add(acc.cov);
+                    for lane in 0..8 {
+                        dst.edge_counts[lane] =
+                            dst.edge_counts[lane].saturating_add(acc.edge_counts[lane]);
+                    }
+                }
+            }
+            bucket_resident_bytes(&map)
+        };
+        self.warn_bytes(bucket, bytes);
+    }
+}
+
+fn take_inbox<K>(inbox: &Mutex<Vec<Vec<(K, u8)>>>) -> Vec<Vec<(K, u8)>> {
+    let mut guard = inbox.lock().unwrap();
+    if guard.is_empty() {
+        return Vec::new();
+    }
+    let mut blocks = Vec::with_capacity(INBOX_CAP);
+    std::mem::swap(&mut *guard, &mut blocks);
+    blocks
+}
+
+struct WorkerAccum<K: KmerInt> {
+    me: usize,
+    workers: usize,
+    k: usize,
+    local_maps: Vec<FxHashMap<K, KmerAcc>>,
+    local_outbound: Vec<Vec<(K, u8)>>,
+}
+
+impl<K: KmerInt> WorkerAccum<K> {
+    fn new(me: usize, workers: usize, k: usize, hint: usize) -> Self {
+        debug_assert!(workers >= 1 && me < workers);
+        let n_owned = if me >= NUM_BUCKETS {
+            0
+        } else {
+            (NUM_BUCKETS - me + workers - 1) / workers
+        };
+        let local_maps = (0..n_owned)
+            .map(|_| FxHashMap::with_capacity_and_hasher(hint, Default::default()))
+            .collect();
+        let local_outbound = (0..NUM_BUCKETS).map(|_| Vec::new()).collect();
+        Self {
+            me,
+            workers,
+            k,
+            local_maps,
+            local_outbound,
+        }
+    }
+
+    #[inline(always)]
+    fn observe(&mut self, owners: &PrefixOwners<K>, kmer: K, edge: u8) {
+        let b = bucket_of(kmer, self.k);
+        if b % self.workers == self.me {
+            let idx = b / self.workers;
+            apply_acc(&mut self.local_maps[idx], kmer, edge, 1, 1);
+            if self.local_maps[idx].len() & 4095 == 0 {
+                owners.note_bucket_growth(b, &self.local_maps[idx]);
+            }
+            return;
+        }
+        self.local_outbound[b].push((kmer, edge));
+        if self.local_outbound[b].len() == BLOCK {
+            let mut block = Vec::with_capacity(BLOCK);
+            std::mem::swap(&mut self.local_outbound[b], &mut block);
+            if owners.deliver(b, block) {
+                self.drain_owned(owners);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn observe_weighted(&mut self, owners: &PrefixOwners<K>, kmer: K, edge: u8, dc: u16, de: u16) {
+        let b = bucket_of(kmer, self.k);
+        if b % self.workers != self.me {
+            return;
+        }
+        let idx = b / self.workers;
+        apply_acc(&mut self.local_maps[idx], kmer, edge, dc, de);
+        if self.local_maps[idx].len() & 4095 == 0 {
+            owners.note_bucket_growth(b, &self.local_maps[idx]);
+        }
+    }
+
+    fn flush_outbound(&mut self, owners: &PrefixOwners<K>) {
+        for b in 0..NUM_BUCKETS {
+            if self.local_outbound[b].is_empty() {
+                continue;
+            }
+            let mut block = Vec::new();
+            std::mem::swap(&mut self.local_outbound[b], &mut block);
+            let _stole = owners.deliver(b, block);
+        }
+    }
+
+    fn drain_owned(&mut self, owners: &PrefixOwners<K>) {
+        let mut bucket = self.me;
+        for map in &mut self.local_maps {
+            let blocks = take_inbox(&owners.inbox[bucket]);
+            if !blocks.is_empty() {
+                for block in blocks {
+                    for (kmer, edge) in block {
+                        apply_acc(map, kmer, edge, 1, 1);
+                    }
+                }
+                owners.note_bucket_growth(bucket, map);
+            }
+            bucket += self.workers;
+        }
+    }
+
+    fn merge_into(self, owners: &PrefixOwners<K>) {
+        let me = self.me;
+        let workers = self.workers;
+        for (offset, local) in self.local_maps.into_iter().enumerate() {
+            owners.merge_local(me + offset * workers, local);
+        }
+    }
+}
+
+/// Increments the flush barrier if a worker unwinds before arriving normally.
+struct BarrierArrive<'a> {
+    flag: &'a AtomicUsize,
+    pending: bool,
+}
+
+impl Drop for BarrierArrive<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            self.flag.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+fn broadcast_aggregate<K, F>(k: usize, hint: usize, ingest: F) -> PrefixOwners<K>
+where
+    K: KmerInt,
+    F: Fn(&PrefixOwners<K>, &mut WorkerAccum<K>) + Sync,
+{
+    let owners = PrefixOwners::new();
+    let flushed = AtomicUsize::new(0);
+    rayon::broadcast(|ctx| {
+        let mut worker = WorkerAccum::new(ctx.index(), ctx.num_threads(), k, hint);
+        let workers = worker.workers;
+        let mut arrive = BarrierArrive {
+            flag: &flushed,
+            pending: true,
+        };
+        ingest(&owners, &mut worker);
+        worker.flush_outbound(&owners);
+        flushed.fetch_add(1, Ordering::Release);
+        arrive.pending = false;
+        while flushed.load(Ordering::Acquire) < workers {
+            worker.drain_owned(&owners);
+            std::thread::yield_now();
+        }
+        worker.drain_owned(&owners);
+        worker.merge_into(&owners);
+    });
+    owners
+}
+
+fn freeze_owners<K: KmerInt>(
+    owners: PrefixOwners<K>,
+    k: usize,
+    min_trans_cov: u16,
+) -> Vec<SortedSolidKmerShard<K>> {
+    let mut bags: Vec<Vec<(K, KmerAcc)>> = (0..NUM_SHARDS).map(|_| Vec::new()).collect();
+    let mut n_keys = 0usize;
+    let mut max_len = 0usize;
+    let mut max_id = 0usize;
+    for (bucket, mutex) in owners.maps.into_iter().enumerate() {
+        let map = mutex.into_inner().unwrap();
+        let len = map.len();
+        n_keys += len;
+        if len > max_len {
+            max_len = len;
+            max_id = bucket;
+        }
+        for (kmer, acc) in map {
+            bags[shard_idx(kmer)].push((kmer, acc));
+        }
+    }
+    tracing::debug!(
+        "[PREFIX_AGG] k={} buckets={} keys={} max_bucket={} max_bucket_id={} mean_bucket={:.1}",
+        k,
+        NUM_BUCKETS,
+        n_keys,
+        max_len,
+        max_id,
+        n_keys as f64 / NUM_BUCKETS as f64
+    );
+    bags.into_par_iter()
+        .map(|bag| {
+            let mut entries: Vec<(K, SolidKmerNode)> = Vec::with_capacity(bag.len());
+            for (kmer, acc) in bag {
+                let mut mask = 0u8;
+                for e in 0..8 {
+                    if acc.edge_counts[e] >= min_trans_cov {
+                        mask |= 1 << e;
+                    }
+                }
+                if mask != 0 {
+                    entries.push((
+                        kmer,
+                        SolidKmerNode {
+                            cov: (acc.cov / 2).max(1),
+                            mask,
+                            visited: 0,
+                        },
+                    ));
+                }
+            }
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let (kmers, nodes): (Vec<K>, Vec<SolidKmerNode>) = entries.into_iter().unzip();
+            SortedSolidKmerShard::from_sorted(kmers, nodes, k)
+        })
+        .collect()
+}
+
+fn ingest_owned_prior_contig<K: KmerInt>(
+    worker: &mut WorkerAccum<K>,
+    owners: &PrefixOwners<K>,
+    seq: &[u8],
+) {
+    let k = worker.k;
+    if seq.len() < k + 1 {
+        return;
+    }
+    let mut u_fwd = K::from_ascii(&seq[0..k]);
+    let mut u_rev = u_fwd.rev_comp(k);
+    let (mut u_can, mut u_rc) = if u_rev < u_fwd {
+        (u_rev, true)
+    } else {
+        (u_fwd, false)
+    };
+    for i in 0..=(seq.len() - k - 1) {
+        let base = ASCII_TO_2BIT[seq[i + k] as usize];
+        let (v_fwd, v_rev) = K::roll_next(u_fwd, u_rev, base, k);
+        let (v_can, v_rc) = if v_rev < v_fwd {
+            (v_rev, true)
+        } else {
+            (v_fwd, false)
+        };
+        let pred = ASCII_TO_2BIT[seq[i] as usize];
+        for (kmer, edge) in endpoint_edges(u_can, u_rc, v_can, v_rc, base, pred) {
+            // Prior-contig backbone: the historical weights, applied once.
+            worker.observe_weighted(owners, kmer, edge, 100, 1000);
+        }
+        u_fwd = v_fwd;
+        u_rev = v_rev;
+        u_can = v_can;
+        u_rc = v_rc;
+    }
+}
+
+fn ingest_read_range<K: KmerInt>(
+    worker: &mut WorkerAccum<K>,
+    owners: &PrefixOwners<K>,
+    arena: &BitSeqArena,
+    start: u32,
+    end: u32,
+    cms: &CountMinSketch,
+    t_solid: u8,
+) {
+    let k = worker.k;
+    let mut buf = Vec::with_capacity(300);
+    for id in start..end {
+        if (arena.get_len(id) as usize) < k + 1 {
+            continue;
+        }
+        arena.extract_ascii_into(id, &mut buf);
+        let seq = &buf[..];
+        let mut u_fwd = K::from_ascii(&seq[0..k]);
+        let mut u_rev = u_fwd.rev_comp(k);
+        let (mut u_can, mut u_rc) = if u_rev < u_fwd {
+            (u_rev, true)
+        } else {
+            (u_fwd, false)
+        };
+        let mut u_cnt = cms.estimate(u_can.to_u64());
+        for i in 0..=(seq.len() - k - 1) {
+            let base = ASCII_TO_2BIT[seq[i + k] as usize];
+            let (v_fwd, v_rev) = K::roll_next(u_fwd, u_rev, base, k);
+            let (v_can, v_rc) = if v_rev < v_fwd {
+                (v_rev, true)
+            } else {
+                (v_fwd, false)
+            };
+            let v_cnt = cms.estimate(v_can.to_u64());
+            if u_cnt >= t_solid && v_cnt >= t_solid {
+                let pred = ASCII_TO_2BIT[seq[i] as usize];
+                for (kmer, edge) in endpoint_edges(u_can, u_rc, v_can, v_rc, base, pred) {
+                    worker.observe(owners, kmer, edge);
+                }
+            }
+            u_fwd = v_fwd;
+            u_rev = v_rev;
+            u_can = v_can;
+            u_rc = v_rc;
+            u_cnt = v_cnt;
+        }
+    }
+}
+
+fn accumulate_solid_shards<K: KmerInt>(
     bank: &ReadBank,
     contigs: &[Vec<u8>],
     k: usize,
     target_solid_cov: Option<u8>,
-) -> CdbgGraph {
-    build_cdbg_with_contigs_ext::<K>(bank, contigs, k, target_solid_cov, None)
-}
-
-/// Builds a Compacted De Bruijn Graph (cDBG) from the `ReadBank`, optional prior contigs,
-/// and calibrated genome size.
-pub fn build_cdbg_with_contigs_ext<K: KmerInt>(
-    bank: &ReadBank,
-    contigs: &[Vec<u8>],
-    k: usize,
-    target_solid_cov: Option<u8>,
     genome_size: Option<u64>,
-) -> CdbgGraph {
+) -> Vec<SortedSolidKmerShard<K>> {
     let (est_g, source) = if let Some(g) = genome_size {
         (g.max(50_000), "EXPLICIT_PASSED")
     } else {
@@ -332,223 +748,86 @@ pub fn build_cdbg_with_contigs_ext<K: KmerInt>(
         }
     }
 
-    // Adaptive solid threshold
+    // Adaptive solid threshold. Mask threshold stays on the historical rule.
     let t_solid = target_solid_cov.unwrap_or(2);
-
-    const NUM_SHARDS: usize = 64;
-
-    #[derive(Clone, Copy, Default)]
-    struct KmerAcc {
-        cov: u16,
-        edge_counts: [u16; 8],
-    }
-
-    #[inline(always)]
-    fn shard_idx<K: KmerInt>(kmer: K) -> usize {
-        crate::common::sketch::splitmix64(kmer.to_u64()) as usize & (NUM_SHARDS - 1)
-    }
-
-    struct ThreadBuffer<K: KmerInt> {
-        shards: Vec<Vec<(K, u8)>>,
-    }
-
-    impl<K: KmerInt> ThreadBuffer<K> {
-        fn new() -> Self {
-            let mut shards = Vec::with_capacity(NUM_SHARDS);
-            for _ in 0..NUM_SHARDS {
-                shards.push(Vec::with_capacity(2048));
-            }
-            Self { shards }
-        }
-
-        #[inline(always)]
-        fn push(
-            &mut self,
-            s_idx: usize,
-            kmer: K,
-            edge: u8,
-            mutexes: &[std::sync::Mutex<FxHashMap<K, KmerAcc>>],
-        ) {
-            self.shards[s_idx].push((kmer, edge));
-            if self.shards[s_idx].len() >= 2048 {
-                self.flush_shard(s_idx, mutexes);
-            }
-        }
-
-        fn flush_shard(
-            &mut self,
-            s_idx: usize,
-            mutexes: &[std::sync::Mutex<FxHashMap<K, KmerAcc>>],
-        ) {
-            let buf = &mut self.shards[s_idx];
-            if buf.is_empty() {
-                return;
-            }
-            let mut lock = mutexes[s_idx].lock().unwrap();
-            for &(kmer, edge) in buf.iter() {
-                let acc = lock.entry(kmer).or_default();
-                acc.cov = acc.cov.saturating_add(1);
-                acc.edge_counts[edge as usize] = acc.edge_counts[edge as usize].saturating_add(1);
-            }
-            buf.clear();
-        }
-
-        fn flush_all(&mut self, mutexes: &[std::sync::Mutex<FxHashMap<K, KmerAcc>>]) {
-            for s in 0..NUM_SHARDS {
-                self.flush_shard(s, mutexes);
-            }
-        }
-    }
-
-    let shard_mutexes: Vec<std::sync::Mutex<FxHashMap<K, KmerAcc>>> = (0..NUM_SHARDS)
-        .map(|_| std::sync::Mutex::new(FxHashMap::default()))
-        .collect();
-
-    // 1. Prior contigs get heavy backbone support (guaranteed solid transitions)
-    for c in contigs {
-        if c.len() >= k + 1 {
-            let mut u_fwd = K::from_ascii(&c[0..k]);
-            let mut u_rev = u_fwd.rev_comp(k);
-            let (mut u_can, mut u_rc) = if u_rev < u_fwd {
-                (u_rev, true)
-            } else {
-                (u_fwd, false)
-            };
-
-            for i in 0..=(c.len() - k - 1) {
-                let base = ASCII_TO_2BIT[c[i + k] as usize];
-                let (v_fwd, v_rev) = K::roll_next(u_fwd, u_rev, base, k);
-                let (v_can, v_rc) = if v_rev < v_fwd {
-                    (v_rev, true)
-                } else {
-                    (v_fwd, false)
-                };
-
-                let edge_u = if !u_rc { base } else { base + 4 };
-                let s_u = shard_idx(u_can);
-                {
-                    let mut lock = shard_mutexes[s_u].lock().unwrap();
-                    let e = lock.entry(u_can).or_default();
-                    e.cov = e.cov.saturating_add(100);
-                    e.edge_counts[edge_u as usize] =
-                        e.edge_counts[edge_u as usize].saturating_add(1000);
-                }
-
-                let p = ASCII_TO_2BIT[c[i] as usize];
-                let rc_p = 3 - p;
-                let edge_v = if !v_rc { rc_p + 4 } else { rc_p };
-                let s_v = shard_idx(v_can);
-                {
-                    let mut lock = shard_mutexes[s_v].lock().unwrap();
-                    let e = lock.entry(v_can).or_default();
-                    e.cov = e.cov.saturating_add(100);
-                    e.edge_counts[edge_v as usize] =
-                        e.edge_counts[edge_v as usize].saturating_add(1000);
-                }
-
-                u_fwd = v_fwd;
-                u_rev = v_rev;
-                u_can = v_can;
-                u_rc = v_rc;
-            }
-        }
-    }
-
-    // 2. Read transitions: chunked parallel extraction using thread buffers and 64 shards
-    for arena in arenas {
-        let chunk_size = 4096;
-        let total_reads = arena.len() as u32;
-        (0..total_reads)
-            .into_par_iter()
-            .chunks(chunk_size)
-            .for_each(|chunk| {
-                let mut buf = Vec::with_capacity(300);
-                let mut tbuf = ThreadBuffer::new();
-                for id in chunk {
-                    if arena.get_len(id) as usize >= k + 1 {
-                        arena.extract_ascii_into(id, &mut buf);
-                        let seq = &buf[..];
-                        let mut u_fwd = K::from_ascii(&seq[0..k]);
-                        let mut u_rev = u_fwd.rev_comp(k);
-                        let (mut u_can, mut u_rc) = if u_rev < u_fwd {
-                            (u_rev, true)
-                        } else {
-                            (u_fwd, false)
-                        };
-                        let mut u_cnt = cms.estimate(u_can.to_u64());
-
-                        for i in 0..=(seq.len() - k - 1) {
-                            let base = ASCII_TO_2BIT[seq[i + k] as usize];
-                            let (v_fwd, v_rev) = K::roll_next(u_fwd, u_rev, base, k);
-                            let (v_can, v_rc) = if v_rev < v_fwd {
-                                (v_rev, true)
-                            } else {
-                                (v_fwd, false)
-                            };
-                            let v_cnt = cms.estimate(v_can.to_u64());
-
-                            if u_cnt >= t_solid && v_cnt >= t_solid {
-                                let edge_u = if !u_rc { base } else { base + 4 };
-                                let s_u = shard_idx(u_can);
-                                tbuf.push(s_u, u_can, edge_u, &shard_mutexes);
-
-                                let p = ASCII_TO_2BIT[seq[i] as usize];
-                                let rc_p = 3 - p;
-                                let edge_v = if !v_rc { rc_p + 4 } else { rc_p };
-                                let s_v = shard_idx(v_can);
-                                tbuf.push(s_v, v_can, edge_v, &shard_mutexes);
-                            }
-
-                            u_fwd = v_fwd;
-                            u_rev = v_rev;
-                            u_can = v_can;
-                            u_rc = v_rc;
-                            u_cnt = v_cnt;
-                        }
-                    }
-                }
-                tbuf.flush_all(&shard_mutexes);
-            });
-    }
-
-    // Drop CMS immediately to release 32-256 MB RAM before graph construction
-    drop(cms);
-
-    // 3. Convert KmerAcc into compact sorted SolidKmerNode shards in parallel.
-    // Ingestion stays on the sharded hash map; only the frozen walk table is compacted.
     let min_trans_cov = if let Some(t) = target_solid_cov {
         t as u16
     } else {
         3
     };
-    let mut shards: Vec<SortedSolidKmerShard<K>> = shard_mutexes
-        .into_par_iter()
-        .map(|mutex| {
-            let map = mutex.into_inner().unwrap();
-            let mut entries: Vec<(K, SolidKmerNode)> = Vec::with_capacity(map.len());
-            for (kmer, acc) in map {
-                let mut mask = 0u8;
-                for e in 0..8 {
-                    if acc.edge_counts[e] >= min_trans_cov {
-                        mask |= 1 << e;
-                    }
-                }
-                if mask != 0 {
-                    entries.push((
-                        kmer,
-                        SolidKmerNode {
-                            cov: (acc.cov / 2).max(1),
-                            mask,
-                            visited: 0,
-                        },
-                    ));
-                }
+    let hint = bucket_capacity_hint(est_g);
+
+    let mut read_chunks: Vec<(usize, u32, u32)> = Vec::new();
+    for (arena_idx, arena) in arenas.iter().enumerate() {
+        let total = arena.len() as u32;
+        let mut start = 0u32;
+        while start < total {
+            let end = start.saturating_add(READ_CHUNK).min(total);
+            read_chunks.push((arena_idx, start, end));
+            start = end;
+        }
+    }
+    let next_chunk = AtomicUsize::new(0);
+
+    let owners = broadcast_aggregate(k, hint, |owners, worker| {
+        for contig in contigs {
+            ingest_owned_prior_contig(worker, owners, contig);
+        }
+        loop {
+            let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+            if idx >= read_chunks.len() {
+                break;
             }
-            entries.sort_unstable_by_key(|&(kmer, _)| kmer);
-            let (kmers, nodes): (Vec<K>, Vec<SolidKmerNode>) = entries.into_iter().unzip();
-            SortedSolidKmerShard::from_sorted(kmers, nodes, k)
-        })
-        .collect();
+            let (arena_idx, start, end) = read_chunks[idx];
+            ingest_read_range(worker, owners, arenas[arena_idx], start, end, &cms, t_solid);
+            worker.drain_owned(owners);
+        }
+    });
+
+    // Drop CMS before the frozen table is built.
+    drop(cms);
+    freeze_owners(owners, k, min_trans_cov)
+}
+
+/// Builds a Compacted De Bruijn Graph (cDBG) from the `ReadBank`.
+pub fn build_cdbg<K: KmerInt>(
+    bank: &ReadBank,
+    k: usize,
+    target_solid_cov: Option<u8>,
+) -> CdbgGraph {
+    build_cdbg_with_contigs_ext::<K>(bank, &[], k, target_solid_cov, None)
+}
+
+/// Builds a Compacted De Bruijn Graph (cDBG) from the `ReadBank` with calibrated genome size.
+pub fn build_cdbg_ext<K: KmerInt>(
+    bank: &ReadBank,
+    k: usize,
+    target_solid_cov: Option<u8>,
+    genome_size: Option<u64>,
+) -> CdbgGraph {
+    build_cdbg_with_contigs_ext::<K>(bank, &[], k, target_solid_cov, genome_size)
+}
+
+/// Builds a Compacted De Bruijn Graph (cDBG) from the `ReadBank` and optional prior contigs.
+pub fn build_cdbg_with_contigs<K: KmerInt>(
+    bank: &ReadBank,
+    contigs: &[Vec<u8>],
+    k: usize,
+    target_solid_cov: Option<u8>,
+) -> CdbgGraph {
+    build_cdbg_with_contigs_ext::<K>(bank, contigs, k, target_solid_cov, None)
+}
+
+/// Builds a Compacted De Bruijn Graph (cDBG) from the `ReadBank`, optional prior contigs,
+/// and calibrated genome size.
+pub fn build_cdbg_with_contigs_ext<K: KmerInt>(
+    bank: &ReadBank,
+    contigs: &[Vec<u8>],
+    k: usize,
+    target_solid_cov: Option<u8>,
+    genome_size: Option<u64>,
+) -> CdbgGraph {
+    let mut shards = accumulate_solid_shards::<K>(bank, contigs, k, target_solid_cov, genome_size);
 
     // Steps 4 and 5 collect candidates. Node IDs are assigned only after the
     // canonical sequence sort so shard walk order cannot leak into the graph.
@@ -921,6 +1200,7 @@ mod tests {
     use crate::common::kmer::KmerInt;
     use crate::common::sketch::splitmix64;
     use crate::graph::cdbg::{CdbgGraph, DirUnitigId, GraphEdge};
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
     fn test_verification_gate_circular_repeat_compaction() {
@@ -1492,5 +1772,593 @@ mod tests {
                 "circular unitig must carry the forward self-loop"
             );
         }
+    }
+
+    fn with_threads<T: Send>(threads: usize, body: impl FnOnce() -> T + Send) -> T {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(body)
+    }
+
+    fn dna_seq(len: usize, seed: u64) -> Vec<u8> {
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let mut state = seed;
+        let mut seq = vec![b'A'; len];
+        for base in &mut seq {
+            state = splitmix64(state);
+            *base = alphabet[(state % 4) as usize];
+        }
+        seq
+    }
+
+    fn payload_vectors<K: KmerInt>(shards: &[SortedSolidKmerShard<K>]) -> Vec<Vec<(K, u16, u8)>> {
+        assert_eq!(shards.len(), NUM_SHARDS);
+        shards
+            .iter()
+            .enumerate()
+            .map(|(s, shard)| {
+                assert_eq!(shard.prefix_index().len(), 65_537);
+                assert_eq!(shard.prefix_index()[65536] as usize, shard.len());
+                assert!(shard.prefix_index().windows(2).all(|w| w[0] <= w[1]));
+                if shard.is_empty() {
+                    assert!(shard.prefix_index().iter().all(|&i| i == 0));
+                }
+                let mut rows = Vec::with_capacity(shard.len());
+                for (i, (kmer, node)) in shard.kmers().iter().zip(shard.nodes().iter()).enumerate()
+                {
+                    assert_eq!(node.visited, 0);
+                    assert_ne!(node.mask, 0);
+                    assert_eq!(shard_idx(*kmer), s);
+                    let p = kmer.prefix16(shard.k()) as usize;
+                    let start = shard.prefix_index()[p] as usize;
+                    let end = shard.prefix_index()[p + 1] as usize;
+                    assert!(start <= i && i < end, "prefix directory missed a key");
+                    rows.push((*kmer, node.cov, node.mask));
+                }
+                assert!(rows.windows(2).all(|w| w[0].0 < w[1].0));
+                rows
+            })
+            .collect()
+    }
+
+    fn oracle_records<K: KmerInt>(
+        events: &[(K, u8)],
+        priors: &[(K, u8)],
+        min_trans: u16,
+    ) -> Vec<Vec<(K, u16, u8)>> {
+        let mut cov: BTreeMap<K, u32> = BTreeMap::new();
+        let mut lanes: BTreeMap<K, [u32; 8]> = BTreeMap::new();
+        let mut bump = |kmer: K, edge: u8, dc: u32, de: u32| {
+            *cov.entry(kmer).or_insert(0) += dc;
+            lanes.entry(kmer).or_default()[edge as usize] += de;
+        };
+        for &(kmer, edge) in events {
+            bump(kmer, edge, 1, 1);
+        }
+        for &(kmer, edge) in priors {
+            bump(kmer, edge, 100, 1000);
+        }
+        let mut shards = vec![Vec::new(); NUM_SHARDS];
+        for (kmer, total_cov) in cov {
+            let counts = lanes.remove(&kmer).unwrap_or([0; 8]);
+            let mut mask = 0u8;
+            for e in 0..8 {
+                let saturated = std::cmp::min(counts[e], u16::MAX as u32) as u16;
+                if saturated >= min_trans {
+                    mask |= 1 << e;
+                }
+            }
+            if mask == 0 {
+                continue;
+            }
+            let c_sat = std::cmp::min(total_cov, u16::MAX as u32) as u16;
+            shards[shard_idx(kmer)].push((kmer, (c_sat / 2).max(1), mask));
+        }
+        for shard in &mut shards {
+            shard.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        shards
+    }
+
+    fn stream_events<K: KmerInt>(
+        k: usize,
+        threads: usize,
+        events: &[(K, u8)],
+        priors: &[(K, u8)],
+        drain_every: Option<usize>,
+        min_trans: u16,
+    ) -> Vec<Vec<(K, u16, u8)>> {
+        with_threads(threads, || {
+            let owners = broadcast_aggregate(k, 64, |owners, worker| {
+                for &(kmer, edge) in priors {
+                    if bucket_of(kmer, k) % worker.workers == worker.me {
+                        worker.observe_weighted(owners, kmer, edge, 100, 1000);
+                    }
+                }
+                let mut seen = 0usize;
+                for (i, &(kmer, edge)) in events.iter().enumerate() {
+                    if i % worker.workers == worker.me {
+                        worker.observe(owners, kmer, edge);
+                        seen += 1;
+                        if let Some(step) = drain_every {
+                            if step > 0 && seen % step == 0 {
+                                worker.drain_owned(owners);
+                            }
+                        }
+                    }
+                }
+            });
+            payload_vectors(&freeze_owners(owners, k, min_trans))
+        })
+    }
+
+    fn distinct_kmers<K: KmerInt>(k: usize, n: usize, seed: u64, skip: &BTreeSet<K>) -> Vec<K> {
+        let mut out = Vec::with_capacity(n);
+        let mut seen = skip.clone();
+        let mut state = seed;
+        let mut guard = 0usize;
+        while out.len() < n {
+            guard += 1;
+            assert!(guard < n * 50 + 1000, "failed to draw distinct k-mers");
+            state = splitmix64(state);
+            let key = K::from_ascii(&dna_seq(k, state));
+            if seen.insert(key) {
+                out.push(key);
+            }
+        }
+        out
+    }
+
+    fn reference_solid_shards<K: KmerInt>(
+        bank: &ReadBank,
+        contigs: &[Vec<u8>],
+        k: usize,
+        target_solid_cov: Option<u8>,
+        genome_size: Option<u64>,
+    ) -> Vec<SortedSolidKmerShard<K>> {
+        let est_g = if let Some(g) = genome_size {
+            g.max(50_000)
+        } else {
+            (bank.total_bases() as u64 / 60).max(50_000)
+        };
+        let cms = CountMinSketch::for_genome_size(est_g);
+        let arenas = [&bank.merged_reads, &bank.pe_forward, &bank.pe_reverse];
+        for arena in arenas {
+            let mut buf = Vec::with_capacity(300);
+            for id in 0..arena.len() as u32 {
+                if (arena.get_len(id) as usize) < k {
+                    continue;
+                }
+                arena.extract_ascii_into(id, &mut buf);
+                let seq = &buf[..];
+                let mut fwd = K::from_ascii(&seq[0..k]);
+                let mut rev = fwd.rev_comp(k);
+                let can = if rev < fwd { rev } else { fwd };
+                cms.add(can.to_u64());
+                for i in k..seq.len() {
+                    let base = ASCII_TO_2BIT[seq[i] as usize];
+                    let (next_fwd, next_rev) = K::roll_next(fwd, rev, base, k);
+                    fwd = next_fwd;
+                    rev = next_rev;
+                    let can = if rev < fwd { rev } else { fwd };
+                    cms.add(can.to_u64());
+                }
+            }
+        }
+        for c in contigs {
+            if c.len() < k {
+                continue;
+            }
+            let mut fwd = K::from_ascii(&c[0..k]);
+            let mut rev = fwd.rev_comp(k);
+            let can = if rev < fwd { rev } else { fwd };
+            for _ in 0..10 {
+                cms.add(can.to_u64());
+            }
+            for i in k..c.len() {
+                let base = ASCII_TO_2BIT[c[i] as usize];
+                let (next_fwd, next_rev) = K::roll_next(fwd, rev, base, k);
+                fwd = next_fwd;
+                rev = next_rev;
+                let can = if rev < fwd { rev } else { fwd };
+                for _ in 0..10 {
+                    cms.add(can.to_u64());
+                }
+            }
+        }
+
+        let t_solid = target_solid_cov.unwrap_or(2);
+        let min_trans_cov = if let Some(t) = target_solid_cov {
+            t as u16
+        } else {
+            3
+        };
+        let mut acc: FxHashMap<K, KmerAcc> = FxHashMap::default();
+        for c in contigs {
+            if c.len() < k + 1 {
+                continue;
+            }
+            let mut u_fwd = K::from_ascii(&c[0..k]);
+            let mut u_rev = u_fwd.rev_comp(k);
+            let (mut u_can, mut u_rc) = if u_rev < u_fwd {
+                (u_rev, true)
+            } else {
+                (u_fwd, false)
+            };
+            for i in 0..=(c.len() - k - 1) {
+                let base = ASCII_TO_2BIT[c[i + k] as usize];
+                let (v_fwd, v_rev) = K::roll_next(u_fwd, u_rev, base, k);
+                let (v_can, v_rc) = if v_rev < v_fwd {
+                    (v_rev, true)
+                } else {
+                    (v_fwd, false)
+                };
+                let edge_u = if !u_rc { base } else { base + 4 };
+                apply_acc(&mut acc, u_can, edge_u, 100, 1000);
+                let pred = ASCII_TO_2BIT[c[i] as usize];
+                let rc_p = 3 - pred;
+                let edge_v = if !v_rc { rc_p + 4 } else { rc_p };
+                apply_acc(&mut acc, v_can, edge_v, 100, 1000);
+                u_fwd = v_fwd;
+                u_rev = v_rev;
+                u_can = v_can;
+                u_rc = v_rc;
+            }
+        }
+        for arena in arenas {
+            let mut buf = Vec::with_capacity(300);
+            for id in 0..arena.len() as u32 {
+                if (arena.get_len(id) as usize) < k + 1 {
+                    continue;
+                }
+                arena.extract_ascii_into(id, &mut buf);
+                let seq = &buf[..];
+                let mut u_fwd = K::from_ascii(&seq[0..k]);
+                let mut u_rev = u_fwd.rev_comp(k);
+                let (mut u_can, mut u_rc) = if u_rev < u_fwd {
+                    (u_rev, true)
+                } else {
+                    (u_fwd, false)
+                };
+                let mut u_cnt = cms.estimate(u_can.to_u64());
+                for i in 0..=(seq.len() - k - 1) {
+                    let base = ASCII_TO_2BIT[seq[i + k] as usize];
+                    let (v_fwd, v_rev) = K::roll_next(u_fwd, u_rev, base, k);
+                    let (v_can, v_rc) = if v_rev < v_fwd {
+                        (v_rev, true)
+                    } else {
+                        (v_fwd, false)
+                    };
+                    let v_cnt = cms.estimate(v_can.to_u64());
+                    if u_cnt >= t_solid && v_cnt >= t_solid {
+                        let edge_u = if !u_rc { base } else { base + 4 };
+                        apply_acc(&mut acc, u_can, edge_u, 1, 1);
+                        let pred = ASCII_TO_2BIT[seq[i] as usize];
+                        let rc_p = 3 - pred;
+                        let edge_v = if !v_rc { rc_p + 4 } else { rc_p };
+                        apply_acc(&mut acc, v_can, edge_v, 1, 1);
+                    }
+                    u_fwd = v_fwd;
+                    u_rev = v_rev;
+                    u_can = v_can;
+                    u_rc = v_rc;
+                    u_cnt = v_cnt;
+                }
+            }
+        }
+
+        let mut bags: Vec<Vec<(K, KmerAcc)>> = (0..NUM_SHARDS).map(|_| Vec::new()).collect();
+        for (kmer, rec) in acc {
+            bags[shard_idx(kmer)].push((kmer, rec));
+        }
+        bags.into_iter()
+            .map(|bag| {
+                let mut entries: Vec<(K, SolidKmerNode)> = Vec::with_capacity(bag.len());
+                for (kmer, rec) in bag {
+                    let mut mask = 0u8;
+                    for e in 0..8 {
+                        if rec.edge_counts[e] >= min_trans_cov {
+                            mask |= 1 << e;
+                        }
+                    }
+                    if mask != 0 {
+                        entries.push((
+                            kmer,
+                            SolidKmerNode {
+                                cov: (rec.cov / 2).max(1),
+                                mask,
+                                visited: 0,
+                            },
+                        ));
+                    }
+                }
+                entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                let (kmers, nodes): (Vec<K>, Vec<SolidKmerNode>) = entries.into_iter().unzip();
+                SortedSolidKmerShard::from_sorted(kmers, nodes, k)
+            })
+            .collect()
+    }
+
+    fn fill_bank(reads: &[Vec<u8>], copies: usize) -> ReadBank {
+        let mut bank = ReadBank::new();
+        for (i, read) in reads.iter().enumerate() {
+            for _ in 0..copies {
+                match i % 3 {
+                    0 => {
+                        bank.merged_reads.push_seq(read);
+                    }
+                    1 => {
+                        bank.pe_forward.push_seq(read);
+                    }
+                    _ => {
+                        bank.pe_reverse.push_seq(read);
+                    }
+                }
+            }
+        }
+        bank
+    }
+
+    #[test]
+    fn test_endpoint_edges_match_historical_formula() {
+        for u_rc in [false, true] {
+            for v_rc in [false, true] {
+                for base in 0..4u8 {
+                    for pred in 0..4u8 {
+                        let edges = endpoint_edges(1u64, u_rc, 2u64, v_rc, base, pred);
+                        let edge_u = if !u_rc { base } else { base + 4 };
+                        let rc_p = 3 - pred;
+                        let edge_v = if !v_rc { rc_p + 4 } else { rc_p };
+                        assert_eq!(edges, [(1u64, edge_u), (2u64, edge_v)]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_bucket_of_is_prefix16_high_bits() {
+        let seq = dna_seq(31, 0xBEEF);
+        let kmer = <u64 as KmerInt>::from_ascii(&seq);
+        assert_eq!(
+            bucket_of(kmer, 31),
+            (kmer.prefix16(31) as usize) >> (16 - PREFIX_BITS)
+        );
+        assert!(bucket_of(kmer, 31) < NUM_BUCKETS);
+    }
+
+    fn assert_counter_matches_reference<K: KmerInt>(k: usize, salt: u64) {
+        let min_trans = 3u16;
+        let mut reserved = BTreeSet::new();
+        let specials = distinct_kmers::<K>(k, 6, salt, &reserved);
+        for key in &specials {
+            reserved.insert(*key);
+        }
+        let randoms = distinct_kmers::<K>(k, 24, salt ^ 0xA5A5, &reserved);
+        let saturate = specials[0];
+        let exact = specials[1];
+        let dropped = specials[2];
+        let kept3 = specials[3];
+        let prior_only = specials[4];
+        let two_lane = specials[5];
+        let sat_edge = 1u8;
+        let exact_edge = 4u8;
+        let drop_edge = 2u8;
+        let keep_edge = 6u8;
+
+        let mut events = Vec::new();
+        for _ in 0..70_000 {
+            events.push((saturate, sat_edge));
+        }
+        for _ in 0..7_168 {
+            events.push((exact, exact_edge));
+        }
+        events.push((dropped, drop_edge));
+        events.push((dropped, drop_edge));
+        for _ in 0..3 {
+            events.push((kept3, keep_edge));
+        }
+        events.push((two_lane, 1));
+        events.push((two_lane, 1));
+        for (i, key) in randoms.iter().enumerate() {
+            let edge = (i % 8) as u8;
+            for _ in 0..5 {
+                events.push((*key, edge));
+            }
+        }
+        let priors = vec![
+            (saturate, sat_edge),
+            (exact, exact_edge),
+            (prior_only, 0),
+            (two_lane, 0),
+        ];
+        let expected = oracle_records::<K>(&events, &priors, min_trans);
+        let expect_one = |rows: &Vec<Vec<(K, u16, u8)>>, key: K| -> (u16, u8) {
+            let mut found = None;
+            for shard in rows {
+                for &(cand, cov, mask) in shard {
+                    if cand == key {
+                        assert!(found.is_none(), "key landed in two shards");
+                        found = Some((cov, mask));
+                    }
+                }
+            }
+            found.expect("key missing from frozen table")
+        };
+        assert_eq!(
+            expect_one(&expected, saturate),
+            (u16::MAX / 2, 1 << sat_edge)
+        );
+        assert_eq!(
+            expect_one(&expected, exact),
+            ((7_168u32 + 100) as u16 / 2, 1 << exact_edge)
+        );
+        assert!(expected.iter().flatten().all(|&(key, _, _)| key != dropped));
+        assert_eq!(
+            expect_one(&expected, kept3),
+            ((3u16 / 2).max(1), 1 << keep_edge)
+        );
+        assert_eq!(expect_one(&expected, prior_only), (100 / 2, 1 << 0));
+        assert_eq!(expect_one(&expected, two_lane), ((100 + 2) / 2, 1 << 0));
+
+        let mut reversed = events.clone();
+        reversed.reverse();
+        for threads in [1usize, 3, 8] {
+            let got = stream_events::<K>(k, threads, &events, &priors, None, min_trans);
+            assert_eq!(got, expected, "k={k} threads={threads} direct");
+            let again = stream_events::<K>(k, threads, &events, &priors, None, min_trans);
+            assert_eq!(again, got, "k={k} threads={threads} repeat");
+        }
+        for threads in [1usize, 8] {
+            let drained = stream_events::<K>(k, threads, &events, &priors, Some(256), min_trans);
+            assert_eq!(drained, expected, "k={k} threads={threads} drained");
+            let flipped = stream_events::<K>(k, threads, &reversed, &priors, None, min_trans);
+            assert_eq!(flipped, expected, "k={k} threads={threads} reversed");
+        }
+    }
+
+    #[test]
+    fn test_streaming_counter_matches_reference_all_k() {
+        assert_counter_matches_reference::<u64>(21, 0x2100);
+        assert_counter_matches_reference::<u64>(31, 0x3100);
+        assert_counter_matches_reference::<u128>(33, 0x3300);
+        assert_counter_matches_reference::<[u64; 4]>(65, 0x6500);
+    }
+
+    #[test]
+    fn test_streaming_saturation_includes_contig_weights() {
+        let mut map = FxHashMap::default();
+        let kmer = <u64 as KmerInt>::from_ascii(&dna_seq(31, 9));
+        // Contig weights sit on top of a near-full lane and must saturate, not wrap.
+        apply_acc(&mut map, kmer, 3, u16::MAX - 50, u16::MAX - 500);
+        apply_acc(&mut map, kmer, 3, 100, 1_000);
+        assert_eq!(map[&kmer].cov, u16::MAX);
+        assert_eq!(map[&kmer].edge_counts[3], u16::MAX);
+
+        let priors = [(kmer, 3u8)];
+        let mut events = Vec::new();
+        for _ in 0..70_000 {
+            events.push((kmer, 3u8));
+        }
+        let expected = oracle_records(&events, &priors, 3);
+        for threads in [1usize, 8] {
+            let got = stream_events(31, threads, &events, &priors, None, 3);
+            assert_eq!(got, expected, "threads={threads}");
+            let (_, cov, mask) = *got.iter().flatten().find(|row| row.0 == kmer).unwrap();
+            assert_eq!(cov, u16::MAX / 2);
+            assert_eq!(mask, 1 << 3);
+        }
+    }
+
+    #[test]
+    fn test_streaming_empty_and_tiny_inputs() {
+        let empty = ReadBank::new();
+        let empty_prod = with_threads(4, || {
+            accumulate_solid_shards::<u64>(&empty, &[], 21, None, Some(50_000))
+        });
+        let empty_ref = reference_solid_shards::<u64>(&empty, &[], 21, None, Some(50_000));
+        assert_eq!(payload_vectors(&empty_prod), payload_vectors(&empty_ref));
+        assert!(empty_prod.iter().all(|shard| shard.is_empty()));
+
+        let mut short = ReadBank::new();
+        short.merged_reads.push_seq(b"ACGTACGTACGT");
+        let short_prod = with_threads(1, || {
+            accumulate_solid_shards::<u64>(&short, &[], 21, Some(1), Some(50_000))
+        });
+        let short_ref = reference_solid_shards::<u64>(&short, &[], 21, Some(1), Some(50_000));
+        assert!(short_prod.iter().all(|shard| shard.is_empty()));
+        assert_eq!(payload_vectors(&short_prod), payload_vectors(&short_ref));
+
+        let contig = dna_seq(80, 0xC0);
+        let contig_only = ReadBank::new();
+        let contig_ref = reference_solid_shards::<u64>(
+            &contig_only,
+            &[contig.clone()],
+            21,
+            Some(2),
+            Some(80_000),
+        );
+        assert!(contig_ref.iter().any(|shard| !shard.is_empty()));
+        for threads in [1usize, 8] {
+            let got = with_threads(threads, || {
+                accumulate_solid_shards::<u64>(
+                    &contig_only,
+                    &[contig.clone()],
+                    21,
+                    Some(2),
+                    Some(80_000),
+                )
+            });
+            assert_eq!(
+                payload_vectors(&got),
+                payload_vectors(&contig_ref),
+                "contig-only threads={threads}"
+            );
+        }
+
+        let reads = vec![dna_seq(21 + 1, 0x11), dna_seq(30, 0x12)];
+        let tiny_bank = fill_bank(&reads, 1);
+        let tiny_ref = reference_solid_shards::<u64>(&tiny_bank, &[], 21, Some(1), Some(50_000));
+        let tiny_prod = with_threads(2, || {
+            accumulate_solid_shards::<u64>(&tiny_bank, &[], 21, Some(1), Some(50_000))
+        });
+        assert_eq!(payload_vectors(&tiny_prod), payload_vectors(&tiny_ref));
+    }
+
+    fn assert_pipeline_matches_reference<K: KmerInt>(k: usize, seed: u64) {
+        let mut reads = Vec::new();
+        for i in 0..5u64 {
+            reads.push(dna_seq(k + 36, seed + i * 19));
+        }
+        let contig = dna_seq(k + 28, seed ^ 0x5A5A);
+        let bank = fill_bank(&reads, 3);
+        let reference =
+            reference_solid_shards::<K>(&bank, &[contig.clone()], k, Some(2), Some(80_000));
+        let expected = payload_vectors(&reference);
+        assert!(expected.iter().any(|shard| !shard.is_empty()));
+        for threads in [1usize, 8] {
+            let got = with_threads(threads, || {
+                accumulate_solid_shards::<K>(&bank, &[contig.clone()], k, Some(2), Some(80_000))
+            });
+            assert_eq!(payload_vectors(&got), expected, "k={k} threads={threads}");
+            let again = with_threads(threads, || {
+                accumulate_solid_shards::<K>(&bank, &[contig.clone()], k, Some(2), Some(80_000))
+            });
+            assert_eq!(
+                payload_vectors(&again),
+                expected,
+                "k={k} threads={threads} repeat"
+            );
+        }
+        let mut flipped = reads.clone();
+        flipped.reverse();
+        let shuffled = fill_bank(&flipped, 3);
+        let shuffled_got = with_threads(8, || {
+            accumulate_solid_shards::<K>(&shuffled, &[contig.clone()], k, Some(2), Some(80_000))
+        });
+        assert_eq!(
+            payload_vectors(&shuffled_got),
+            expected,
+            "k={k} shuffled reads"
+        );
+    }
+
+    #[test]
+    fn test_streaming_pipeline_matches_single_threaded_reference() {
+        assert_pipeline_matches_reference::<u64>(21, 0x21);
+        assert_pipeline_matches_reference::<u64>(31, 0x31);
+        assert_pipeline_matches_reference::<u128>(33, 0x33);
+        assert_pipeline_matches_reference::<[u64; 4]>(65, 0x65);
+
+        let molecules = disjoint_linear_sequences(21, 3, 100);
+        let mut reads = Vec::new();
+        for seq in &molecules {
+            reads.extend(tile_reads(seq, 60));
+        }
+        let g1 = with_threads(1, || assemble_reads(&reads, 21));
+        let g8 = with_threads(8, || assemble_reads(&reads, 21));
+        assert_eq!(graph_snapshot(&g1), graph_snapshot(&g8));
     }
 }
