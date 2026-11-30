@@ -104,19 +104,19 @@ pub fn curate_contigs(graph: &CdbgGraph, min_len: usize, min_cov: f32) -> Vec<As
         for kept in &kept_contigs {
             // Check if cand is a circular duplicate: verified canonical
             // rotated/RC sequence equivalence (exact canonical match, or
-            // >= 99% rotated sequence identity with a single contiguous
-            // length-drift insertion), never length proximity alone
-            // (M1B-03, FB-AUD-001.1).
-            if cand.is_circular
-                && kept.is_circular
-                && crate::common::circular::circular_equivalent_drift(
+            // >= 99% rotated sequence identity over max(len_a, len_b) with
+            // at most 1% length drift), never length proximity or raw
+            // substring containment alone (M1B-03, FB-AUD-001.1).
+            if cand.is_circular && kept.is_circular {
+                if crate::common::circular::circular_equivalent_drift(
                     &kept.seq,
                     &cand.seq,
                     CIRCULAR_DEDUP_IDENTITY,
-                )
-            {
-                is_sub = true;
-                break;
+                ) {
+                    is_sub = true;
+                    break;
+                }
+                continue;
             }
 
             if kept.len >= cand.len {
@@ -336,6 +336,54 @@ mod tests {
             1,
             "rotated RC duplicate must be deduplicated"
         );
+    }
+
+    #[test]
+    fn test_m1b03_4000_and_5000_containing_circle_both_survive_curate_contigs() {
+        // M1B-03 P0 regression: a 4,000 bp circular replicon and a 5,000 bp
+        // circular replicon containing that exact 4,000 bp sequence plus a
+        // 1,000 bp distinct internal segment share at most 80% identity over
+        // max(len_a, len_b). BOTH circular replicons must survive curation
+        // regardless of rotation (both contiguous and internal-split layouts).
+        let c4k = gen_seq(0x0001_4000, 4_000);
+        let distinct_1k = gen_seq(0x0AA9_1000, 1_000);
+
+        // Layout 1: 1,000 bp distinct segment inserted internally into c4k.
+        let mut c5k_internal = Vec::with_capacity(5_000);
+        c5k_internal.extend_from_slice(&c4k[..2_000]);
+        c5k_internal.extend_from_slice(&distinct_1k);
+        c5k_internal.extend_from_slice(&c4k[2_000..]);
+        assert_eq!(c5k_internal.len(), 5_000);
+
+        let mut graph = CdbgGraph::new(31);
+        push_circular(&mut graph, &c4k);
+        push_circular(&mut graph, &c5k_internal);
+        let contigs = curate_contigs(&graph, 500, 2.0);
+        assert_eq!(
+            contigs.len(),
+            2,
+            "both 4,000 bp and 5,000 bp (internal 1 kb insert) circles must survive curation"
+        );
+        assert!(contigs.iter().all(|c| c.is_circular));
+        assert!(contigs.iter().any(|c| c.len == 4_000 && c.seq == c4k));
+        assert!(contigs
+            .iter()
+            .any(|c| c.len == 5_000 && c.seq == c5k_internal));
+
+        // Layout 2: c4k rotated so it appears as a contiguous 4,000 bp substring
+        // of the doubled 5,000 bp circle (would also be dropped if circular vs
+        // circular fell through to linear substring dedup).
+        let c4k_rot = rotate(&c4k, 2_000);
+        let mut graph_rot = CdbgGraph::new(31);
+        push_circular(&mut graph_rot, &c4k_rot);
+        push_circular(&mut graph_rot, &c5k_internal);
+        let contigs_rot = curate_contigs(&graph_rot, 500, 2.0);
+        assert_eq!(
+            contigs_rot.len(),
+            2,
+            "rotated 4,000 bp circle contained in 5,000 bp circle must still survive curation"
+        );
+        assert!(contigs_rot.iter().all(|c| c.is_circular));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Merges overlapping paired-end reads (insert size < 2 * read_len) into long single-end reads
 //! in `ReadBank::merged_reads`, while retaining unmerged pairs in `pe_forward` / `pe_reverse`.
 
-use crate::common::bitseq::{reverse_complement_ascii, ReadBank};
+use crate::common::bitseq::{is_acgt_ascii, reverse_complement_ascii, ReadBank};
 use crate::common::sketch::splitmix64;
 use anyhow::{Context, Result};
 use std::io::BufRead;
@@ -49,46 +49,70 @@ struct AnchoredAdapterMatch {
     mismatches: usize,
 }
 
-fn count_mismatches(a: &[u8], b: &[u8]) -> usize {
-    a.iter()
-        .zip(b.iter())
-        .take_while(|_| true)
-        .filter(|(x, y)| !x.eq_ignore_ascii_case(y))
-        .count()
+/// Counts mismatches between `a` and `b`, returning early as soon as
+/// mismatches exceed `max_mm` (exact for `<= max_mm`).
+#[inline]
+fn count_mismatches_bounded(a: &[u8], b: &[u8], max_mm: usize) -> usize {
+    let mut mm = 0usize;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if !x.eq_ignore_ascii_case(&y) {
+            mm += 1;
+            if mm > max_mm {
+                return mm;
+            }
+        }
+    }
+    mm
 }
 
-fn best_adapter_match(seq: &[u8], min_match: usize) -> Option<AnchoredAdapterMatch> {
-    let mut best: Option<AnchoredAdapterMatch> = None;
-    let consider = |pos: usize, mismatches: usize, best: &mut Option<AnchoredAdapterMatch>| {
-        let candidate = AnchoredAdapterMatch { pos, mismatches };
-        match *best {
-            Some(prev) if (prev.mismatches, prev.pos) <= (mismatches, pos) => {}
-            _ => *best = Some(candidate),
-        }
-    };
+#[inline]
+fn consider_adapter_match(pos: usize, mismatches: usize, best: &mut Option<AnchoredAdapterMatch>) {
+    let candidate = AnchoredAdapterMatch { pos, mismatches };
+    match *best {
+        Some(prev) if (prev.mismatches, prev.pos) <= (mismatches, pos) => {}
+        _ => *best = Some(candidate),
+    }
+}
 
+/// Anchored 3'-suffix adapter match of length `>= min_match` (`<= 1` mismatch).
+fn best_anchored_adapter_match(seq: &[u8], min_match: usize) -> Option<AnchoredAdapterMatch> {
+    let mut best: Option<AnchoredAdapterMatch> = None;
     for adapter in [ADAPTER_TRUSEQ, ADAPTER_NEXTERA, ADAPTER_NEXTERA_RC] {
-        // (a) Anchored suffix match.
         if seq.len() >= min_match {
             let lo = seq.len().saturating_sub(adapter.len());
             let hi = seq.len() - min_match;
             for pos in lo..=hi {
                 let matched = seq.len() - pos;
-                let mm = count_mismatches(&seq[pos..], &adapter[..matched]);
+                let mm = count_mismatches_bounded(
+                    &seq[pos..],
+                    &adapter[..matched],
+                    MAX_ADAPTER_MISMATCHES,
+                );
                 if mm <= MAX_ADAPTER_MISMATCHES {
-                    consider(pos, mm, &mut best);
+                    consider_adapter_match(pos, mm, &mut best);
                 }
             }
         }
+    }
+    best
+}
 
-        // (b) Full adapter contained inside the 3' search window.
+fn best_adapter_match(seq: &[u8], min_match: usize) -> Option<AnchoredAdapterMatch> {
+    let mut best = best_anchored_adapter_match(seq, min_match);
+
+    // (b) Full adapter contained inside the 3' search window.
+    for adapter in [ADAPTER_TRUSEQ, ADAPTER_NEXTERA, ADAPTER_NEXTERA_RC] {
         if seq.len() >= adapter.len() {
             let lo = seq.len().saturating_sub(ADAPTER_SEARCH_WINDOW);
             let hi = seq.len() - adapter.len();
             for pos in lo..=hi {
-                let mm = count_mismatches(&seq[pos..pos + adapter.len()], adapter);
+                let mm = count_mismatches_bounded(
+                    &seq[pos..pos + adapter.len()],
+                    adapter,
+                    MAX_ADAPTER_MISMATCHES,
+                );
                 if mm <= MAX_ADAPTER_MISMATCHES {
-                    consider(pos, mm, &mut best);
+                    consider_adapter_match(pos, mm, &mut best);
                 }
             }
         }
@@ -146,24 +170,20 @@ pub fn trim_adapter_pe<'a>(
     let mut cut1 = se1.map(|m| m.pos).unwrap_or(s1.len());
     let mut cut2 = se2.map(|m| m.pos).unwrap_or(s2.len());
 
-    if se1.is_none() {
-        if let Some(b) = best_adapter_match(s2, MIN_CORROBORATED_ADAPTER_MATCH).or(se2) {
-            if let Some(a) = best_adapter_match(s1, MIN_CORROBORATED_ADAPTER_MATCH) {
+    if se1.is_none() || se2.is_none() {
+        let c1 = se1.or_else(|| best_anchored_adapter_match(s1, MIN_CORROBORATED_ADAPTER_MATCH));
+        if let Some(a) = c1 {
+            let c2 =
+                se2.or_else(|| best_anchored_adapter_match(s2, MIN_CORROBORATED_ADAPTER_MATCH));
+            if let Some(b) = c2 {
                 if a.pos.abs_diff(b.pos) <= CORROBORATION_OFFSET_TOLERANCE {
-                    cut1 = a.pos;
+                    if se1.is_none() {
+                        cut1 = a.pos;
+                    }
                     if se2.is_none() {
                         cut2 = b.pos;
                     }
                 }
-            }
-        }
-    }
-    if se2.is_none() && se1.is_some() {
-        // The single-ended match on mate 1 already set cut1; corroborate
-        // a shorter match on mate 2 at the same insert offset.
-        if let Some(b) = best_adapter_match(s2, MIN_CORROBORATED_ADAPTER_MATCH) {
-            if b.pos.abs_diff(cut1) <= CORROBORATION_OFFSET_TOLERANCE {
-                cut2 = b.pos;
             }
         }
     }
@@ -243,7 +263,9 @@ pub fn merge_read_pair(
         return MergeResult::Unmerged;
     }
 
-    // RC of R2: stack buffer for typical reads <= 512bp to avoid heap allocation
+    // RC of R2: stack buffer for typical reads <= 512bp to avoid heap allocation.
+    // M1B-01 (FB-AUD-003.2): non-ACGT bases propagate the `b'N'` sentinel
+    // (matching `reverse_complement_ascii`) and never alias to `b'A'`.
     let mut stack_rc = [0u8; 512];
     let heap_rc;
     let rc2: &[u8] = if l2 <= 512 {
@@ -253,7 +275,7 @@ pub fn merge_read_pair(
                 b'C' | b'c' => b'G',
                 b'G' | b'g' => b'C',
                 b'T' | b't' => b'A',
-                _ => b'A',
+                _ => b'N',
             };
         }
         &stack_rc[..l2]
@@ -274,7 +296,8 @@ pub fn merge_read_pair(
         let max_allowed = ((d as f64) * max_mismatch_ratio) as usize;
         let mut mismatches = 0usize;
         for i in 0..d {
-            if !s1[i].eq_ignore_ascii_case(&s2[i]) {
+            if !is_acgt_ascii(s1[i]) || !is_acgt_ascii(s2[i]) || !s1[i].eq_ignore_ascii_case(&s2[i])
+            {
                 mismatches += 1;
                 if mismatches > max_allowed {
                     break;
@@ -304,7 +327,8 @@ pub fn merge_read_pair(
         // 1. Prefix from R1 (before overlap)
         merged_seq.extend_from_slice(&r1[..l1 - best_d]);
 
-        // 2. Overlap region: consensus by Phred score
+        // 2. Overlap region: consensus by Phred score (never let an ambiguous
+        //    base override an unambiguous ACGT base; N vs N stays `b'N'`).
         for i in 0..best_d {
             let b1 = r1[l1 - best_d + i];
             let b2 = rc2[i];
@@ -315,11 +339,19 @@ pub fn merge_read_pair(
                 b'I'
             };
 
-            if b1.eq_ignore_ascii_case(&b2) || qual1 >= qual2 {
-                merged_seq.push(b1.to_ascii_uppercase());
-            } else {
-                merged_seq.push(b2.to_ascii_uppercase());
-            }
+            let base = match (is_acgt_ascii(b1), is_acgt_ascii(b2)) {
+                (true, true) => {
+                    if b1.eq_ignore_ascii_case(&b2) || qual1 >= qual2 {
+                        b1.to_ascii_uppercase()
+                    } else {
+                        b2.to_ascii_uppercase()
+                    }
+                }
+                (true, false) => b1.to_ascii_uppercase(),
+                (false, true) => b2.to_ascii_uppercase(),
+                (false, false) => b'N',
+            };
+            merged_seq.push(base);
         }
 
         // 3. Suffix from RC(R2) (after overlap)
@@ -333,6 +365,22 @@ pub fn merge_read_pair(
     } else {
         MergeResult::Unmerged
     }
+}
+
+/// Returns the longest contiguous ACGT-only subslice of `seq`
+/// (M1B-01, `FB-AUD-003.1`).
+///
+/// Fast path returns `seq` unchanged when every base is already ACGT.
+/// When ambiguous (`N`/non-ACGT) bases are present, this trims/splits them
+/// out before 2-bit packing so no ambiguous base can ever alias to `A`.
+#[inline]
+fn longest_clean_acgt_segment(seq: &[u8]) -> &[u8] {
+    if seq.iter().all(|&b| is_acgt_ascii(b)) {
+        return seq;
+    }
+    seq.split(|&b| !is_acgt_ascii(b))
+        .max_by_key(|seg| seg.len())
+        .unwrap_or(&[])
 }
 
 /// RFC 1952 gzip magic bytes.
@@ -486,9 +534,8 @@ pub fn ingest_reads_ext_with_seed<P: AsRef<Path>>(
                 }
 
                 let (t1_seq, t1_q, t2_seq, t2_q) = if enable_trim {
-                    // 1. 3' Adapter Trimming
-                    let (s1_ad, q1_ad) = trim_adapter(&s1, q1);
-                    let (s2_ad, q2_ad) = trim_adapter(&s2, q2);
+                    // 1. 3' Adapter Trimming with PE read-through corroboration (M1B-02)
+                    let ((s1_ad, q1_ad), (s2_ad, q2_ad)) = trim_adapter_pe(&s1, q1, &s2, q2);
 
                     // 2. Sliding window quality trimming
                     let trimmed1 = trim_quality(s1_ad, q1_ad, min_qual, min_len);
@@ -504,33 +551,64 @@ pub fn ingest_reads_ext_with_seed<P: AsRef<Path>>(
                     (None, None, None, None)
                 };
 
-                match (t1_seq, t1_q, t2_seq, t2_q) {
-                    (Some(t1_s), Some(t1_q_val), Some(t2_s), Some(t2_q_val)) => {
-                        stats.retained_read_pairs += 1;
-                        stats.bases_after_trim += t1_s.len() + t2_s.len();
-
-                        if enable_merge {
-                            // 3. FLASH overlap merge attempt
-                            match merge_read_pair(t1_s, t1_q_val, t2_s, t2_q_val, 15, 0.10) {
-                                MergeResult::Merged { seq, .. } => {
+                if let (Some(t1_s), Some(t1_q_val), Some(t2_s), Some(t2_q_val)) =
+                    (t1_seq, t1_q, t2_seq, t2_q)
+                {
+                    let mut merged_handled = false;
+                    if enable_merge {
+                        // 3. FLASH overlap merge attempt
+                        if let MergeResult::Merged { seq, .. } =
+                            merge_read_pair(t1_s, t1_q_val, t2_s, t2_q_val, 15, 0.10)
+                        {
+                            merged_handled = true;
+                            if seq.iter().all(|&b| is_acgt_ascii(b)) {
+                                if seq.len() >= min_len {
+                                    stats.retained_read_pairs += 1;
+                                    stats.bases_after_trim += t1_s.len() + t2_s.len();
                                     stats.merged_pairs_count += 1;
                                     stats.merged_bases += seq.len();
-                                    bank.merged_reads.push_seq(&seq);
+                                    bank.merged_reads
+                                        .push_seq_checked(&seq)
+                                        .expect("validated ACGT merged read");
                                 }
-                                MergeResult::Unmerged => {
-                                    stats.unmerged_pairs_count += 1;
-                                    bank.pe_forward.push_seq(t1_s);
-                                    bank.pe_reverse.push_seq(t2_s);
+                            } else {
+                                // M1B-01: split on ambiguous bases before 2-bit packing
+                                let mut pushed_bases = 0usize;
+                                for seg in seq.split(|&b| !is_acgt_ascii(b)) {
+                                    if seg.len() >= min_len {
+                                        bank.merged_reads
+                                            .push_seq_checked(seg)
+                                            .expect("validated ACGT merged segment");
+                                        pushed_bases += seg.len();
+                                    }
+                                }
+                                if pushed_bases > 0 {
+                                    stats.retained_read_pairs += 1;
+                                    stats.bases_after_trim += pushed_bases;
+                                    stats.merged_pairs_count += 1;
+                                    stats.merged_bases += pushed_bases;
                                 }
                             }
-                        } else {
-                            stats.unmerged_pairs_count += 1;
-                            bank.pe_forward.push_seq(t1_s);
-                            bank.pe_reverse.push_seq(t2_s);
                         }
                     }
-                    _ => {
-                        // Discard pair if below min_len
+
+                    if !merged_handled {
+                        // M1B-01: strip/split ambiguous bases before 2-bit packing while
+                        // preserving strict 1:1 PE mate lockstep (`pe_forward.len() == pe_reverse.len()`).
+                        // If either mate has no clean ACGT segment >= `min_len`, drop the pair together.
+                        let c1 = longest_clean_acgt_segment(t1_s);
+                        let c2 = longest_clean_acgt_segment(t2_s);
+                        if c1.len() >= min_len && c2.len() >= min_len {
+                            stats.retained_read_pairs += 1;
+                            stats.bases_after_trim += c1.len() + c2.len();
+                            stats.unmerged_pairs_count += 1;
+                            bank.pe_forward
+                                .push_seq_checked(c1)
+                                .expect("validated ACGT R1 segment");
+                            bank.pe_reverse
+                                .push_seq_checked(c2)
+                                .expect("validated ACGT R2 segment");
+                        }
                     }
                 }
             }
@@ -919,5 +997,295 @@ mod tests {
         assert!(!is_gzip_magic(&[]));
         assert!(!is_gzip_magic(&[0x1f, 0x8a]));
         assert!(!is_gzip_magic(b"@read_1\n"));
+    }
+
+    // ------------------------------------------------------------------
+    // M1B-01 (FB-AUD-003.1 / 003.2): ambiguous-base merge & ingest guards
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_m1b01_merge_short_read_preserves_n_sentinel() {
+        // Short reads (<= 512 bp) use the stack RC buffer in `merge_read_pair`.
+        // (a) R1 ends with 30 'A's while R2 begins (in RC) with 30 'N's.
+        //     Under the pre-fix `_ => b'A'` bug, RC(R2) became 'A'*30 and
+        //     falsely merged with 0 mismatches! Now R2's 'N' stays `b'N'`
+        //     and must NOT match 'A' (returns Unmerged).
+        let mut r1 = b"CGTACGTACGTACGTACGTA".to_vec();
+        r1.extend_from_slice(&[b'A'; 30]);
+        let r2 = vec![b'N'; 50];
+        let q1 = vec![b'I'; r1.len()];
+        let q2 = vec![b'I'; r2.len()];
+        assert_eq!(
+            merge_read_pair(&r1, &q1, &r2, &q2, 15, 0.10),
+            MergeResult::Unmerged,
+            "ambiguous N in short R2 must never alias to A and trigger a false overlap merge"
+        );
+
+        // (b) Valid 40 bp overlap where R2 has an ambiguous 'N' in its
+        //     non-overlapping suffix (i.e. 5' prefix of R2, which lands at the
+        //     3' tail of RC(R2)): the merged sequence must preserve `b'N'`
+        //     instead of fabricating `b'A'`.
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let frag: Vec<u8> = (0..120)
+            .map(|i| alphabet[(splitmix64(0xB101_0001 + i as u64) % 4) as usize])
+            .collect();
+        let r1_ov = &frag[..80];
+        let mut r2_ov = reverse_complement_ascii(&frag[40..120]);
+        // Position 2 of R2 maps to position 77 of RC(R2) (outside the 40 bp overlap).
+        r2_ov[2] = b'N';
+        let q1_ov = vec![b'I'; r1_ov.len()];
+        let q2_ov = vec![b'I'; r2_ov.len()];
+        match merge_read_pair(r1_ov, &q1_ov, &r2_ov, &q2_ov, 15, 0.10) {
+            MergeResult::Merged { seq, .. } => {
+                assert_eq!(seq.len(), 120);
+                assert_eq!(
+                    seq[117], b'N',
+                    "ambiguous R2 base in short-read stack RC buffer must stay 'N', never 'A'"
+                );
+            }
+            MergeResult::Unmerged => panic!("valid 40 bp overlap should merge"),
+        }
+    }
+
+    #[test]
+    fn test_m1b01_ambiguous_mate_ingest_no_n_to_a_and_pe_lockstep() {
+        // Production ingest must clean/split/drop ambiguous bases BEFORE 2-bit
+        // packing (zero `N -> A` fabrication) while strictly maintaining
+        // `pe_forward.len() == pe_reverse.len()` and exact mate alignment.
+        let tmp = tempfile::tempdir().unwrap();
+        let r1_path = tmp.path().join("ambig_1.fastq");
+        let r2_path = tmp.path().join("ambig_2.fastq");
+
+        // Pair 0: clean unmerged pair (no A's at all so any fabricated A stands out).
+        let p0_r1 = "CGT".repeat(40); // 120 bp, zero 'A's
+        let p0_r2 = "GCT".repeat(40); // 120 bp, zero 'A's
+
+        // Pair 1: R1 has G(45) + N(20) + C(55) (zero 'A's, longest clean = C(55) >= 30);
+        //         R2 is clean TGC(40). Must retain clean segment C(55) paired with R2,
+        //         with ZERO 'A's fabricated from N(20).
+        let p1_r1 = format!("{}{}{}", "G".repeat(45), "N".repeat(20), "C".repeat(55));
+        let p1_r2 = "TGC".repeat(40);
+
+        // Pair 2: R1 is heavily N-fragmented (no clean segment >= 30 bp),
+        //         while R2 is clean 120 bp. The ENTIRE pair must be dropped
+        //         together so pe_forward / pe_reverse indices never shift!
+        let p2_r1 = "ACGTNNNNACGTNNNN".repeat(7); // max clean segment = 4 bp < 30
+        let p2_r2 = "CTG".repeat(40);
+
+        // Pair 3: overlapping pair with an ambiguous 'N' tail on R1 (pos 1)
+        //         that merges and splits cleanly without N->A fabrication.
+        let frag_chars: String = (0..180)
+            .map(|i| match splitmix64(0xB101_0009 + i as u64) % 3 {
+                0 => 'C',
+                1 => 'G',
+                _ => 'T',
+            })
+            .collect(); // zero 'A's in entire fragment!
+        let mut p3_r1_bytes = frag_chars.as_bytes()[..120].to_vec();
+        p3_r1_bytes[1] = b'N'; // classic cycle-2 N (not in overlap)
+        let p3_r1 = String::from_utf8(p3_r1_bytes).unwrap();
+        // RC of C/G/T contains C/G/A; construct p3_r2 cleanly from frag[60..180]
+        let p3_r2_bytes = reverse_complement_ascii(&frag_chars.as_bytes()[60..180]);
+        let p3_r2 = String::from_utf8(p3_r2_bytes).unwrap();
+
+        // Pair 4: trailing clean unmerged pair — verifies mate indices did not
+        //         shift after Pair 2 was dropped. (Uses non-complementary C/G/T
+        //         motifs so R1 and RC(R2) do not accidentally overlap-merge.)
+        let p4_r1 = "CCGTT".repeat(24);
+        let p4_r2 = "CGGTT".repeat(24);
+
+        let pairs = [
+            ("pair0", p0_r1.as_str(), p0_r2.as_str()),
+            ("pair1", p1_r1.as_str(), p1_r2.as_str()),
+            ("pair2", p2_r1.as_str(), p2_r2.as_str()),
+            ("pair3", p3_r1.as_str(), p3_r2.as_str()),
+            ("pair4", p4_r1.as_str(), p4_r2.as_str()),
+        ];
+
+        let mut fq1 = String::new();
+        let mut fq2 = String::new();
+        for (name, s1, s2) in pairs {
+            fq1.push_str(&format!("@{name}\n{s1}\n+\n{}\n", "I".repeat(s1.len())));
+            fq2.push_str(&format!("@{name}\n{s2}\n+\n{}\n", "I".repeat(s2.len())));
+        }
+        std::fs::write(&r1_path, fq1).unwrap();
+        std::fs::write(&r2_path, fq2).unwrap();
+
+        let (bank, stats) =
+            ingest_reads_ext_with_seed(&r1_path, &r2_path, 1.0, 30, 20, true, true, 0).unwrap();
+
+        // Strict PE mate lockstep invariant
+        assert_eq!(
+            bank.pe_forward.len(),
+            bank.pe_reverse.len(),
+            "PE mate arenas must stay in strict lockstep"
+        );
+        // Pairs 0, 1, 4 survive as unmerged PE (Pair 2 dropped, Pair 3 merged).
+        assert_eq!(bank.pe_forward.len(), 3);
+        assert_eq!(bank.merged_reads.len(), 1);
+        assert_eq!(stats.input_read_pairs, 5);
+        assert_eq!(stats.retained_read_pairs, 4);
+
+        // Verify exact mate pairing and ZERO N->A fabrications across all retained reads.
+        assert_eq!(bank.pe_forward.extract_ascii(0), p0_r1.as_bytes());
+        assert_eq!(bank.pe_reverse.extract_ascii(0), p0_r2.as_bytes());
+
+        let retained_p1_r1 = bank.pe_forward.extract_ascii(1);
+        assert_eq!(retained_p1_r1, "C".repeat(55).as_bytes());
+        assert!(
+            !retained_p1_r1.contains(&b'A'),
+            "N(20) in pair1 R1 must never fabricate 'A' bases"
+        );
+        assert_eq!(bank.pe_reverse.extract_ascii(1), p1_r2.as_bytes());
+
+        // Pair 4 must remain aligned at index 2 after Pair 2 was dropped.
+        assert_eq!(bank.pe_forward.extract_ascii(2), p4_r1.as_bytes());
+        assert_eq!(bank.pe_reverse.extract_ascii(2), p4_r2.as_bytes());
+
+        // Merged Pair 3 must split off the cycle-2 'N' and contain zero 'A's.
+        let merged_p3 = bank.merged_reads.extract_ascii(0);
+        assert_eq!(merged_p3, &frag_chars.as_bytes()[2..]);
+        assert!(
+            !merged_p3.contains(&b'A'),
+            "cycle-2 'N' in merged pair3 must never fabricate an 'A'"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // M1B-02 (FB-AUD-007.1): 5 Mb random-genome FP rate & PE ingest wiring
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_m1b02_5mb_random_genome_fp_rate_below_1e_6() {
+        // Generate a 5 Mb random uniform synthetic genome and tile 150 bp reads
+        // across it. Assert measured false-positive adapter trim rate < 1e-6
+        // per read (retiring the pre-M1B ~887 false cuts / 5 Mb defect).
+        const GENOME_LEN: usize = 5_000_000;
+        const READ_LEN: usize = 150;
+        const STEP: usize = 5; // 999,971 tiled 150 bp reads across 5 Mb
+
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let mut genome = Vec::with_capacity(GENOME_LEN);
+        let mut state: u64 = 0x5A0B_0002_CAFE_BEEF;
+        for _ in 0..GENOME_LEN {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            genome.push(alphabet[((state >> 62) & 0b11) as usize]);
+        }
+
+        let qual = [b'I'; READ_LEN];
+        let mut total_reads = 0usize;
+        let mut false_cuts = 0usize;
+        let mut pos = 0usize;
+        while pos + READ_LEN <= GENOME_LEN {
+            let read = &genome[pos..pos + READ_LEN];
+            let (trimmed, _) = trim_adapter(read, &qual);
+            if trimmed.len() < READ_LEN {
+                false_cuts += 1;
+            }
+            total_reads += 1;
+            pos += STEP;
+        }
+
+        // Also check PE trimming FP rate on 200,000 random uncorroborated pairs
+        // drawn from the same 5 Mb genome (300 bp insert spacing).
+        let mut pe_reads = 0usize;
+        let mut pe_false_cuts = 0usize;
+        let mut p = 0usize;
+        while p + 450 <= GENOME_LEN && pe_reads < 200_000 {
+            let r1 = &genome[p..p + READ_LEN];
+            let r2 = &genome[p + 300..p + 300 + READ_LEN];
+            let ((t1, _), (t2, _)) = trim_adapter_pe(r1, &qual, r2, &qual);
+            if t1.len() < READ_LEN {
+                pe_false_cuts += 1;
+            }
+            if t2.len() < READ_LEN {
+                pe_false_cuts += 1;
+            }
+            pe_reads += 2;
+            p += 50;
+        }
+
+        let se_fp_rate = false_cuts as f64 / total_reads as f64;
+        let pe_fp_rate = pe_false_cuts as f64 / pe_reads as f64;
+        assert!(
+            total_reads >= 999_000,
+            "expected ~1M tiled reads across 5 Mb genome, got {total_reads}"
+        );
+        assert!(
+            se_fp_rate < 1e-6,
+            "single-end adapter FP rate {se_fp_rate:.3e} ({false_cuts}/{total_reads}) >= 1e-6"
+        );
+        assert!(
+            pe_fp_rate < 1e-6,
+            "paired-end adapter FP rate {pe_fp_rate:.3e} ({pe_false_cuts}/{pe_reads}) >= 1e-6"
+        );
+    }
+
+    #[test]
+    fn test_m1b02_production_ingest_pe_readthrough_corroboration() {
+        // Positive control for production ingest PE wiring (M1B-02):
+        // A 137 bp insert sequenced with 150 bp reads carries a 13 bp TruSeq
+        // read-through tail (`AGATCGGAAGAGC`) on BOTH mates. Single-end
+        // `trim_adapter` rejects 13 bp (< 15 bp), so ONLY live `trim_adapter_pe`
+        // wiring in `ingest_reads_ext_with_seed` trims both mates to 137 bp.
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let insert: Vec<u8> = (0..137)
+            .map(|i| alphabet[(splitmix64(0xAD02_1234 + i as u64) % 4) as usize])
+            .collect();
+        let insert_rc = reverse_complement_ascii(&insert);
+        let tail13 = b"AGATCGGAAGAGC";
+
+        let mut r1 = insert.clone();
+        r1.extend_from_slice(tail13);
+        let mut r2 = insert_rc.clone();
+        r2.extend_from_slice(tail13);
+        let q = vec![b'I'; r1.len()];
+
+        // Control: single-end `trim_adapter` leaves both 13 bp tails untouched.
+        assert_eq!(trim_adapter(&r1, &q).0.len(), 150);
+        assert_eq!(trim_adapter(&r2, &q).0.len(), 150);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let r1_path = tmp.path().join("pe_rt_1.fastq");
+        let r2_path = tmp.path().join("pe_rt_2.fastq");
+        let q_str = "I".repeat(r1.len());
+        std::fs::write(
+            &r1_path,
+            format!("@rt_pair\n{}\n+\n{}\n", String::from_utf8_lossy(&r1), q_str),
+        )
+        .unwrap();
+        std::fs::write(
+            &r2_path,
+            format!("@rt_pair\n{}\n+\n{}\n", String::from_utf8_lossy(&r2), q_str),
+        )
+        .unwrap();
+
+        // 1. With merge disabled, both retained mates must be trimmed to 137 bp.
+        let (bank_unmerged, _) =
+            ingest_reads_ext_with_seed(&r1_path, &r2_path, 1.0, 30, 20, true, false, 0).unwrap();
+        assert_eq!(bank_unmerged.pe_forward.len(), 1);
+        assert_eq!(bank_unmerged.pe_reverse.len(), 1);
+        assert_eq!(
+            bank_unmerged.pe_forward.extract_ascii(0),
+            insert,
+            "production ingest must trim corroborated 13 bp adapter tail from R1"
+        );
+        assert_eq!(
+            bank_unmerged.pe_reverse.extract_ascii(0),
+            insert_rc,
+            "production ingest must trim corroborated 13 bp adapter tail from R2"
+        );
+
+        // 2. With merge enabled, the trimmed mates merge cleanly into the exact 137 bp insert.
+        let (bank_merged, _) =
+            ingest_reads_ext_with_seed(&r1_path, &r2_path, 1.0, 30, 20, true, true, 0).unwrap();
+        assert_eq!(bank_merged.merged_reads.len(), 1);
+        assert_eq!(
+            bank_merged.merged_reads.extract_ascii(0),
+            insert,
+            "trimmed read-through pair must merge to the exact 137 bp insert"
+        );
     }
 }

@@ -1111,10 +1111,11 @@ mod tests {
         );
 
         // (b) The same plasmid rebuilt with a 100 bp contiguous length
-        // drift (> k2 + 10 = 89): the drift-tolerant equivalence keeps a
-        // single copy; the old length gate would have transferred a
-        // duplicate alongside the drifted rebuild.
-        let p = gen(0xE0A1_0003, 5_000);
+        // drift (> k2 + 10 = 89) on a 12,000 bp replicon (12,000 / 12,100 =
+        // 99.17% >= 99%): the drift-tolerant equivalence keeps a single copy;
+        // the old length gate would have transferred a duplicate alongside
+        // the drifted rebuild.
+        let p = gen(0xE0A1_0003, 12_000);
         let insertion = gen(0xE0A1_0004, 100);
         let mut drifted = insertion.clone();
         drifted.extend_from_slice(&p);
@@ -1143,6 +1144,182 @@ mod tests {
             circular_seqs(&new_graph).len(),
             1,
             "rotated rebuild of the same plasmid must retain a single copy"
+        );
+    }
+
+    #[test]
+    fn test_m1b04_full_upgrade_multik_paths_rescue_and_dedup_circular_plasmids() {
+        // M1B-04 (FB-AUD-001.2): exercises the FULL `upgrade_multik_ext` and
+        // `upgrade_multik` paths (not just the rescue helper directly):
+        //   1. A branching chromosome with a 2-copy 50 bp repeat guarantees
+        //      `has_branching == true` at k1 = 31 so the k2 = 63 upgrade
+        //      actually executes (`executed == true`).
+        //   2. Distinct 4,000 bp plasmid `p1` (tiled with 55 bp reads: forms a
+        //      circle at k1 = 31, cannot rebuild at k2 = 63 -> must be rescued)
+        //      co-occurs with distinct 4,040 bp plasmid `p2` (tiled with 120 bp
+        //      reads: survives rebuild circularly at k2 = 63). Even though
+        //      |4040 - 4000| = 40 <= k2 + 10 = 73, BOTH plasmids must survive!
+        //   3. A 99.8%-identical copy of `p2` carrying 8 substitutions across
+        //      the 8 legacy seed positions in `prev_graph` must NOT trigger a
+        //      duplicate transfer when `p2` rebuilds at k2 = 63.
+        use crate::graph::build::build_cdbg;
+
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let gen = |seed: u64, len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| alphabet[(splitmix64(seed.wrapping_add(i as u64)) % 4) as usize])
+                .collect()
+        };
+
+        // Branching linear chromosome with a 2-copy 50 bp repeat.
+        let l1 = gen(0xB400_0001, 400);
+        let rep = gen(0xB400_5000, 50);
+        let mid = gen(0xB400_A000, 400);
+        let r2 = gen(0xB400_F000, 400);
+        let mut chrom = Vec::new();
+        chrom.extend_from_slice(&l1);
+        chrom.extend_from_slice(&rep);
+        chrom.extend_from_slice(&mid);
+        chrom.extend_from_slice(&rep);
+        chrom.extend_from_slice(&r2);
+
+        // Two distinct similar-length circular plasmids (4,000 bp and 4,040 bp).
+        let p1 = gen(0xB411_0001, 4_000);
+        let p2 = gen(0xB499_8002, 4_040);
+
+        let mut bank = ReadBank::new();
+        // Tile chromosome at 120 bp so it branches at k1=31 and resolves at k2=63.
+        for _ in 0..5 {
+            for start in (0..=chrom.len() - 120).step_by(10) {
+                bank.merged_reads.push_seq(&chrom[start..start + 120]);
+            }
+        }
+        // Tile p1 at 55 bp (< k2=63, >= k1=31): circular at k1=31, absent at k2=63.
+        let mut p1_doubled = p1.clone();
+        p1_doubled.extend_from_slice(&p1);
+        for _ in 0..5 {
+            for start in (0..p1.len()).step_by(5) {
+                bank.merged_reads.push_seq(&p1_doubled[start..start + 55]);
+            }
+        }
+        // Tile p2 at 120 bp (>= k2=63): circular at both k1=31 and k2=63.
+        let mut p2_doubled = p2.clone();
+        p2_doubled.extend_from_slice(&p2);
+        for _ in 0..5 {
+            for start in (0..p2.len()).step_by(10) {
+                bank.merged_reads.push_seq(&p2_doubled[start..start + 120]);
+            }
+        }
+
+        let k1 = 31usize;
+        let k2 = 63usize;
+        let mut base_graph = build_cdbg::<u64>(&bank, k1, Some(3));
+        simplify_graph(&mut base_graph);
+
+        let circular_seqs = |g: &CdbgGraph| -> Vec<Vec<u8>> {
+            g.nodes
+                .iter()
+                .filter(|n| !n.is_deleted && n.is_circular)
+                .map(|n| g.get_unitig_seq(n.id))
+                .collect()
+        };
+
+        // Precondition: both plasmids exist as circular unitigs at k1 = 31,
+        // and the chromosome has genuine branching.
+        assert_eq!(
+            circular_seqs(&base_graph).len(),
+            2,
+            "k1=31 graph must start with both circular plasmids"
+        );
+        assert!(
+            base_graph.nodes.iter().any(|n| !n.is_deleted
+                && !n.is_circular
+                && (n.edges_fwd.len() > 1 || n.edges_rev.len() > 1)),
+            "k1=31 graph must be branching so upgrade_multik does not early-exit"
+        );
+
+        // (a) Test full `upgrade_multik_ext`: both distinct similar-length
+        //     plasmids survive (p1 rescued despite |4040-4000| = 40 <= k2+10).
+        let mut g_ext = base_graph.clone();
+        let res = upgrade_multik_ext::<u128>(&mut g_ext, &bank, k2, Some(50_000), None);
+        assert!(
+            res.executed,
+            "upgrade_multik_ext must execute, got {:?}",
+            res.early_stop_reason
+        );
+        let circ_ext = circular_seqs(&g_ext);
+        assert_eq!(
+            circ_ext.len(),
+            2,
+            "upgrade_multik_ext must preserve both 4,000 bp and 4,040 bp plasmids"
+        );
+        assert_eq!(
+            circ_ext
+                .iter()
+                .filter(|s| crate::common::circular::circular_equivalent(s, &p1, 0.99))
+                .count(),
+            1
+        );
+        assert_eq!(
+            circ_ext
+                .iter()
+                .filter(|s| crate::common::circular::circular_equivalent(s, &p2, 0.99))
+                .count(),
+            1
+        );
+
+        // (b) Test full `upgrade_multik` wrapper with a 99.8%-identical copy of
+        //     `p2` carrying 8 substitutions on the 8 legacy seed offsets: must
+        //     recognize the rebuilt `p2` and emit ZERO duplicate circular nodes.
+        let mut g_mut = base_graph.clone();
+        let mut p2_mut = p2.clone();
+        for si in 0..8usize {
+            let pos = si * (p2.len() - 31) / 8 + 15;
+            p2_mut[pos] = match p2_mut[pos] {
+                b'A' => b'C',
+                _ => b'A',
+            };
+        }
+        // Replace p2's circular node sequence in prev_graph with the 8-sub variant.
+        let mut replaced = false;
+        for node in &mut g_mut.nodes {
+            if !node.is_deleted
+                && node.is_circular
+                && crate::common::circular::circular_equivalent(
+                    &g_mut.arena.extract_ascii(node.seq_id),
+                    &p2,
+                    0.99,
+                )
+            {
+                let new_seq_id = g_mut.arena.push_seq(&p2_mut);
+                node.seq_id = new_seq_id;
+                node.seq_len = p2_mut.len() as u32;
+                replaced = true;
+                break;
+            }
+        }
+        assert!(replaced, "must locate p2 circular node in prev_graph");
+
+        upgrade_multik::<u128>(&mut g_mut, &bank, k2);
+        let circ_mut = circular_seqs(&g_mut);
+        assert_eq!(
+            circ_mut.len(),
+            2,
+            "upgrade_multik must detect 99.8%-identical circle with 8 seed substitutions and not transfer a duplicate"
+        );
+        assert_eq!(
+            circ_mut
+                .iter()
+                .filter(|s| crate::common::circular::circular_equivalent(s, &p1, 0.99))
+                .count(),
+            1
+        );
+        assert_eq!(
+            circ_mut
+                .iter()
+                .filter(|s| crate::common::circular::circular_equivalent(s, &p2, 0.99))
+                .count(),
+            1
         );
     }
 }

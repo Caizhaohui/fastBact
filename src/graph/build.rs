@@ -2177,7 +2177,11 @@ mod tests {
 
         let graph = build_cdbg_with_contigs::<u64>(&bank, &[n_contig], k, Some(2));
 
-        let is_homopolymer = |seq: &[u8]| seq.len() > 1 && seq.iter().all(|&b| b == seq[0]);
+        let is_homopolymer = |seq: &[u8]| !seq.is_empty() && seq.iter().all(|&b| b == seq[0]);
+        assert!(
+            is_homopolymer(b"A"),
+            "predicate must catch 1-base bare homopolymer cycles (e.g., A^k self-loop)"
+        );
         let active: Vec<Vec<u8>> = graph
             .nodes
             .iter()
@@ -2196,6 +2200,11 @@ mod tests {
             );
             assert!(!seq.contains(&b'N'), "ambiguous base leaked into a unitig");
         }
+        assert_eq!(
+            active.len(),
+            1,
+            "only the clean reference unitig must exist (no spurious homopolymer cycle)"
+        );
         assert!(
             active.iter().any(|seq| seq.len() >= 300),
             "the clean reference unitig must survive"

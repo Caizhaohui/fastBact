@@ -14,7 +14,10 @@
 //! for `>= 99%`-identity pairs; deliberately distinct sequences share no
 //! exact seed and score `0.0`.
 
-use crate::common::bitseq::reverse_complement_ascii;
+use crate::common::bitseq::{reverse_complement_ascii, Base};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use std::cmp::Reverse;
 
 /// Lexicographically least rotation start (Booth's algorithm). Linear in `seq.len()`.
 pub fn least_rotation_index(seq: &[u8]) -> usize {
@@ -80,11 +83,16 @@ pub fn canonicalize_circular_seq(seq: &[u8]) -> Vec<u8> {
 /// identity search (protects against pathological periodic circles).
 const MAX_CANDIDATE_ROTATIONS: usize = 64;
 
-/// Number of seed positions sampled from the shorter sequence.
-const NUM_SEEDS: usize = 8;
+/// Disjoint seed length (21-mer fits in 42 bits of `u64`).
+/// Tiling the shorter circle with disjoint 21-mers guarantees by the
+/// pigeonhole principle that `>= 99%`-identical circles (`<= 1%` mismatches
+/// plus at most one contiguous insertion breakpoint) always retain intact
+/// seeds voting for the exact true rotation (M1B-04).
+const SEED_LEN: usize = 21;
 
-/// Nominal seed length; clamped for short circles.
-const SEED_LEN: usize = 31;
+/// Maximum offsets recorded per repeated 21-mer seed (bounds work on
+/// homopolymer/low-complexity circles while preserving rotation discovery).
+const MAX_OFFSETS_PER_SEED: usize = 8;
 
 /// Returns `true` when `a` and `b` represent the same circular sequence:
 /// exact canonical rotated/RC equivalence, or best-rotation identity
@@ -99,28 +107,44 @@ pub fn circular_equivalent(a: &[u8], b: &[u8], min_identity: f64) -> bool {
     best_identity(a, b, 0) >= min_identity
 }
 
-/// Length-drift-tolerant variant of [`circular_equivalent`] (M1B-04,
-/// `FB-AUD-001.2` high-identity fallback).
+/// Length-drift-tolerant variant of [`circular_equivalent`] (M1B-03 / M1B-04,
+/// `FB-AUD-001.1` / `FB-AUD-001.2` high-identity fallback).
 ///
 /// When the sequences differ in length, the shorter circle is embedded in
 /// the longer one, tolerating one contiguous insertion of the length
-/// difference; identity is measured over the shorter sequence.
+/// difference; aligned matches are strictly divided by `max(len_a, len_b)`
+/// and `min(len_a, len_b) * 100 >= max(len_a, len_b) * 99` is enforced so a
+/// shorter replicon embedded inside a larger distinct replicon (e.g., 4 kb vs
+/// 5 kb with a 1 kb distinct cassette) can never score as equivalent.
 pub fn circular_equivalent_drift(a: &[u8], b: &[u8], min_identity: f64) -> bool {
     if a.len() == b.len() {
         return circular_equivalent(a, b, min_identity);
     }
     let (shorter, longer) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    // Exact integer length-ratio guard (`>= 99%`) plus float threshold guard.
+    if shorter.len() * 100 < longer.len() * 99 {
+        return false;
+    }
+    if (shorter.len() as f64) / (longer.len() as f64) < min_identity {
+        return false;
+    }
     best_identity(shorter, longer, longer.len() - shorter.len()) >= min_identity
 }
 
 /// Best identity of `shorter` against rotations of `longer` and of
 /// `rc(longer)`, with `drift = longer.len() - shorter.len()`.
+///
+/// Identity is strictly `aligned_matches / max(len_a, len_b)` =
+/// `(shorter.len() - best_mm) / longer.len()`.
 fn best_identity(shorter: &[u8], longer: &[u8], drift: usize) -> f64 {
     let n = shorter.len();
     let m = longer.len();
     debug_assert!(n <= m && m - n == drift);
-    if n == 0 {
+    if m == 0 {
         return 1.0;
+    }
+    if n == 0 {
+        return 0.0;
     }
 
     let longer_rc = reverse_complement_ascii(longer);
@@ -131,57 +155,133 @@ fn best_identity(shorter: &[u8], longer: &[u8], drift: usize) -> f64 {
     doubled_rc.extend_from_slice(&longer_rc);
     doubled_rc.extend_from_slice(&longer_rc);
 
-    let mut candidates = Vec::new();
-    collect_rotation_candidates(shorter, &doubled, drift, &mut candidates);
-    collect_rotation_candidates(shorter, &doubled_rc, drift, &mut candidates);
-    candidates.sort_unstable();
-    candidates.dedup();
+    let seed_index = build_disjoint_seed_index(shorter);
+    let fwd_candidates = collect_rotation_candidates(n, &seed_index, &doubled, drift);
+    let rc_candidates = collect_rotation_candidates(n, &seed_index, &doubled_rc, drift);
 
     let mut best_mm = usize::MAX;
-    for &r in &candidates {
+    for &r in &fwd_candidates {
         let mm = alignment_mismatches(shorter, &doubled, r, drift);
         best_mm = best_mm.min(mm);
-        let mm_rc = alignment_mismatches(shorter, &doubled_rc, r, drift);
-        best_mm = best_mm.min(mm_rc);
         if best_mm == 0 {
             break;
+        }
+    }
+    if best_mm > 0 {
+        for &r in &rc_candidates {
+            let mm_rc = alignment_mismatches(shorter, &doubled_rc, r, drift);
+            best_mm = best_mm.min(mm_rc);
+            if best_mm == 0 {
+                break;
+            }
         }
     }
     if best_mm == usize::MAX {
         // No exact seed shared: treat as fully distinct.
         0.0
     } else {
-        1.0 - (best_mm as f64 / n as f64)
+        let matches = n.saturating_sub(best_mm);
+        matches as f64 / m as f64
     }
 }
 
-/// Appends candidate rotations discovered by matching seeds of `shorter`
-/// inside `doubled` (the doubled target circle).
-///
-/// A seed at offset `s` of `shorter` hit at position `q` implies rotation
-/// `q - s` (seed before the drift skip) or `q - s - drift` (seed after it).
-fn collect_rotation_candidates(shorter: &[u8], doubled: &[u8], drift: usize, out: &mut Vec<usize>) {
+/// Encodes a `SEED_LEN`-base slice as a 42-bit 2-bit integer, returning `None`
+/// if any base is non-ACGT.
+#[inline]
+fn encode_seed_2bit(seq: &[u8]) -> Option<u64> {
+    let mut code = 0u64;
+    for &b in seq {
+        let base = Base::from_ascii_checked(b)? as u64;
+        code = (code << 2) | base;
+    }
+    Some(code)
+}
+
+/// Tiles `shorter` with disjoint `SEED_LEN`-mer seeds (plus the trailing
+/// `SEED_LEN`-mer when `shorter.len()` is not a multiple of `SEED_LEN`).
+fn build_disjoint_seed_index(shorter: &[u8]) -> FxHashMap<u64, SmallVec<[usize; 2]>> {
     let n = shorter.len();
-    let m = doubled.len() / 2;
-    let seed_len = SEED_LEN.min(n / NUM_SEEDS).max(1);
-    for si in 0..NUM_SEEDS {
-        let s = si * (n - seed_len) / NUM_SEEDS;
-        let seed = &shorter[s..s + seed_len];
-        for q in 0..m {
-            if &doubled[q..q + seed_len] == seed {
-                let base = q as i64 - s as i64;
-                let r1 = base.rem_euclid(m as i64) as usize;
-                out.push(r1);
-                if drift > 0 {
-                    let r2 = (base - drift as i64).rem_euclid(m as i64) as usize;
-                    out.push(r2);
-                }
-                if out.len() >= MAX_CANDIDATE_ROTATIONS {
-                    return;
-                }
+    let mut index: FxHashMap<u64, SmallVec<[usize; 2]>> = FxHashMap::default();
+    if n < SEED_LEN {
+        return index;
+    }
+    let mut s = 0usize;
+    while s + SEED_LEN <= n {
+        if let Some(code) = encode_seed_2bit(&shorter[s..s + SEED_LEN]) {
+            let entry = index.entry(code).or_default();
+            if entry.len() < MAX_OFFSETS_PER_SEED {
+                entry.push(s);
+            }
+        }
+        s += SEED_LEN;
+    }
+    // Include the final seed window when `n` is not divisible by `SEED_LEN`.
+    let tail = n - SEED_LEN;
+    if tail % SEED_LEN != 0 {
+        if let Some(code) = encode_seed_2bit(&shorter[tail..n]) {
+            let entry = index.entry(code).or_default();
+            if entry.len() < MAX_OFFSETS_PER_SEED {
+                entry.push(tail);
             }
         }
     }
+    index
+}
+
+/// Returns up to [`MAX_CANDIDATE_ROTATIONS`] highest-voted candidate rotations
+/// discovered by rolling a `SEED_LEN`-mer across `doubled` and matching against
+/// `seed_index`.
+///
+/// A seed at offset `s` of `shorter` hit at position `q` implies rotation
+/// `q - s` (seed before the drift skip) or `q - s - drift` (seed after it).
+fn collect_rotation_candidates(
+    shorter_len: usize,
+    seed_index: &FxHashMap<u64, SmallVec<[usize; 2]>>,
+    doubled: &[u8],
+    drift: usize,
+) -> Vec<usize> {
+    let m = doubled.len() / 2;
+    if shorter_len < SEED_LEN || m <= MAX_CANDIDATE_ROTATIONS {
+        return (0..m).collect();
+    }
+    if seed_index.is_empty() {
+        return Vec::new();
+    }
+
+    let mask: u64 = (1u64 << (2 * SEED_LEN)) - 1;
+    let mut votes: FxHashMap<usize, u32> = FxHashMap::default();
+    let mut rolling = 0u64;
+    let mut valid_run = 0usize;
+
+    let scan_end = m + SEED_LEN - 1;
+    for (idx, &b) in doubled[..scan_end].iter().enumerate() {
+        if let Some(base) = Base::from_ascii_checked(b) {
+            rolling = ((rolling << 2) | (base as u64)) & mask;
+            valid_run += 1;
+            if valid_run >= SEED_LEN {
+                let q = idx + 1 - SEED_LEN;
+                if let Some(offsets) = seed_index.get(&rolling) {
+                    for &s in offsets {
+                        let base_rot = q as i64 - s as i64;
+                        let r1 = base_rot.rem_euclid(m as i64) as usize;
+                        *votes.entry(r1).or_insert(0) += 1;
+                        if drift > 0 {
+                            let r2 = (base_rot - drift as i64).rem_euclid(m as i64) as usize;
+                            *votes.entry(r2).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            rolling = 0;
+            valid_run = 0;
+        }
+    }
+
+    let mut ranked: Vec<(u32, usize)> = votes.into_iter().map(|(r, c)| (c, r)).collect();
+    ranked.sort_unstable_by_key(|&(count, r)| (Reverse(count), r));
+    ranked.truncate(MAX_CANDIDATE_ROTATIONS);
+    ranked.into_iter().map(|(_, r)| r).collect()
 }
 
 /// Minimum mismatch count aligning `shorter` onto the rotation `r` of the
@@ -214,7 +314,6 @@ fn alignment_mismatches(shorter: &[u8], doubled: &[u8], r: usize, drift: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::bitseq::reverse_complement_ascii;
     use crate::common::sketch::splitmix64;
 
     fn gen_seq(seed: u64, len: usize) -> Vec<u8> {
@@ -302,8 +401,9 @@ mod tests {
     #[test]
     fn test_drift_tolerant_equivalence_single_insertion() {
         // FB-AUD-001.2 failure mode (b): same plasmid rebuilt with a length
-        // drift larger than the old k2+10 gate must still be recognized.
-        let n = 5_000;
+        // drift larger than the old k2+10 gate (e.g. 100 bp on a 12,000 bp
+        // circle -> 12,000 / 12,100 = 99.17% >= 99%) must still be recognized.
+        let n = 12_000;
         let a = gen_seq(0xD001_0005, n);
         let insertion = gen_seq(0xD001_0006, 100);
         let mut b = insertion.clone();
@@ -312,6 +412,72 @@ mod tests {
         assert!(circular_equivalent_drift(&a, &b, 0.99));
         // The strict (equal-length) rule must not fire across the drift.
         assert!(!circular_equivalent(&a, &b, 0.99));
+
+        // A 100 bp insertion on a 5,000 bp circle covers only 5,000 / 5,100 =
+        // 98.04% < 99% of the longer sequence and must be rejected.
+        let short_a = gen_seq(0xD001_0015, 5_000);
+        let mut short_b = insertion;
+        short_b.extend_from_slice(&short_a);
+        assert!(!circular_equivalent_drift(&short_a, &short_b, 0.99));
+    }
+
+    #[test]
+    fn test_m1b03_embedded_4000_in_5000_circle_rejected() {
+        // M1B-03 P0 counterexample: a 4,000 bp circle and a 5,000 bp circle
+        // containing that 4,000 bp sequence + 1,000 bp distinct internal
+        // segment share at most 80% identity over max(len_a, len_b) and must
+        // NEVER be treated as circularly equivalent.
+        let c4k = gen_seq(0xD003_0001, 4_000);
+        let insert_1k = gen_seq(0xD0AA_9999, 1_000);
+        let mut c5k = Vec::with_capacity(5_000);
+        c5k.extend_from_slice(&c4k[..2_000]);
+        c5k.extend_from_slice(&insert_1k);
+        c5k.extend_from_slice(&c4k[2_000..]);
+        assert_eq!(c5k.len(), 5_000);
+
+        let id = best_identity(&c4k, &c5k, 1_000);
+        assert!(
+            (id - 0.80).abs() < 1e-9,
+            "expected exact 0.80 identity (4000/5000), got {id}"
+        );
+        assert!(!circular_equivalent_drift(&c4k, &c5k, 0.99));
+        assert!(!circular_equivalent_drift(&c5k, &c4k, 0.99));
+        assert!(!circular_equivalent_drift(
+            &rotate(&c4k, 1_500),
+            &rotate(&c5k, 2_700),
+            0.99
+        ));
+    }
+
+    #[test]
+    fn test_m1b04_eight_substitutions_on_legacy_seeds_detected() {
+        // M1B-04 adversarial counterexample: 8 substitutions placed directly
+        // on the 8 legacy sampled seed positions (`si * (n - 31) / 8`) yield
+        // 99.8% identity (3,992 / 4,000). Dense disjoint 21-mer seeding must
+        // still find the exact rotation on both forward and RC strands.
+        let n = 4_000usize;
+        let a = gen_seq(0xD004_0001, n);
+        let mut mutated = a.clone();
+        for si in 0..8usize {
+            let pos = si * (n - 31) / 8 + 15;
+            mutated[pos] = match mutated[pos] {
+                b'A' => b'C',
+                _ => b'A',
+            };
+        }
+
+        let rotated = rotate(&mutated, 1_777);
+        let rotated_rc = rotate(&reverse_complement_ascii(&mutated), 2_333);
+        assert!(
+            circular_equivalent(&a, &rotated, 0.99),
+            "99.8%-identical rotated circle with 8 seed substitutions must be detected"
+        );
+        assert!(
+            circular_equivalent(&a, &rotated_rc, 0.99),
+            "99.8%-identical rotated RC circle with 8 seed substitutions must be detected"
+        );
+        assert!(circular_equivalent_drift(&a, &rotated, 0.99));
+        assert!(circular_equivalent_drift(&a, &rotated_rc, 0.99));
     }
 
     #[test]

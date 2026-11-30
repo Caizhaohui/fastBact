@@ -266,6 +266,18 @@ impl BitSeqArena {
         id
     }
 
+    /// Checked append of an ASCII DNA sequence into the 2-bit arena
+    /// (M1B-01, `FB-AUD-003.1`).
+    ///
+    /// Returns `None` without mutating the arena if `ascii` contains any
+    /// non-ACGT byte (preventing silent `N -> A` aliasing).
+    pub fn push_seq_checked(&mut self, ascii: &[u8]) -> Option<u32> {
+        if !ascii.iter().all(|&b| is_acgt_ascii(b)) {
+            return None;
+        }
+        Some(self.push_seq(ascii))
+    }
+
     /// Appends a raw 2-bit sequence slice (each byte in 0..3) into the arena.
     pub fn push_2bit(&mut self, bases: &[u8]) -> u32 {
         let id = self.offsets.len() as u32;
@@ -506,6 +518,21 @@ mod tests {
         for b in b"NNRYKMSWBDHVn.@" {
             assert!(!is_acgt_ascii(*b), "{:?} must not be ACGT", *b as char);
         }
+    }
+
+    #[test]
+    fn test_bitseq_arena_push_seq_checked_rejects_ambiguous() {
+        let mut arena = BitSeqArena::new();
+        assert_eq!(arena.push_seq_checked(b"ACGTNNNNACGT"), None);
+        assert_eq!(arena.push_seq_checked(b"AAAR"), None);
+        assert!(arena.is_empty(), "rejected sequences must not mutate arena");
+        assert_eq!(arena.total_bases(), 0);
+
+        let id = arena
+            .push_seq_checked(b"ACGTacgt")
+            .expect("clean ACGT sequence must pack");
+        assert_eq!(id, 0);
+        assert_eq!(arena.extract_ascii(id), b"ACGTACGT");
     }
 
     #[test]
