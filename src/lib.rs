@@ -11,4 +11,5 @@ pub mod resolve;
 
 pub use cli::parse_and_validate_kmers;
 pub use graph::ResolverLifecycleState;
+pub use polish::{polish_stage, PolishStats};
 pub use resolve::ExspanderError;

@@ -16,7 +16,7 @@ use fastbact::graph::local_multik::upgrade_multik;
 use fastbact::graph::simplify::simplify_graph;
 use fastbact::ingest::estimator::estimate_genome;
 use fastbact::ingest::trim_merge::ingest_reads;
-use fastbact::polish::consensus::polish_contigs;
+use fastbact::polish::consensus::polish_stage;
 use fastbact::polish::output::{curate_contigs, write_outputs};
 use fastbact::resolve::exspander::{resolve_repeats_exspander, ExspanderParams};
 use fastbact::resolve::mapper::map_paired_reads;
@@ -256,16 +256,18 @@ fn test_end_to_end_synthetic_bacterial_assembly() {
 
     // Stage 6: Consensus Polishing & Final Output
     let t4 = Instant::now();
-    // M1A-07 / M1D FB-AUD-006.1 integration hook note: this iterator
-    // deliberately mirrors the current binary behavior (merged_reads +
-    // pe_forward only). `bank.pe_reverse` mates are NOT yet fed to
-    // polishing; the shared Stage-6 library entry point `polish_stage`
-    // feeding merged_reads + pe_forward + pe_reverse lands in M1D
-    // (FB-AUD-006.1), at which point this iterator must be re-wired to it.
-    let read_iter = (0..bank.merged_reads.len())
-        .map(|i| bank.merged_reads.extract_ascii(i as u32))
-        .chain((0..bank.pe_forward.len()).map(|i| bank.pe_forward.extract_ascii(i as u32)));
-    polish_contigs(&mut graph, read_iter, 500);
+    // M1D-01 (FB-AUD-006.1): delegate to the shared library entry point
+    // `polish_stage`, feeding merged_reads + pe_forward + pe_reverse.
+    let polish_stats = polish_stage(&mut graph, &bank, 500);
+    assert_eq!(
+        polish_stats.reads_seen,
+        bank.total_reads(),
+        "polish_stage must inspect all ReadBank pools including pe_reverse"
+    );
+    assert!(
+        polish_stats.rev_mapped_reads > 0,
+        "polish_stage must map reverse-strand / pe_reverse reads"
+    );
 
     let contigs = curate_contigs(&graph, 500, 2.0);
     write_outputs(&graph, &contigs, &outdir).unwrap();

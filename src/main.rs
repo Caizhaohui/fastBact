@@ -8,7 +8,7 @@ use fastbact::graph::build::build_cdbg_ext;
 use fastbact::graph::local_multik::{upgrade_multik_ext, upgrade_multik_legacy};
 use fastbact::ingest::estimator::{estimate_genome, EstimatorConfidence};
 use fastbact::ingest::trim_merge::ingest_reads_ext_with_seed;
-use fastbact::polish::consensus::polish_contigs;
+use fastbact::polish::consensus::polish_stage;
 use fastbact::polish::output::{curate_contigs, write_outputs};
 use fastbact::resolve::exspander::{resolve_repeats_exspander, ExspanderParams};
 use fastbact::resolve::mapper::map_paired_reads;
@@ -578,13 +578,17 @@ fn main() -> Result<()> {
     let t_s6 = Instant::now();
 
     if !args.no_polish {
-        let read_iter = (0..bank.merged_reads.len())
-            .map(|i| bank.merged_reads.extract_ascii(i as u32))
-            .chain((0..bank.pe_forward.len()).map(|i| bank.pe_forward.extract_ascii(i as u32)));
-        let stats = polish_contigs(&mut graph, read_iter, args.min_len);
+        let stats = polish_stage(&mut graph, &bank, args.min_len);
         info!(
-            "Consensus polishing completed: {} bases modified (fwd reads: {}, rev reads: {}, rejected anchors: {})",
-            stats.bases_modified, stats.fwd_mapped_reads, stats.rev_mapped_reads, stats.rejected_anchors
+            "Consensus polishing completed: {} bases modified (reads_seen: {}, fwd reads: {}, rev reads: {}, rejected anchors: {}, rejected mismatches: {}, rejected indel_bursts: {}, unanchored: {})",
+            stats.bases_modified,
+            stats.reads_seen,
+            stats.fwd_mapped_reads,
+            stats.rev_mapped_reads,
+            stats.rejected_anchors,
+            stats.rejected_mismatch_reads,
+            stats.rejected_indel_reads,
+            stats.unanchored_reads,
         );
     }
 
