@@ -46,6 +46,48 @@ fn simplify_upgraded_graph(graph: &mut CdbgGraph, params: Option<&SimplifyParams
     }
 }
 
+/// Rescue gate + transfer for circular replicons across a multi-k rebuild.
+///
+/// M1B-04 (`FB-AUD-001.2`): a prev-graph circular replicon counts as
+/// present in the rebuilt graph only when a new-graph circular node is
+/// canonically rotated/RC equivalent to it (exact canonical match, or the
+/// high-identity fallback that tolerates one contiguous length drift) —
+/// never on `|len_new - len_old| <= k2 + 10` length proximity alone.
+/// Missing distinct replicons are transferred with a bare-cycle self-loop;
+/// transferred sequences are appended to the live presence set so duplicate
+/// prev-graph copies of one replicon never transfer twice.
+fn rescue_circular_replicons(prev_graph: &CdbgGraph, new_graph: &mut CdbgGraph, k2: usize) {
+    let mut present: Vec<Vec<u8>> = new_graph
+        .nodes
+        .iter()
+        .filter(|n| !n.is_deleted && n.is_circular)
+        .map(|n| new_graph.get_unitig_seq(n.id))
+        .collect();
+
+    for old_node in &prev_graph.nodes {
+        if old_node.is_deleted || !old_node.is_circular {
+            continue;
+        }
+        let old_seq = prev_graph.get_unitig_seq(old_node.id);
+        let exists_in_new = present
+            .iter()
+            .any(|seq| crate::common::circular::circular_equivalent_drift(seq, &old_seq, 0.99));
+
+        if !exists_in_new {
+            // Transfer circular node to new_graph
+            let seq_id = new_graph.arena.push_seq(&old_seq);
+            let node_id = new_graph.nodes.len() as u32;
+            let mut node =
+                UnitigNode::new(node_id, seq_id, old_seq.len() as u32, old_node.kmer_cov);
+            node.is_circular = true;
+            let self_dir = DirUnitigId::new(node_id, false);
+            node.add_edge(false, GraphEdge::new(self_dir, (k2 - 1) as u8, 10));
+            new_graph.nodes.push(node);
+            present.push(old_seq);
+        }
+    }
+}
+
 /// Upgrades an existing cDBG graph from k1 to k2 with explicit genome size propagation.
 ///
 /// `simplify_params` is applied to the rebuilt graph. `None` keeps `simplify_graph`.
@@ -127,29 +169,9 @@ pub fn upgrade_multik_ext<K2: KmerInt>(
     simplify_upgraded_graph(&mut new_graph, simplify_params);
 
     // 4. Preserve isolated circular plasmids from prev_graph if not present in new_graph
-    for old_node in &prev_graph.nodes {
-        if !old_node.is_deleted && old_node.is_circular {
-            let old_seq = prev_graph.get_unitig_seq(old_node.id);
-            // Check if this circular plasmid already exists in new_graph (within k2 bp length tolerance)
-            let exists_in_new = new_graph.nodes.iter().any(|n| {
-                !n.is_deleted
-                    && n.is_circular
-                    && ((n.seq_len as i64 - old_seq.len() as i64).abs() <= (k2 as i64 + 10))
-            });
-
-            if !exists_in_new {
-                // Transfer circular node to new_graph
-                let seq_id = new_graph.arena.push_seq(&old_seq);
-                let node_id = new_graph.nodes.len() as u32;
-                let mut node =
-                    UnitigNode::new(node_id, seq_id, old_seq.len() as u32, old_node.kmer_cov);
-                node.is_circular = true;
-                let self_dir = DirUnitigId::new(node_id, false);
-                node.add_edge(false, GraphEdge::new(self_dir, (k2 - 1) as u8, 10));
-                new_graph.nodes.push(node);
-            }
-        }
-    }
+    //    (M1B-04, FB-AUD-001.2: canonical rotated/RC sequence equivalence,
+    //    not length proximity).
+    rescue_circular_replicons(prev_graph, &mut new_graph, k2);
 
     simplify_upgraded_graph(&mut new_graph, simplify_params);
     let (u_after, e_after, _, _) = inspect_graph(&new_graph);
@@ -251,27 +273,10 @@ pub fn upgrade_multik_legacy<K2: KmerInt>(
     );
     simplify_upgraded_graph(&mut new_graph, simplify_params);
 
-    for old_node in &prev_graph.nodes {
-        if !old_node.is_deleted && old_node.is_circular {
-            let old_seq = prev_graph.get_unitig_seq(old_node.id);
-            let exists_in_new = new_graph.nodes.iter().any(|n| {
-                !n.is_deleted
-                    && n.is_circular
-                    && ((n.seq_len as i64 - old_seq.len() as i64).abs() <= (k2 as i64 + 10))
-            });
-
-            if !exists_in_new {
-                let seq_id = new_graph.arena.push_seq(&old_seq);
-                let node_id = new_graph.nodes.len() as u32;
-                let mut node =
-                    UnitigNode::new(node_id, seq_id, old_seq.len() as u32, old_node.kmer_cov);
-                node.is_circular = true;
-                let self_dir = DirUnitigId::new(node_id, false);
-                node.add_edge(false, GraphEdge::new(self_dir, (k2 - 1) as u8, 10));
-                new_graph.nodes.push(node);
-            }
-        }
-    }
+    // Preserve isolated circular plasmids from prev_graph if not present in
+    // new_graph (M1B-04, FB-AUD-001.2: canonical rotated/RC sequence
+    // equivalence, not length proximity).
+    rescue_circular_replicons(prev_graph, &mut new_graph, k2);
 
     simplify_upgraded_graph(&mut new_graph, simplify_params);
     let (u_after, e_after, _, _) = inspect_graph(&new_graph);
@@ -1019,6 +1024,125 @@ mod tests {
             &marker,
             true,
             "legacy upgrade retains the shallow dead end with RDE disabled",
+        );
+    }
+
+    #[test]
+    fn test_multik_circular_rescue_uses_sequence_equivalence() {
+        // M1B-04 (FB-AUD-001.2): the multi-k circular rescue gate must
+        // recognize prev-graph circular replicons in the rebuilt graph by
+        // canonical rotated/RC sequence equivalence, never by
+        // `|len_new - len_old| <= k2 + 10` length proximity.
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let gen = |seed: u64, len: usize| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(len);
+            for i in 0..len {
+                let mixed = splitmix64(seed.wrapping_add(i as u64));
+                buf.push(alphabet[(mixed % 4) as usize]);
+            }
+            buf
+        };
+        let rotate = |seq: &[u8], by: usize| -> Vec<u8> {
+            let n = seq.len();
+            let by = by % n;
+            let mut out = Vec::with_capacity(n);
+            out.extend_from_slice(&seq[by..]);
+            out.extend_from_slice(&seq[..by]);
+            out
+        };
+        let push_circular = |graph: &mut CdbgGraph, seq: &[u8]| -> u32 {
+            let id = push_node(graph, seq);
+            let overlap = graph.k.saturating_sub(1).min(255) as u8;
+            let node = &mut graph.nodes[id as usize];
+            node.is_circular = true;
+            node.add_edge(
+                false,
+                GraphEdge::new(DirUnitigId::new(id, false), overlap, 10),
+            );
+            id
+        };
+        let circular_seqs = |graph: &CdbgGraph| -> Vec<Vec<u8>> {
+            graph
+                .nodes
+                .iter()
+                .filter(|n| !n.is_deleted && n.is_circular)
+                .map(|n| graph.get_unitig_seq(n.id))
+                .collect()
+        };
+        let k2 = 79usize;
+
+        // (a) Two DISTINCT similar-length plasmids (5,000 / 5,050 bp) where
+        // only the 5,050 bp plasmid survives the rebuild circularly: the
+        // 5,000 bp plasmid must be rescued by sequence non-identity. The
+        // old length gate (|diff| = 50 <= k2 + 10 = 89) suppressed the
+        // rescue and silently dropped the missing plasmid. The seeds are far
+        // apart: adjacent splitmix64 seeds produce streams shifted by one
+        // base (~99.98% identical), which the equivalence gate would
+        // legitimately treat as one replicon.
+        let p1 = gen(0xE0A1_0001, 5_000);
+        let p2 = gen(0xEAAB_4002, 5_050);
+        let mut prev = CdbgGraph::new(31);
+        push_circular(&mut prev, &p1);
+        push_circular(&mut prev, &p2);
+        let mut new_graph = CdbgGraph::new(k2);
+        push_circular(&mut new_graph, &rotate(&p2, 1_234));
+
+        rescue_circular_replicons(&prev, &mut new_graph, k2);
+
+        let circular = circular_seqs(&new_graph);
+        assert_eq!(
+            circular.len(),
+            2,
+            "missing 5,000 bp plasmid must be rescued; rebuilt 5,050 bp plasmid must not duplicate"
+        );
+        assert_eq!(
+            circular
+                .iter()
+                .filter(|seq| crate::common::circular::circular_equivalent(seq, &p1, 0.99))
+                .count(),
+            1
+        );
+        assert_eq!(
+            circular
+                .iter()
+                .filter(|seq| crate::common::circular::circular_equivalent(seq, &p2, 0.99))
+                .count(),
+            1
+        );
+
+        // (b) The same plasmid rebuilt with a 100 bp contiguous length
+        // drift (> k2 + 10 = 89): the drift-tolerant equivalence keeps a
+        // single copy; the old length gate would have transferred a
+        // duplicate alongside the drifted rebuild.
+        let p = gen(0xE0A1_0003, 5_000);
+        let insertion = gen(0xE0A1_0004, 100);
+        let mut drifted = insertion.clone();
+        drifted.extend_from_slice(&p);
+        let mut prev = CdbgGraph::new(31);
+        push_circular(&mut prev, &p);
+        let mut new_graph = CdbgGraph::new(k2);
+        push_circular(&mut new_graph, &rotate(&drifted, 777));
+
+        rescue_circular_replicons(&prev, &mut new_graph, k2);
+
+        assert_eq!(
+            circular_seqs(&new_graph).len(),
+            1,
+            "drifted rebuild of the same plasmid must retain a single copy"
+        );
+
+        // (c) A pure rotation of the same plasmid: single copy retained.
+        let mut prev = CdbgGraph::new(31);
+        push_circular(&mut prev, &p);
+        let mut new_graph = CdbgGraph::new(k2);
+        push_circular(&mut new_graph, &rotate(&p, 173));
+
+        rescue_circular_replicons(&prev, &mut new_graph, k2);
+
+        assert_eq!(
+            circular_seqs(&new_graph).len(),
+            1,
+            "rotated rebuild of the same plasmid must retain a single copy"
         );
     }
 }

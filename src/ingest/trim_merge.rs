@@ -9,88 +9,166 @@ use anyhow::{Context, Result};
 use std::io::BufRead;
 use std::path::Path;
 
-/// Standard adapter prefixes for 3' clipping.
-pub const ADAPTER_TRUSEQ: &[u8] = b"AGATCGGAAGAGC";
+/// Full Illumina TruSeq universal 3' adapter (33 bp). The A3-era constant
+/// carried only the 13 bp `AGATCGGAAGAGC` prefix; the full adapter prefix is
+/// required so the M1B-02 anchored match rule can demand `>= 15 bp`.
+pub const ADAPTER_TRUSEQ: &[u8] = b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCA";
 pub const ADAPTER_NEXTERA: &[u8] = b"AGATGTGTATAAGAGACAG";
 pub const ADAPTER_NEXTERA_RC: &[u8] = b"CTGTCTCTTATACACATCT";
 
-/// Trims 3' adapter sequences if detected with high confidence near the read end.
-pub fn trim_adapter<'a>(seq: &'a [u8], qual: &'a [u8]) -> (&'a [u8], &'a [u8]) {
-    if seq.len() < 10 {
-        return (seq, qual);
+/// Minimum anchored adapter match accepted without pair corroboration
+/// (M1B-02, `FB-AUD-007.1`). A `>= 15 bp` match with `<= 1` mismatch kept
+/// 3'-anchored to the read end has a random-genome false-positive rate of
+/// ~6e-8 per read (vs ~1.5e-3 for the retired unanchored 10 bp rule).
+pub const MIN_ANCHORED_ADAPTER_MATCH: usize = 15;
+/// Minimum per-mate anchored match when the mate pair corroborates the
+/// adapter read-through (both mates show the adapter at the same implied
+/// insert offset).
+pub const MIN_CORROBORATED_ADAPTER_MATCH: usize = 10;
+const MAX_ADAPTER_MISMATCHES: usize = 1;
+/// Tolerance between the two mates' corroborated adapter start offsets.
+const CORROBORATION_OFFSET_TOLERANCE: usize = 2;
+/// 3' search window for fully-contained adapter matches.
+const ADAPTER_SEARCH_WINDOW: usize = 100;
+
+/// Best verified adapter match inside a single read (M1B-02, `FB-AUD-007.1`).
+///
+/// Two rules are accepted:
+/// - **Anchored:** the read suffix `read[pos..]` is a prefix of the adapter
+///   (`read.len() - pos <= adapter.len()`), with at least `min_match`
+///   matching bases and at most [`MAX_ADAPTER_MISMATCHES`] mismatches.
+///   Read-through adapters physically run into the read end.
+/// - **Contained:** the full adapter appears inside the read with at most
+///   [`MAX_ADAPTER_MISMATCHES`] mismatches (covers reads fully inside the
+///   adapter plus adapter + trailing index sequence).
+///
+/// Ranking: fewest mismatches, then leftmost position.
+#[derive(Clone, Copy, Debug)]
+struct AnchoredAdapterMatch {
+    pos: usize,
+    mismatches: usize,
+}
+
+fn count_mismatches(a: &[u8], b: &[u8]) -> usize {
+    a.iter()
+        .zip(b.iter())
+        .take_while(|_| true)
+        .filter(|(x, y)| !x.eq_ignore_ascii_case(y))
+        .count()
+}
+
+fn best_adapter_match(seq: &[u8], min_match: usize) -> Option<AnchoredAdapterMatch> {
+    let mut best: Option<AnchoredAdapterMatch> = None;
+    let consider = |pos: usize, mismatches: usize, best: &mut Option<AnchoredAdapterMatch>| {
+        let candidate = AnchoredAdapterMatch { pos, mismatches };
+        match *best {
+            Some(prev) if (prev.mismatches, prev.pos) <= (mismatches, pos) => {}
+            _ => *best = Some(candidate),
+        }
+    };
+
+    for adapter in [ADAPTER_TRUSEQ, ADAPTER_NEXTERA, ADAPTER_NEXTERA_RC] {
+        // (a) Anchored suffix match.
+        if seq.len() >= min_match {
+            let lo = seq.len().saturating_sub(adapter.len());
+            let hi = seq.len() - min_match;
+            for pos in lo..=hi {
+                let matched = seq.len() - pos;
+                let mm = count_mismatches(&seq[pos..], &adapter[..matched]);
+                if mm <= MAX_ADAPTER_MISMATCHES {
+                    consider(pos, mm, &mut best);
+                }
+            }
+        }
+
+        // (b) Full adapter contained inside the 3' search window.
+        if seq.len() >= adapter.len() {
+            let lo = seq.len().saturating_sub(ADAPTER_SEARCH_WINDOW);
+            let hi = seq.len() - adapter.len();
+            for pos in lo..=hi {
+                let mm = count_mismatches(&seq[pos..pos + adapter.len()], adapter);
+                if mm <= MAX_ADAPTER_MISMATCHES {
+                    consider(pos, mm, &mut best);
+                }
+            }
+        }
     }
-    let mut cut_pos = seq.len();
-    // Search adapter towards the 3' end (insert size < read length)
-    let start = if seq.len() > 100 { seq.len() - 100 } else { 0 };
+    best
+}
 
-    for i in start..=(seq.len() - 10) {
-        let b0 = seq[i].to_ascii_uppercase();
-        let b1 = seq[i + 1].to_ascii_uppercase();
-
-        // Check if prefix could match TruSeq/Nextera (AGAT) or Nextera_RC (CTGT).
-        // M1A-08: the redundant sub-terms below trip clippy's
-        // `overly_complex_bool_expr`/`nonminimal_bool` lints (the A3 baseline
-        // never ran clippy). The expression is intentionally preserved
-        // verbatim for the M1B (FB-AUD-007.1) trimmer rewrite, so the lint
-        // is silenced rather than the heuristic edited.
-        #[allow(clippy::overly_complex_bool_expr, clippy::nonminimal_bool)]
-        let is_agat = (b0 == b'A' && b1 == b'G') || (b0 == b'A') || (b1 == b'G');
-        #[allow(clippy::overly_complex_bool_expr, clippy::nonminimal_bool)]
-        let is_ctgt = (b0 == b'C' && b1 == b'T') || (b0 == b'C') || (b1 == b'T');
-
-        if !is_agat && !is_ctgt {
-            continue;
-        }
-
-        if is_agat {
-            for adapter in [ADAPTER_TRUSEQ, ADAPTER_NEXTERA] {
-                let min_match = 10.min(adapter.len());
-                let window = &seq[i..i + min_match];
-                let mut mismatches = 0;
-                for j in 0..min_match {
-                    if !window[j].eq_ignore_ascii_case(&adapter[j]) {
-                        mismatches += 1;
-                        if mismatches > 1 {
-                            break;
-                        }
-                    }
-                }
-                if mismatches <= 1 {
-                    cut_pos = cut_pos.min(i);
-                    break;
-                }
-            }
-        }
-
-        if is_ctgt && cut_pos > i {
-            let min_match = 10.min(ADAPTER_NEXTERA_RC.len());
-            let window = &seq[i..i + min_match];
-            let mut mismatches = 0;
-            for j in 0..min_match {
-                if !window[j].eq_ignore_ascii_case(&ADAPTER_NEXTERA_RC[j]) {
-                    mismatches += 1;
-                    if mismatches > 1 {
-                        break;
-                    }
-                }
-            }
-            if mismatches <= 1 {
-                cut_pos = cut_pos.min(i);
-            }
-        }
-    }
-
-    // M1A-01 (FB-AUD-007.2): FASTA records carry no quality line (`qual` is
-    // empty), so slicing `&qual[..cut_pos]` panicked. Guard the slice: when
-    // the quality track is shorter than the cut position (e.g. `&[]`), return
-    // it unchanged. FASTQ trimming (qual.len() == seq.len()) is byte-identical.
+fn trim_with_qual<'a>(seq: &'a [u8], qual: &'a [u8], cut_pos: usize) -> (&'a [u8], &'a [u8]) {
+    // M1A-01 (FB-AUD-007.2) guard: FASTA records carry no quality line, so
+    // slicing `&qual[..cut_pos]` would panic. When the quality track is
+    // shorter than the cut position, return it unchanged. FASTQ trimming
+    // (qual.len() == seq.len()) is byte-identical.
     let trimmed_qual = if qual.len() >= cut_pos {
         &qual[..cut_pos]
     } else {
         qual
     };
-
     (&seq[..cut_pos], trimmed_qual)
+}
+
+/// Trims 3' adapter sequences if detected with high confidence near the read
+/// end (M1B-02, `FB-AUD-007.1`).
+///
+/// A cut requires a verified `>= 15 bp` (`<= 1` mismatch) anchored adapter
+/// match or a full-length adapter containment; uncorroborated 10 bp prefix
+/// hits are no longer accepted (they produced ~887 false cuts per 5 Mb of
+/// random genome). Shorter 10-14 bp tails are trimmed only when the mate
+/// pair corroborates the read-through (see [`trim_adapter_pe`]).
+pub fn trim_adapter<'a>(seq: &'a [u8], qual: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+    let cut = best_adapter_match(seq, MIN_ANCHORED_ADAPTER_MATCH)
+        .map(|m| m.pos)
+        .unwrap_or(seq.len());
+    trim_with_qual(seq, qual, cut)
+}
+
+/// Trimmed `(sequence, quality)` slice pair returned by adapter trimmers.
+pub type TrimmedRead<'a> = (&'a [u8], &'a [u8]);
+
+/// Trims adapters from a mate pair, adding PE read-through corroboration
+/// (M1B-02, `FB-AUD-007.1`).
+///
+/// For an insert shorter than the read length both mates read through into
+/// the same adapter at the same insert offset. A `>= 10 bp` anchored match
+/// in the mate that has no single-end match is trimmed when the other mate
+/// independently matches an adapter within
+/// [`CORROBORATION_OFFSET_TOLERANCE`] of the same offset.
+pub fn trim_adapter_pe<'a>(
+    s1: &'a [u8],
+    q1: &'a [u8],
+    s2: &'a [u8],
+    q2: &'a [u8],
+) -> (TrimmedRead<'a>, TrimmedRead<'a>) {
+    let se1 = best_adapter_match(s1, MIN_ANCHORED_ADAPTER_MATCH);
+    let se2 = best_adapter_match(s2, MIN_ANCHORED_ADAPTER_MATCH);
+    let mut cut1 = se1.map(|m| m.pos).unwrap_or(s1.len());
+    let mut cut2 = se2.map(|m| m.pos).unwrap_or(s2.len());
+
+    if se1.is_none() {
+        if let Some(b) = best_adapter_match(s2, MIN_CORROBORATED_ADAPTER_MATCH).or(se2) {
+            if let Some(a) = best_adapter_match(s1, MIN_CORROBORATED_ADAPTER_MATCH) {
+                if a.pos.abs_diff(b.pos) <= CORROBORATION_OFFSET_TOLERANCE {
+                    cut1 = a.pos;
+                    if se2.is_none() {
+                        cut2 = b.pos;
+                    }
+                }
+            }
+        }
+    }
+    if se2.is_none() && se1.is_some() {
+        // The single-ended match on mate 1 already set cut1; corroborate
+        // a shorter match on mate 2 at the same insert offset.
+        if let Some(b) = best_adapter_match(s2, MIN_CORROBORATED_ADAPTER_MATCH) {
+            if b.pos.abs_diff(cut1) <= CORROBORATION_OFFSET_TOLERANCE {
+                cut2 = b.pos;
+            }
+        }
+    }
+
+    (trim_with_qual(s1, q1, cut1), trim_with_qual(s2, q2, cut2))
 }
 
 /// Trims trailing low-quality bases using a sliding window of size 4 with average Phred < min_qual.
@@ -568,12 +646,42 @@ mod tests {
     #[test]
     fn test_adapter_trimming() {
         let mut seq = b"ACGTACGTACGTACGT".to_vec();
-        seq.extend_from_slice(b"AGATCGGAAGAGCextra");
+        seq.extend_from_slice(b"AGATCGGAAGAGCACACGTCT");
         let qual = vec![b'I'; seq.len()];
 
         let (trimmed_s, trimmed_q) = trim_adapter(&seq, &qual);
         assert_eq!(trimmed_s, b"ACGTACGTACGTACGT");
         assert_eq!(trimmed_q.len(), trimmed_s.len());
+    }
+
+    #[test]
+    fn test_adapter_trimming_rejects_uncorroborated_short_prefix() {
+        // M1B-02 (FB-AUD-007.1): uncorroborated < 15 bp adapter prefixes must
+        // not trigger single-end trimming (guards against genomic false cuts).
+        let mut short_anchored = b"ACGTACGTACGTACGT".to_vec();
+        short_anchored.extend_from_slice(b"AGATCGGAAGAGC"); // 13 bp anchored suffix
+        let q_short = vec![b'I'; short_anchored.len()];
+        let (ts, tq) = trim_adapter(&short_anchored, &q_short);
+        assert_eq!(ts, short_anchored.as_slice());
+        assert_eq!(tq, q_short.as_slice());
+
+        let mut short_unanchored = b"ACGTACGTACGTACGT".to_vec();
+        short_unanchored.extend_from_slice(b"AGATCGGAAGAGCextra");
+        let q_unanchored = vec![b'I'; short_unanchored.len()];
+        let (tu, tqu) = trim_adapter(&short_unanchored, &q_unanchored);
+        assert_eq!(tu, short_unanchored.as_slice());
+        assert_eq!(tqu, q_unanchored.as_slice());
+
+        // When both mates independently corroborate a 13 bp anchored adapter
+        // tail at the same insert offset, PE trimming cuts both mates.
+        let mut mate2 = b"TGCATGCATGCATGCA".to_vec();
+        mate2.extend_from_slice(b"AGATCGGAAGAGC");
+        let q2 = vec![b'I'; mate2.len()];
+        let ((c1, cq1), (c2, cq2)) = trim_adapter_pe(&short_anchored, &q_short, &mate2, &q2);
+        assert_eq!(c1, b"ACGTACGTACGTACGT");
+        assert_eq!(cq1.len(), c1.len());
+        assert_eq!(c2, b"TGCATGCATGCATGCA");
+        assert_eq!(cq2.len(), c2.len());
     }
 
     // ------------------------------------------------------------------

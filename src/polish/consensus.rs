@@ -3,7 +3,7 @@
 //! Replaces BWA + Pilon by anchoring reads with exact 31-mer seeds and accumulating
 //! per-position nucleotide base counts, substituting reference alleles with >75% support.
 
-use crate::common::bitseq::{ASCII_TO_2BIT, TWO_BIT_TO_ASCII};
+use crate::common::bitseq::{is_acgt_ascii, ASCII_TO_2BIT, TWO_BIT_TO_ASCII};
 use crate::common::kmer::nthash_canonical;
 use crate::graph::cdbg::{CdbgGraph, UnitigNode};
 use hashbrown::HashMap;
@@ -184,6 +184,13 @@ pub fn polish_contigs(
                     let mut voted = false;
                     let read_start_in_contig = (c_pos as i64) - (r_pos as i64);
                     for (idx, &b) in read.iter().enumerate() {
+                        // M1B-01 (FB-AUD-003.3): ambiguous bases never vote.
+                        // `ASCII_TO_2BIT` maps non-ACGT to 0, so an unguarded
+                        // `N` would alias to `A`, inflating `total_cov` with
+                        // spurious evidence for a concrete allele.
+                        if !is_acgt_ascii(b) {
+                            continue;
+                        }
                         let target_pos = read_start_in_contig + idx as i64;
                         if target_pos >= 0 && (target_pos as usize) < pileup.len() {
                             let code = ASCII_TO_2BIT[b as usize] as usize;
@@ -202,6 +209,12 @@ pub fn polish_contigs(
                     // Formula: p(i) = c + k - 1 + r - i
                     let base_coord = (c_pos as i64) + (k as i64) - 1 + (r_pos as i64);
                     for (idx, &b) in read.iter().enumerate() {
+                        // M1B-01 (FB-AUD-003.3): ambiguous bases never vote.
+                        // `ASCII_TO_2BIT` + `COMPLEMENT_2BIT` would alias an
+                        // unguarded `N` to `T` on the reverse strand.
+                        if !is_acgt_ascii(b) {
+                            continue;
+                        }
                         let target_pos = base_coord - idx as i64;
                         if target_pos >= 0 && (target_pos as usize) < pileup.len() {
                             let raw_code = ASCII_TO_2BIT[b as usize] as usize;
@@ -306,5 +319,99 @@ mod tests {
 
         // At index i = 0, coordinate is 160
         assert_eq!(base_coord - 0, 160);
+    }
+
+    // --- M1B-01 (FB-AUD-003.3): non-ACGT bases never vote in the pileup ---
+
+    fn make_deterministic_dna(seed: u64, len: usize) -> Vec<u8> {
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let mut buf = Vec::with_capacity(len);
+        for i in 0..len {
+            let r = crate::common::sketch::splitmix64(seed + i as u64);
+            buf.push(alphabet[(r % 4) as usize]);
+        }
+        buf
+    }
+
+    fn create_test_graph(contig_seq: &[u8]) -> CdbgGraph {
+        let mut graph = CdbgGraph::new(31);
+        let seq_id = graph.arena.push_seq(contig_seq);
+        graph
+            .nodes
+            .push(UnitigNode::new(0, seq_id, contig_seq.len() as u32, 20.0));
+        graph
+    }
+
+    #[test]
+    fn test_n_votes_excluded_from_forward_pileup() {
+        // Contig base `C` at position 200 with 4x real forward coverage plus
+        // 10 `N`-bearing reads: the `N`s must neither vote nor enter
+        // `total_cov`. Position 150 has NO real coverage and is covered only
+        // by `N`s — under the old `N -> A` aliasing it was flipped to `A`
+        // unanimously (bases_modified = 1); with the guard it receives zero
+        // votes. `fwd_pileup_bases` counts the 1,720 clean votes exactly
+        // (aliasing would count 1,740).
+        let mut contig = make_deterministic_dna(0x0033_0001, 500);
+        contig[150] = b'G';
+        contig[200] = b'C';
+        let mut graph = create_test_graph(&contig);
+
+        // 4 real forward reads over contig[200..260] (C at 4x).
+        let real = contig[200..260].to_vec();
+        // 10 N-bearing forward reads over contig[100..250]; the read anchors
+        // on its clean first window (seed at contig position 100).
+        let n_bearing = {
+            let mut read = contig[100..250].to_vec();
+            read[50] = b'N'; // contig position 150 (no real coverage)
+            read[100] = b'N'; // contig position 200 (C at 4x)
+            read
+        };
+
+        let mut reads = vec![real; 4];
+        reads.extend(vec![n_bearing; 10]);
+        let stats = polish_contigs(&mut graph, reads.into_iter(), 0);
+
+        assert_eq!(stats.bases_modified, 0);
+        assert_eq!(graph.get_unitig_seq(0), contig);
+        // 4 * 60 real votes + 10 * (150 - 2) clean votes from N-bearing reads.
+        assert_eq!(stats.fwd_pileup_bases, 1720);
+        assert_eq!(stats.fwd_mapped_reads, 14);
+        assert_eq!(stats.rev_mapped_reads, 0);
+    }
+
+    #[test]
+    fn test_n_votes_excluded_from_reverse_pileup() {
+        // Reverse-strand mirror of the forward case: `N` votes entering the
+        // reverse loop would alias to `T` (ASCII_TO_2BIT -> COMPLEMENT_2BIT)
+        // and flip the N-only position 150 (`G`) to `T`.
+        let mut contig = make_deterministic_dna(0x0033_0002, 500);
+        contig[150] = b'G';
+        contig[200] = b'C';
+        let mut graph = create_test_graph(&contig);
+
+        // 4 real reverse reads over contig[171..231]; the read seed at
+        // contig position 200 anchors at read offset 0.
+        let real = crate::common::bitseq::reverse_complement_ascii(&contig[171..231]);
+        // 10 N-bearing reverse reads = RC(contig[100..256]) with `N` at the
+        // offsets voting for contig positions 150 and 200. The first scan
+        // window (read[0..31] = RC(contig[225..256])) hits the sampled seed
+        // at contig position 225, so the read anchors despite its Ns.
+        let n_bearing = {
+            let mut read = crate::common::bitseq::reverse_complement_ascii(&contig[100..256]);
+            read[105] = b'N'; // contig position 150 (no real coverage)
+            read[55] = b'N'; // contig position 200 (C at 4x)
+            read
+        };
+
+        let mut reads = vec![real; 4];
+        reads.extend(vec![n_bearing; 10]);
+        let stats = polish_contigs(&mut graph, reads.into_iter(), 0);
+
+        assert_eq!(stats.bases_modified, 0);
+        assert_eq!(graph.get_unitig_seq(0), contig);
+        // 4 * 60 real votes + 10 * (156 - 2) clean votes from N-bearing reads.
+        assert_eq!(stats.rev_pileup_bases, 1780);
+        assert_eq!(stats.rev_mapped_reads, 14);
+        assert_eq!(stats.fwd_mapped_reads, 0);
     }
 }

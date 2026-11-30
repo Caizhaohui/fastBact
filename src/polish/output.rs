@@ -1,14 +1,23 @@
 //! Post-assembly curation and FASTA/GFA writer.
 //!
-//! - Trims terminal self-overlaps on circular contigs and formats FASTA headers.
+//! - Flags strictly isolated graph cycles (`node.is_circular` with zero
+//!   external edges) as circular contigs; bare cycles are never truncated
+//!   (M1B-05, `FB-AUD-002.1`/`002.2`/`002.3`), and formats FASTA headers.
 //! - Filters contigs by minimum length and coverage, and discards homopolymer artifacts.
+//! - Deduplicates circular contigs strictly by canonical rotated/RC sequence
+//!   equivalence (M1B-03, `FB-AUD-001.1`), never by length proximity.
 //! - Writes `contigs.fa` and GFA v1.0 `assembly_graph.gfa`.
 
-use crate::graph::cdbg::CdbgGraph;
+use crate::graph::cdbg::{CdbgGraph, UnitigNode};
 use anyhow::{Context, Result};
 use std::fs::{create_dir_all, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+
+/// Minimum rotated-sequence identity for circular contig deduplication
+/// (M1B-03, `FB-AUD-001.1`): distinct co-occurring plasmids of similar
+/// length must survive; rotated/RC re-emissions of one replicon must not.
+const CIRCULAR_DEDUP_IDENTITY: f64 = 0.99;
 
 /// Final assembled and curated contig record.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,7 +31,23 @@ pub struct AssembledContig {
     pub is_circular: bool,
 }
 
-/// Curates contigs from the cDBG graph and returns filtered, circularity-trimmed contigs.
+/// `true` when `node` is an isolated graph cycle: marked circular and every
+/// incident edge (both strands) is a self-loop, i.e. the replicon has zero
+/// external neighbors.
+///
+/// M1B-05 (`FB-AUD-002.1`): circularity derives strictly from this isolated
+/// cycle topology. The former heuristic 25–130 bp terminal-overlap flag and
+/// its truncation are removed — a terminal direct repeat (e.g. the
+/// `NC_003923.1:434,819–435,991` 1,173 bp `R(53)+X(1,067)+R'(53)` contig)
+/// is not a circle, and a bare periodic cycle (`10 × 100 bp`) must emit its
+/// exact period with no double truncation.
+fn is_isolated_cycle(node: &UnitigNode) -> bool {
+    node.is_circular
+        && node.edges_fwd.iter().all(|e| e.target.id() == node.id)
+        && node.edges_rev.iter().all(|e| e.target.id() == node.id)
+}
+
+/// Curates contigs from the cDBG graph and returns filtered contigs.
 pub fn curate_contigs(graph: &CdbgGraph, min_len: usize, min_cov: f32) -> Vec<AssembledContig> {
     let _k = graph.k;
     let mut contigs = Vec::new();
@@ -33,32 +58,11 @@ pub fn curate_contigs(graph: &CdbgGraph, min_len: usize, min_cov: f32) -> Vec<As
             continue;
         }
 
-        let mut seq = graph.get_unitig_seq(id);
+        let seq = graph.get_unitig_seq(id);
 
-        // 1. Terminal overlap trimming for circular contigs
-        let mut is_circular = node.is_circular;
-        let mut best_ov = 0;
-
-        if seq.len() >= 500 {
-            for ov in (25..=130.min(seq.len() / 2)).rev() {
-                let p = &seq[..ov];
-                let s = &seq[seq.len() - ov..];
-                let mismatches = p
-                    .iter()
-                    .zip(s.iter())
-                    .filter(|(a, b)| !a.eq_ignore_ascii_case(b))
-                    .count();
-                if mismatches <= 2 && (mismatches as f32 / ov as f32) <= 0.10 {
-                    is_circular = true;
-                    best_ov = ov;
-                    break;
-                }
-            }
-        }
-
-        if is_circular && best_ov > 0 {
-            seq.truncate(seq.len() - best_ov);
-        }
+        // 1. Circularity is the isolated graph cycle topology itself; the
+        //    bare period is emitted verbatim (no terminal trimming).
+        let is_circular = is_isolated_cycle(node);
 
         let len = seq.len();
 
@@ -98,10 +102,18 @@ pub fn curate_contigs(graph: &CdbgGraph, min_len: usize, min_cov: f32) -> Vec<As
         let mut is_sub = false;
 
         for kept in &kept_contigs {
-            // Check if cand is a circular duplicate
+            // Check if cand is a circular duplicate: verified canonical
+            // rotated/RC sequence equivalence (exact canonical match, or
+            // >= 99% rotated sequence identity with a single contiguous
+            // length-drift insertion), never length proximity alone
+            // (M1B-03, FB-AUD-001.1).
             if cand.is_circular
                 && kept.is_circular
-                && (kept.len as i64 - cand.len as i64).abs() <= 120
+                && crate::common::circular::circular_equivalent_drift(
+                    &kept.seq,
+                    &cand.seq,
+                    CIRCULAR_DEDUP_IDENTITY,
+                )
             {
                 is_sub = true;
                 break;
@@ -229,4 +241,178 @@ pub fn write_outputs<P: AsRef<Path>>(
     gfa_writer.flush()?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::sketch::splitmix64;
+    use crate::graph::cdbg::{DirUnitigId, GraphEdge};
+
+    fn gen_seq(seed: u64, len: usize) -> Vec<u8> {
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let mut buf = Vec::with_capacity(len);
+        for i in 0..len {
+            let r = splitmix64(seed.wrapping_add(i as u64));
+            buf.push(alphabet[(r % 4) as usize]);
+        }
+        buf
+    }
+
+    fn rotate(seq: &[u8], by: usize) -> Vec<u8> {
+        let n = seq.len();
+        let by = by % n;
+        let mut out = Vec::with_capacity(n);
+        out.extend_from_slice(&seq[by..]);
+        out.extend_from_slice(&seq[..by]);
+        out
+    }
+
+    /// Pushes a plain linear unitig with no edges.
+    fn push_linear(graph: &mut CdbgGraph, seq: &[u8]) -> u32 {
+        let id = graph.nodes.len() as u32;
+        let seq_id = graph.arena.push_seq(seq);
+        graph
+            .nodes
+            .push(UnitigNode::new(id, seq_id, seq.len() as u32, 40.0));
+        id
+    }
+
+    /// Pushes an isolated-cycle node (`is_circular = true`, self-loop edge
+    /// only), mirroring the graph builder's bare-cycle emission.
+    fn push_circular(graph: &mut CdbgGraph, seq: &[u8]) -> u32 {
+        let id = push_linear(graph, seq);
+        let overlap = graph.k.saturating_sub(1).min(255) as u8;
+        let node = &mut graph.nodes[id as usize];
+        node.is_circular = true;
+        node.add_edge(
+            false,
+            GraphEdge::new(DirUnitigId::new(id, false), overlap, 10),
+        );
+        id
+    }
+
+    #[test]
+    fn test_circular_dedup_requires_sequence_equivalence() {
+        // (a) M1B-03 (FB-AUD-001.1, P0): two DISTINCT circular contigs of
+        // 4,000 bp and 4,080 bp (0% sequence identity) must BOTH survive —
+        // length proximity alone must never deduplicate. The seeds are far
+        // apart: adjacent splitmix64 seeds produce streams shifted by one
+        // base (~99.98% identical), which the equivalence check would
+        // legitimately accept as one replicon.
+        let a = gen_seq(0x0001_1001, 4_000);
+        let b = gen_seq(0x0AA2_2002, 4_080);
+        let mut graph = CdbgGraph::new(31);
+        push_circular(&mut graph, &a);
+        push_circular(&mut graph, &b);
+        let contigs = curate_contigs(&graph, 500, 2.0);
+        assert_eq!(
+            contigs.len(),
+            2,
+            "distinct similar-length circular contigs must both survive"
+        );
+        assert!(contigs.iter().all(|c| c.is_circular));
+        assert!(contigs.iter().any(|c| c.seq == a));
+        assert!(contigs.iter().any(|c| c.seq == b));
+
+        // (b) A 4,000 bp circular contig plus an arbitrary cyclic rotation
+        // of itself: exactly ONE survives.
+        let mut graph = CdbgGraph::new(31);
+        push_circular(&mut graph, &a);
+        push_circular(&mut graph, &rotate(&a, 1_237));
+        let contigs = curate_contigs(&graph, 500, 2.0);
+        assert_eq!(contigs.len(), 1, "rotated duplicate must be deduplicated");
+        assert!(contigs[0].is_circular);
+
+        // (c) The same contig plus the reverse complement of a rotation:
+        // exactly ONE survives.
+        let rc_rot = rotate(&crate::common::bitseq::reverse_complement_ascii(&a), 991);
+        let mut graph = CdbgGraph::new(31);
+        push_circular(&mut graph, &a);
+        push_circular(&mut graph, &rc_rot);
+        let contigs = curate_contigs(&graph, 500, 2.0);
+        assert_eq!(
+            contigs.len(),
+            1,
+            "rotated RC duplicate must be deduplicated"
+        );
+    }
+
+    #[test]
+    fn test_terminal_overlap_repeat_is_not_circularized() {
+        // M1B-05 (FB-AUD-002.2) replay of the reconstructed
+        // NC_003923.1:434,819–435,991 CS-SA01 `contig_189`:
+        // R(53) + X(1,067) + R'(53), 1,173 bp pre-trim. The old heuristic
+        // matched the 53 bp terminal direct repeat, flagged the contig
+        // circular, and truncated 53 bp. It must stay linear at full
+        // length: circular == false, len == 1,173.
+        let r = gen_seq(0x0002_1001, 53);
+        let x = gen_seq(0x0002_1002, 1_067);
+        let mut seq = r.clone();
+        seq.extend_from_slice(&x);
+        seq.extend_from_slice(&r); // terminal direct repeat of R
+        assert_eq!(seq.len(), 1_173);
+
+        let mut graph = CdbgGraph::new(31);
+        push_linear(&mut graph, &seq);
+        let contigs = curate_contigs(&graph, 500, 2.0);
+        assert_eq!(contigs.len(), 1);
+        assert!(
+            !contigs[0].is_circular,
+            "terminal direct repeat is not a circle"
+        );
+        assert_eq!(contigs[0].len, 1_173, "0 bp deleted");
+        assert_eq!(contigs[0].seq, seq);
+    }
+
+    #[test]
+    fn test_periodic_bare_circle_is_never_truncated() {
+        // M1B-05 (FB-AUD-002.3): a synthetic 10 x 100 bp periodic circle
+        // (L = 1,000, k = 31, node.is_circular = true) must emit its exact
+        // bare period. The old heuristic matched the 100 bp terminal
+        // overlap and double-truncated to 900 bp.
+        let unit = gen_seq(0x0003_1001, 100);
+        let mut circle = Vec::with_capacity(1_000);
+        for _ in 0..10 {
+            circle.extend_from_slice(&unit);
+        }
+        assert_eq!(circle.len(), 1_000);
+
+        let mut graph = CdbgGraph::new(31);
+        push_circular(&mut graph, &circle);
+        let contigs = curate_contigs(&graph, 500, 2.0);
+        assert_eq!(contigs.len(), 1);
+        assert!(contigs[0].is_circular);
+        assert_eq!(contigs[0].len, 1_000, "bare period must not be truncated");
+        assert_eq!(contigs[0].seq, circle);
+    }
+
+    #[test]
+    fn test_circular_flag_requires_isolated_cycle_topology() {
+        // M1B-05 (FB-AUD-002.1): a circular-marked node with an external
+        // edge is not an isolated replicon and must be emitted linear.
+        let a = gen_seq(0x0004_1001, 2_000);
+        let b = gen_seq(0x0AA5_0502, 1_000);
+        let mut graph = CdbgGraph::new(31);
+        let a_id = push_circular(&mut graph, &a);
+        let b_id = push_linear(&mut graph, &b);
+
+        let overlap = 30u8;
+        graph.nodes[a_id as usize].add_edge(
+            false,
+            GraphEdge::new(DirUnitigId::new(b_id, false), overlap, 10),
+        );
+        graph.nodes[b_id as usize].add_edge(
+            true,
+            GraphEdge::new(DirUnitigId::new(a_id, true), overlap, 10),
+        );
+
+        let contigs = curate_contigs(&graph, 500, 2.0);
+        let a_contig = contigs.iter().find(|c| c.node_id == a_id).unwrap();
+        assert!(
+            !a_contig.is_circular,
+            "externally connected node is not an isolated cycle"
+        );
+        assert_eq!(a_contig.len, 2_000);
+    }
 }

@@ -31,6 +31,23 @@ impl Base {
         }
     }
 
+    /// Checked decode: `None` for any non-ACGT byte (M1B-01, `FB-AUD-003.1`).
+    ///
+    /// The 2-bit codec cannot represent ambiguous bases; callers that must
+    /// not silently alias `N`/IUPAC codes to `A` decode through this API and
+    /// handle the `None` case explicitly (ingest drops such reads before
+    /// `ReadBank::push_seq`).
+    #[inline(always)]
+    pub fn from_ascii_checked(b: u8) -> Option<Self> {
+        match b {
+            b'A' | b'a' => Some(Base::A),
+            b'C' | b'c' => Some(Base::C),
+            b'G' | b'g' => Some(Base::G),
+            b'T' | b't' => Some(Base::T),
+            _ => None,
+        }
+    }
+
     #[inline(always)]
     pub fn to_ascii(self) -> u8 {
         match self {
@@ -86,31 +103,59 @@ pub static COMPLEMENT_2BIT: [u8; 4] = [3, 2, 1, 0];
 /// 2-bit code to uppercase ASCII base.
 pub static TWO_BIT_TO_ASCII: [u8; 4] = [b'A', b'C', b'G', b'T'];
 
+/// Returns `true` only for unambiguous DNA bases (`A/C/G/T`, either case).
+///
+/// M1B-01 (`FB-AUD-003`): every boundary where ambiguous bases must not
+/// silently alias to `A` (ingest pairing, k-mer window admission, and
+/// consensus pileup votes) guards on this predicate.
+#[inline(always)]
+pub fn is_acgt_ascii(b: u8) -> bool {
+    matches!(b, b'A' | b'a' | b'C' | b'c' | b'G' | b'g' | b'T' | b't')
+}
+
 /// Reverse-complements an ASCII DNA slice, allocating a new `Vec<u8>`.
+///
+/// Non-ACGT bases are preserved as the `b'N'` sentinel rather than aliasing
+/// to `A` (M1B-01, `FB-AUD-003.1`): a reverse complement may never turn an
+/// ambiguous base into evidence for a concrete allele.
 pub fn reverse_complement_ascii(ascii: &[u8]) -> Vec<u8> {
     let mut rc = Vec::with_capacity(ascii.len());
     for &b in ascii.iter().rev() {
-        let code = ASCII_TO_2BIT[b as usize];
-        let comp_code = COMPLEMENT_2BIT[code as usize];
-        rc.push(TWO_BIT_TO_ASCII[comp_code as usize]);
+        let comp = match b {
+            b'A' | b'a' => b'T',
+            b'C' | b'c' => b'G',
+            b'G' | b'g' => b'C',
+            b'T' | b't' => b'A',
+            _ => b'N',
+        };
+        rc.push(comp);
     }
     rc
 }
 
 /// Reverses and complements an ASCII DNA slice in-place.
+///
+/// Non-ACGT bases become the `b'N'` sentinel (M1B-01), matching
+/// [`reverse_complement_ascii`].
 pub fn reverse_complement_inplace(ascii: &mut [u8]) {
+    let comp = |b: u8| match b {
+        b'A' | b'a' => b'T',
+        b'C' | b'c' => b'G',
+        b'G' | b'g' => b'C',
+        b'T' | b't' => b'A',
+        _ => b'N',
+    };
     let len = ascii.len();
     for i in 0..len / 2 {
         let j = len - 1 - i;
-        let c_i = COMPLEMENT_2BIT[ASCII_TO_2BIT[ascii[i] as usize] as usize];
-        let c_j = COMPLEMENT_2BIT[ASCII_TO_2BIT[ascii[j] as usize] as usize];
-        ascii[i] = TWO_BIT_TO_ASCII[c_j as usize];
-        ascii[j] = TWO_BIT_TO_ASCII[c_i as usize];
+        let c_i = comp(ascii[i]);
+        let c_j = comp(ascii[j]);
+        ascii[i] = c_j;
+        ascii[j] = c_i;
     }
     if len % 2 == 1 {
         let mid = len / 2;
-        let c_mid = COMPLEMENT_2BIT[ASCII_TO_2BIT[ascii[mid] as usize] as usize];
-        ascii[mid] = TWO_BIT_TO_ASCII[c_mid as usize];
+        ascii[mid] = comp(ascii[mid]);
     }
 }
 
@@ -429,6 +474,53 @@ mod tests {
         assert_eq!(Base::C.complement(), Base::G);
         assert_eq!(Base::G.complement(), Base::C);
         assert_eq!(Base::T.complement(), Base::A);
+    }
+
+    // ------------------------------------------------------------------
+    // M1B-01 (FB-AUD-003.1): checked decode + non-ACGT sentinel handling
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_base_from_ascii_checked_rejects_ambiguous() {
+        // The enshrined `Base::from_ascii(b'N') == Base::A` aliasing test is
+        // replaced by the checked decode API: ambiguous bases decode to
+        // `None` instead of silently becoming `A`.
+        assert_eq!(Base::from_ascii_checked(b'N'), None);
+        assert_eq!(Base::from_ascii_checked(b'n'), None);
+        assert_eq!(Base::from_ascii_checked(b'R'), None);
+        assert_eq!(Base::from_ascii_checked(b'Y'), None);
+        assert_eq!(Base::from_ascii_checked(b'.'), None);
+        assert_eq!(Base::from_ascii_checked(b'\0'), None);
+
+        assert_eq!(Base::from_ascii_checked(b'A'), Some(Base::A));
+        assert_eq!(Base::from_ascii_checked(b'c'), Some(Base::C));
+        assert_eq!(Base::from_ascii_checked(b'G'), Some(Base::G));
+        assert_eq!(Base::from_ascii_checked(b't'), Some(Base::T));
+    }
+
+    #[test]
+    fn test_is_acgt_ascii() {
+        for b in b"ACGTacgt" {
+            assert!(is_acgt_ascii(*b), "{:?} must be ACGT", *b as char);
+        }
+        for b in b"NNRYKMSWBDHVn.@" {
+            assert!(!is_acgt_ascii(*b), "{:?} must not be ACGT", *b as char);
+        }
+    }
+
+    #[test]
+    fn test_rev_comp_preserves_n_sentinel() {
+        // M1B-01 (FB-AUD-003.2): the reverse complement must never turn an
+        // ambiguous base into a concrete allele (previously N -> A).
+        let seq = b"ACGTNNNNACGT";
+        assert_eq!(reverse_complement_ascii(seq), b"ACGTNNNNACGT");
+
+        let mixed = b"AANTCG";
+        assert_eq!(reverse_complement_ascii(mixed), b"CGANTT");
+
+        let mut in_place = mixed.to_vec();
+        reverse_complement_inplace(&mut in_place);
+        assert_eq!(in_place, b"CGANTT");
     }
 
     #[test]

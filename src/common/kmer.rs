@@ -7,6 +7,7 @@
 //!
 //! Features O(1) rolling canonical k-mer updates and `ntHash` 64-bit rolling hash.
 
+pub use crate::common::bitseq::is_acgt_ascii;
 use crate::common::bitseq::{rev_comp_word, ASCII_TO_2BIT, COMPLEMENT_2BIT, TWO_BIT_TO_ASCII};
 pub use crate::common::sketch::splitmix64;
 use std::fmt::Debug;
@@ -22,6 +23,20 @@ pub trait KmerInt: Copy + Clone + Eq + Ord + Hash + Send + Sync + 'static + Debu
 
     /// Encodes an ASCII DNA string into a k-mer.
     fn from_ascii(ascii: &[u8]) -> Self;
+
+    /// Checked decode: `None` when `ascii` contains any non-ACGT base
+    /// (M1B-01, `FB-AUD-003.2`).
+    ///
+    /// `from_ascii` alone silently aliases ambiguous bases to `A`; streaming
+    /// k-mer consumers that must not admit aliased windows decode through
+    /// this API and skip (or re-seed) on `None`.
+    fn from_ascii_checked(ascii: &[u8]) -> Option<Self> {
+        if ascii.iter().any(|&b| !is_acgt_ascii(b)) {
+            None
+        } else {
+            Some(Self::from_ascii(ascii))
+        }
+    }
 
     /// Decodes the k-mer into an ASCII DNA string of length `k`.
     fn to_ascii(&self, k: usize) -> Vec<u8>;
@@ -446,6 +461,15 @@ impl<K: KmerInt> RollingKmer<K> {
         Self { k, fwd, rev }
     }
 
+    /// Checked initialization: `None` when the seed window contains a
+    /// non-ACGT base (M1B-01, `FB-AUD-003.2`).
+    pub fn from_ascii_checked(ascii: &[u8]) -> Option<Self> {
+        let fwd = K::from_ascii_checked(ascii)?;
+        let k = ascii.len();
+        let rev = fwd.rev_comp(k);
+        Some(Self { k, fwd, rev })
+    }
+
     /// Advances the window by one base, updating `fwd` and `rev` in O(1).
     /// Returns `(canonical_kmer, is_reverse_complement)`.
     #[inline(always)]
@@ -464,6 +488,63 @@ impl<K: KmerInt> RollingKmer<K> {
         } else {
             (self.fwd, false)
         }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Non-ACGT Window Validity Tracking
+// ----------------------------------------------------------------------------
+
+/// Tracks the most recent non-ACGT base index so streaming k-mer consumers
+/// can skip rolling windows that cross ambiguous bases (M1B-01,
+/// `FB-AUD-003.2`).
+///
+/// `roll_next` operates on 2-bit codes and cannot itself distinguish an
+/// aliased `N`; the caller observes the ASCII bytes as they stream in and
+/// consults [`NonAcgtWindowTracker::window_start_valid`] before admitting a
+/// window into the CMS or the solid-transition set. A window starting at
+/// `start` is valid iff every base of `[start, start + k)` has been observed
+/// and none was non-ACGT.
+#[derive(Clone, Copy, Debug)]
+pub struct NonAcgtWindowTracker {
+    last_bad: i64,
+}
+
+impl NonAcgtWindowTracker {
+    /// Creates a tracker with no ambiguous base observed yet.
+    pub fn new() -> Self {
+        Self {
+            last_bad: i64::MIN / 4,
+        }
+    }
+
+    /// Observes the ASCII byte `b` located at index `idx` of the stream.
+    #[inline(always)]
+    pub fn observe_ascii(&mut self, idx: usize, b: u8) {
+        if !is_acgt_ascii(b) {
+            self.last_bad = idx as i64;
+        }
+    }
+
+    /// Observes `bytes` starting at stream index `offset`.
+    pub fn observe_slice(&mut self, offset: usize, bytes: &[u8]) {
+        for (i, &b) in bytes.iter().enumerate() {
+            self.observe_ascii(offset + i, b);
+        }
+    }
+
+    /// Returns `true` when the window `[start, start + k)` is ACGT-only.
+    ///
+    /// All bases of the window must have been observed already.
+    #[inline(always)]
+    pub fn window_start_valid(&self, start: usize) -> bool {
+        (start as i64) > self.last_bad
+    }
+}
+
+impl Default for NonAcgtWindowTracker {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -760,5 +841,82 @@ mod tests {
         let seq = b"ACGTACGTACGTACGTACGTACGTACGTACGT";
         let minimizers = extract_minimizers(seq, 15, 10);
         assert!(!minimizers.is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // M1B-01 (FB-AUD-003.2): checked k-mer decode + window validity
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_from_ascii_checked_all_kmer_types() {
+        let clean31 = b"ACGTACGTACGTACGTACGTACGTACGTA"; // 29 bp
+        assert!(<u64 as KmerInt>::from_ascii_checked(clean31).is_some());
+        assert!(<u128 as KmerInt>::from_ascii_checked(clean31).is_some());
+        assert!(<[u64; 4]>::from_ascii_checked(clean31).is_some());
+
+        let with_n = b"ACGTACGTNNNNACGTACGTACGTACGTA";
+        assert_eq!(<u64 as KmerInt>::from_ascii_checked(with_n), None);
+        assert_eq!(<u128 as KmerInt>::from_ascii_checked(with_n), None);
+        assert_eq!(<[u64; 4]>::from_ascii_checked(with_n), None);
+
+        // Lowercase ACGT stays valid; lowercase n does not.
+        assert!(<u64 as KmerInt>::from_ascii_checked(b"acgtacgt").is_some());
+        assert_eq!(<u64 as KmerInt>::from_ascii_checked(b"acgn"), None);
+
+        // A pure A-window containing an aliased N would decode to the same
+        // k-mer as a genuine A-run; the checked API must distinguish them.
+        let n_run = b"AAAANAAA";
+        assert_eq!(<u64 as KmerInt>::from_ascii_checked(n_run), None);
+        assert_eq!(
+            <u64 as KmerInt>::from_ascii(b"AAAANAAA"),
+            <u64 as KmerInt>::from_ascii(b"AAAAAAAA")
+        );
+
+        // RollingKmer checked init mirrors the trait API.
+        assert!(RollingKmer::<u64>::from_ascii_checked(b"ACGTACGTA").is_some());
+        assert!(RollingKmer::<u128>::from_ascii_checked(b"ACGTACGTA").is_some());
+        assert!(RollingKmer::<u64>::from_ascii_checked(b"ACGTNNNNAC").is_none());
+        assert!(RollingKmer::<[u64; 4]>::from_ascii_checked(b"ACGTNNNNAC").is_none());
+    }
+
+    #[test]
+    fn test_non_acgt_window_tracker() {
+        // Stream A(100)NNNN(50): the tracker is a streaming oracle queried
+        // in rolling order (window [s, s+k) completes at byte s+k-1, as
+        // build.rs does). Windows crossing the N-run are invalid and
+        // validity recovers exactly k bases after the last ambiguous base.
+        let mut seq = vec![b'A'; 100];
+        seq.extend_from_slice(b"NNNN");
+        seq.extend_from_slice(&[b'A'; 50]);
+        let k = 31;
+
+        // The first window completes after observing seq[..k]: it is clean.
+        let mut tracker = NonAcgtWindowTracker::new();
+        tracker.observe_slice(0, &seq[..k]);
+        assert!(tracker.window_start_valid(0));
+
+        // Roll the window across the whole stream and check every window
+        // against its true ACGT-only span.
+        for (i, &b) in seq.iter().enumerate().skip(k) {
+            tracker.observe_ascii(i, b);
+            let start = i + 1 - k;
+            let spans_n_run = start < 104 && start + k > 100;
+            assert_eq!(
+                tracker.window_start_valid(start),
+                !spans_n_run,
+                "window [{start}, {}) validity mismatch",
+                start + k
+            );
+        }
+
+        // A stream with no ambiguous base keeps every window valid.
+        let mut clean = NonAcgtWindowTracker::new();
+        for (i, &b) in seq.iter().enumerate() {
+            if is_acgt_ascii(b) {
+                clean.observe_ascii(i, b);
+            }
+        }
+        assert!(clean.window_start_valid(0));
+        assert!(clean.window_start_valid(103));
     }
 }

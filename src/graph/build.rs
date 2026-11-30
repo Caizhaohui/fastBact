@@ -1,7 +1,8 @@
 //! Compacted De Bruijn Graph construction with solid k-mer filtering and unitig compaction.
 
 use crate::common::bitseq::{reverse_complement_ascii, BitSeqArena, ReadBank, ASCII_TO_2BIT};
-use crate::common::kmer::KmerInt;
+use crate::common::circular::canonicalize_circular_seq;
+use crate::common::kmer::{KmerInt, NonAcgtWindowTracker};
 use crate::common::sketch::CountMinSketch;
 use crate::graph::cdbg::{CdbgGraph, DirUnitigId, GraphEdge, UnitigNode};
 use hashbrown::HashMap;
@@ -89,49 +90,6 @@ fn build_prefix_index<K: KmerInt>(kmers: &[K], k: usize) -> Vec<u32> {
 }
 
 /// Lexicographically least rotation start. Linear in `seq.len()`.
-fn least_rotation_index(seq: &[u8]) -> usize {
-    let n = seq.len();
-    if n == 0 {
-        return 0;
-    }
-    let mut i = 0usize;
-    let mut j = 1usize;
-    let mut k = 0usize;
-    while i < n && j < n && k < n {
-        let a = seq[(i + k) % n];
-        let b = seq[(j + k) % n];
-        if a == b {
-            k += 1;
-        } else if a > b {
-            i += k + 1;
-            if i <= j {
-                i = j + 1;
-            }
-            k = 0;
-        } else {
-            j += k + 1;
-            if j <= i {
-                j = i + 1;
-            }
-            k = 0;
-        }
-    }
-    i.min(j)
-}
-
-fn min_cyclic_rotation(seq: &[u8]) -> Vec<u8> {
-    let n = seq.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let start = least_rotation_index(seq);
-    debug_assert!(start < n);
-    let mut out = Vec::with_capacity(n);
-    out.extend_from_slice(&seq[start..]);
-    out.extend_from_slice(&seq[..start]);
-    out
-}
-
 fn canonicalize_linear_seq(seq: Vec<u8>) -> Vec<u8> {
     let rc = reverse_complement_ascii(&seq);
     if rc < seq {
@@ -141,17 +99,10 @@ fn canonicalize_linear_seq(seq: Vec<u8>) -> Vec<u8> {
     }
 }
 
-/// Canonical cyclic cut: `min(min_rot(seq), min_rot(rc(seq)))`.
-fn canonicalize_circular_seq(seq: &[u8]) -> Vec<u8> {
-    let rc = reverse_complement_ascii(seq);
-    let fwd = min_cyclic_rotation(seq);
-    let rev = min_cyclic_rotation(&rc);
-    if rev < fwd {
-        rev
-    } else {
-        fwd
-    }
-}
+// `least_rotation_index`, `min_cyclic_rotation`, and
+// `canonicalize_circular_seq` were lifted to `crate::common::circular`
+// (M1B-03 / M1B-04, FB-AUD-001.1 / FB-AUD-001.2) so contig curation and the
+// multi-k rescue gate share one verified circular-equivalence utility.
 
 impl<K: KmerInt> SortedSolidKmerShard<K> {
     /// Builds a shard from keys already sorted by `Ord`, with aligned payloads.
@@ -727,6 +678,10 @@ fn ingest_owned_prior_contig<K: KmerInt>(
     if seq.len() < k + 1 {
         return;
     }
+    // M1B-01 (FB-AUD-003.2): rolling windows crossing non-ACGT bases are
+    // skipped so ambiguous bases never alias to `A` inside solid transitions.
+    let mut tracker = NonAcgtWindowTracker::new();
+    tracker.observe_slice(0, &seq[..k]);
     let mut u_fwd = K::from_ascii(&seq[0..k]);
     let mut u_rev = u_fwd.rev_comp(k);
     let (mut u_can, mut u_rc) = if u_rev < u_fwd {
@@ -742,10 +697,14 @@ fn ingest_owned_prior_contig<K: KmerInt>(
         } else {
             (v_fwd, false)
         };
-        let pred = ASCII_TO_2BIT[seq[i] as usize];
-        for (kmer, edge) in endpoint_edges(u_can, u_rc, v_can, v_rc, base, pred) {
-            // Prior-contig backbone: the historical weights, applied once.
-            worker.observe_weighted(owners, kmer, edge, 100, 1000);
+        tracker.observe_ascii(i + k, seq[i + k]);
+        // u covers [i, i+k); v covers [i+1, i+k+1).
+        if tracker.window_start_valid(i) && tracker.window_start_valid(i + 1) {
+            let pred = ASCII_TO_2BIT[seq[i] as usize];
+            for (kmer, edge) in endpoint_edges(u_can, u_rc, v_can, v_rc, base, pred) {
+                // Prior-contig backbone: the historical weights, applied once.
+                worker.observe_weighted(owners, kmer, edge, 100, 1000);
+            }
         }
         u_fwd = v_fwd;
         u_rev = v_rev;
@@ -772,6 +731,13 @@ fn ingest_read_range<K: KmerInt>(
         }
         arena.extract_ascii_into(id, &mut buf);
         let seq = &buf[..];
+        // M1B-01 (FB-AUD-003.2): rolling windows crossing non-ACGT bases are
+        // skipped so ambiguous bases never alias to `A` inside solid
+        // transitions. Reads reaching this loop come from the 2-bit arena,
+        // which cannot store `N`; the guard also covers prior-contig style
+        // callers feeding raw ASCII through the same iterator.
+        let mut tracker = NonAcgtWindowTracker::new();
+        tracker.observe_slice(0, &seq[..k]);
         let mut u_fwd = K::from_ascii(&seq[0..k]);
         let mut u_rev = u_fwd.rev_comp(k);
         let (mut u_can, mut u_rc) = if u_rev < u_fwd {
@@ -788,8 +754,14 @@ fn ingest_read_range<K: KmerInt>(
             } else {
                 (v_fwd, false)
             };
+            tracker.observe_ascii(i + k, seq[i + k]);
             let v_cnt = cms.estimate(v_can.to_u64());
-            if u_cnt >= t_solid && v_cnt >= t_solid {
+            // u covers [i, i+k); v covers [i+1, i+k+1). Both must be ACGT-only.
+            if tracker.window_start_valid(i)
+                && tracker.window_start_valid(i + 1)
+                && u_cnt >= t_solid
+                && v_cnt >= t_solid
+            {
                 let pred = ASCII_TO_2BIT[seq[i] as usize];
                 let edges = endpoint_edges(u_can, u_rc, v_can, v_rc, base, pred);
                 // Pair admission stays on `t_solid`. An endpoint whose own CMS
@@ -1007,10 +979,17 @@ fn accumulate_solid_shards<K: KmerInt>(
                 if arena.get_len(id) as usize >= k {
                     arena.extract_ascii_into(id, buf);
                     let seq = &buf[..];
+                    // M1B-01 (FB-AUD-003.2): k-mer windows crossing non-ACGT
+                    // bases never reach the CMS; ambiguous bases must not
+                    // alias to `A` and manufacture solid k-mers.
+                    let mut tracker = NonAcgtWindowTracker::new();
+                    tracker.observe_slice(0, &seq[..k]);
                     let mut fwd = K::from_ascii(&seq[0..k]);
                     let mut rev = fwd.rev_comp(k);
                     let can = if rev < fwd { rev } else { fwd };
-                    cms.add(can.to_u64());
+                    if tracker.window_start_valid(0) {
+                        cms.add(can.to_u64());
+                    }
 
                     for i in k..seq.len() {
                         let base = ASCII_TO_2BIT[seq[i] as usize];
@@ -1018,7 +997,10 @@ fn accumulate_solid_shards<K: KmerInt>(
                         fwd = next_fwd;
                         rev = next_rev;
                         let can = if rev < fwd { rev } else { fwd };
-                        cms.add(can.to_u64());
+                        tracker.observe_ascii(i, seq[i]);
+                        if tracker.window_start_valid(i - k + 1) {
+                            cms.add(can.to_u64());
+                        }
                     }
                 }
             },
@@ -1028,11 +1010,15 @@ fn accumulate_solid_shards<K: KmerInt>(
     // Also populate with prior contigs (with guaranteed solid weight)
     for c in contigs {
         if c.len() >= k {
+            let mut tracker = NonAcgtWindowTracker::new();
+            tracker.observe_slice(0, &c[..k]);
             let mut fwd = K::from_ascii(&c[0..k]);
             let mut rev = fwd.rev_comp(k);
             let can = if rev < fwd { rev } else { fwd };
-            for _ in 0..10 {
-                cms.add(can.to_u64());
+            if tracker.window_start_valid(0) {
+                for _ in 0..10 {
+                    cms.add(can.to_u64());
+                }
             }
             for i in k..c.len() {
                 let base = ASCII_TO_2BIT[c[i] as usize];
@@ -1040,8 +1026,11 @@ fn accumulate_solid_shards<K: KmerInt>(
                 fwd = next_fwd;
                 rev = next_rev;
                 let can = if rev < fwd { rev } else { fwd };
-                for _ in 0..10 {
-                    cms.add(can.to_u64());
+                tracker.observe_ascii(i, c[i]);
+                if tracker.window_start_valid(i - k + 1) {
+                    for _ in 0..10 {
+                        cms.add(can.to_u64());
+                    }
                 }
             }
         }
@@ -1573,6 +1562,7 @@ pub fn build_cdbg_with_contigs_ext<K: KmerInt>(
 mod tests {
     use super::*;
     use crate::common::bitseq::{reverse_complement_ascii, ReadBank, ASCII_TO_2BIT};
+    use crate::common::circular::{least_rotation_index, min_cyclic_rotation};
     use crate::common::kmer::KmerInt;
     use crate::common::sketch::splitmix64;
     use crate::graph::cdbg::{CdbgGraph, DirUnitigId, GraphEdge};
@@ -2156,6 +2146,79 @@ mod tests {
             .build()
             .unwrap();
         pool.install(body)
+    }
+
+    // ------------------------------------------------------------------
+    // M1B-01 (FB-AUD-003.2): non-ACGT k-mer windows never reach the
+    // CMS / solid-transition set.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_m1b_prior_contig_n_windows_never_reach_solid_set() {
+        // A prior contig whose every k-mer window crosses an ambiguous base
+        // must contribute zero k-mers. With the pre-M1B N -> A aliasing the
+        // contig degenerated into a pure A-run and manufactured a solid
+        // A-homopolymer circular unitig.
+        let k = 31;
+        let reference = dna_seq(300, 0x3C_0001);
+        let mut bank = ReadBank::new();
+        // Tile the full 300 bp reference inclusively at >= 2x depth everywhere
+        // (including the terminal bases) so `min_cov = Some(2)` retains the
+        // complete 300 bp clean unitig.
+        for _ in 0..2 {
+            for start in (0..=reference.len() - 100).step_by(5) {
+                bank.merged_reads.push_seq(&reference[start..start + 100]);
+            }
+        }
+
+        let mut n_contig = vec![b'A'; 30];
+        n_contig.push(b'N');
+        n_contig.extend_from_slice(&[b'A'; 30]);
+
+        let graph = build_cdbg_with_contigs::<u64>(&bank, &[n_contig], k, Some(2));
+
+        let is_homopolymer = |seq: &[u8]| seq.len() > 1 && seq.iter().all(|&b| b == seq[0]);
+        let active: Vec<Vec<u8>> = graph
+            .nodes
+            .iter()
+            .filter(|n| !n.is_deleted)
+            .map(|n| graph.get_unitig_seq(n.id))
+            .collect();
+        assert!(
+            !active.is_empty(),
+            "clean reads must still produce unitigs (non-vacuous)"
+        );
+        for seq in &active {
+            assert!(
+                !is_homopolymer(seq),
+                "spurious homopolymer unitig formed: {}",
+                String::from_utf8_lossy(seq)
+            );
+            assert!(!seq.contains(&b'N'), "ambiguous base leaked into a unitig");
+        }
+        assert!(
+            active.iter().any(|seq| seq.len() >= 300),
+            "the clean reference unitig must survive"
+        );
+    }
+
+    #[test]
+    fn test_m1b_n_free_clean_reads_unaffected_by_window_guards() {
+        // Rollback guard: for ACGT-only reads the guarded iterators admit
+        // exactly the same windows as before (a tiled circle still compacts
+        // to one bare circular unitig of the full period).
+        let k = 21;
+        let circle = dna_seq(400, 0x3C_0002);
+        let doubled: Vec<u8> = circle.iter().chain(circle.iter()).cloned().collect();
+        let mut bank = ReadBank::new();
+        for start in 0..circle.len() {
+            bank.merged_reads.push_seq(&doubled[start..start + 100]);
+        }
+        let graph = build_cdbg::<u64>(&bank, k, Some(2));
+        assert_eq!(graph.nodes.len(), 1, "pure circle must stay one unitig");
+        assert!(graph.nodes[0].is_circular);
+        assert_eq!(graph.nodes[0].seq_len, 400);
+        assert_eq!(graph.get_unitig_seq(0).len(), 400);
     }
 
     fn dna_seq(len: usize, seed: u64) -> Vec<u8> {
