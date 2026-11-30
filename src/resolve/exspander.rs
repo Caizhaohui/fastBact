@@ -5,9 +5,9 @@
 
 use crate::graph::cdbg::{CdbgGraph, DirUnitigId, GraphEdge, ResolverLifecycleState, UnitigNode};
 use crate::resolve::mapper::{InsertSizeDist, PairLinkMatrix, ReadPairEvidence};
-use hashbrown::HashSet;
+use hashbrown::{HashMap, HashSet};
 use smallvec::SmallVec;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 /// Configuration parameters for exSPAnder repeat resolution.
 #[derive(Clone, Copy, Debug)]
@@ -2764,7 +2764,7 @@ fn composite_provenance(
         if idx + 1 == full_path.len() {
             meta.bci_downstream_rev = bci_downstream_rev;
             meta.exit_isolated_fwd = exit_iso_fwd;
-            meta.entry_shadow_reach_rev = m.entry_shadow_reach(step.dir.is_rc());
+            meta.entry_shadow_reach_rev = m.entry_shadow_reach(step.dir.twin().is_rc());
         }
 
         let step_start_offset = if idx == 0 {
@@ -2812,6 +2812,179 @@ fn composite_provenance(
             .structural_in_degree(last_step.dir.twin().is_rc());
     }
     meta
+}
+
+/// Computes the exact overlap-aware k-mer-weighted mean coverage for a
+/// validated spliced composite path (`M1D-04` / `FB-AUD-008.2`).
+///
+/// Each constituent step `i` contributes `n_i = seq_len_i - k + 1` k-mers,
+/// minus half of each adjacent shared boundary k-mer count
+/// `s_j = max(0, overlap_j - k + 1)` so k-mers shared across `overlap >= k`
+/// junctions are split symmetrically between adjacent constituents (matching
+/// `recompact_graph`). Falls back to overlap-aware base weighting if all
+/// constituents are shorter than `k`.
+fn composite_kmer_cov(graph: &CdbgGraph, full_path: &[PathStep]) -> f32 {
+    let k = graph.k as i64;
+    let mut weighted_sum = 0.0f64;
+    let mut total_weight = 0.0f64;
+    let mut base_weighted_sum = 0.0f64;
+    let mut total_base_weight = 0.0f64;
+
+    for (idx, step) in full_path.iter().enumerate() {
+        let node = &graph.nodes[step.dir.id() as usize];
+        let cov = node.kmer_cov as f64;
+        let len = node.seq_len as i64;
+        let left_ov = if idx == 0 { 0 } else { step.overlap as i64 };
+        let right_ov = full_path.get(idx + 1).map_or(0, |next| next.overlap as i64);
+
+        let n_k = (len - k + 1).max(0) as f64;
+        let shared_left = (left_ov - k + 1).max(0) as f64;
+        let shared_right = (right_ov - k + 1).max(0) as f64;
+        let kmer_w = (n_k - 0.5 * shared_left - 0.5 * shared_right).max(0.0);
+        weighted_sum += kmer_w * cov;
+        total_weight += kmer_w;
+
+        let base_w = (len as f64 - 0.5 * left_ov as f64 - 0.5 * right_ov as f64).max(0.0);
+        base_weighted_sum += base_w * cov;
+        total_base_weight += base_w;
+    }
+
+    if total_weight > 0.0 {
+        (weighted_sum / total_weight) as f32
+    } else if total_base_weight > 0.0 {
+        (base_weighted_sum / total_base_weight) as f32
+    } else {
+        0.0
+    }
+}
+
+/// Recorded terminal frontier edge captured at composite commit time for
+/// post-pass reciprocal restoration (`M1D-05` / `FB-AUD-008.3`).
+struct PendingTerminalFrontier {
+    /// Oriented composite terminal handle (`comp+` for `last_dir`, `comp-` for `first_dir.twin()`).
+    comp_dir: DirUnitigId,
+    /// Original constituent terminal handle from which `edge` exited.
+    orig_dir: DirUnitigId,
+    /// Snapshot of the original outgoing edge from `orig_dir`.
+    edge: GraphEdge,
+}
+
+/// Restores validated reciprocal terminal frontier edges onto committed
+/// composites after the Stage-5 seed loop and orphan cleanup complete
+/// (`M1D-05` / `FB-AUD-008.3`).
+///
+/// Running strictly post-pass keeps composites edgeless during in-pass
+/// traversal so Stage-5 path selection remains bit-identical under
+/// `F23_ALGORITHM_CONTRACT_BLOCKED`, while ensuring surviving external
+/// terminal neighbors (and terminal-to-terminal composite frontiers) carry
+/// exact reciprocal edges with verified sequence overlaps and zero internal
+/// branch leakage.
+fn restore_composite_terminal_frontiers(
+    graph: &mut CdbgGraph,
+    pending: &[PendingTerminalFrontier],
+    entry_map: &HashMap<DirUnitigId, SmallVec<[DirUnitigId; 2]>>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+
+    let mut restored_arcs: BTreeMap<(DirUnitigId, DirUnitigId, u8), u32> = BTreeMap::new();
+    let mut replaced_dangling: Vec<(DirUnitigId, DirUnitigId, u8, u32)> = Vec::new();
+
+    for item in pending {
+        let comp_id = item.comp_dir.id() as usize;
+        let orig_id = item.orig_dir.id() as usize;
+        let orig_target = item.edge.target;
+        let orig_target_id = orig_target.id() as usize;
+        let ov = item.edge.overlap_k;
+        let sup = item.edge.support;
+
+        if ov == 0
+            || comp_id >= graph.nodes.len()
+            || orig_id >= graph.nodes.len()
+            || orig_target_id >= graph.nodes.len()
+            || graph.nodes[comp_id].is_deleted
+            || !graph.nodes[orig_id].is_deleted
+        {
+            continue;
+        }
+
+        // Only restore arcs whose original graph edge had an exact reciprocal.
+        let orig_recip_ok = graph.nodes[orig_target_id]
+            .find_edge(orig_target.twin().is_rc(), item.orig_dir.twin(), ov)
+            .is_some_and(|r| r.support == sup);
+        if !orig_recip_ok {
+            continue;
+        }
+
+        let mut target_handles: SmallVec<[DirUnitigId; 2]> = SmallVec::new();
+        let target_survived = !graph.nodes[orig_target_id].is_deleted;
+        if target_survived {
+            target_handles.push(orig_target);
+        } else if let Some(mapped_targets) = entry_map.get(&orig_target) {
+            for &mapped in mapped_targets {
+                let mid = mapped.id() as usize;
+                if mid < graph.nodes.len() && !graph.nodes[mid].is_deleted {
+                    target_handles.push(mapped);
+                }
+            }
+        }
+
+        if target_handles.is_empty() {
+            continue;
+        }
+
+        let from_seq = graph.get_stranded_seq(item.comp_dir);
+        let ov_usize = ov as usize;
+        if ov_usize > from_seq.len() {
+            continue;
+        }
+
+        let mut attached_any = false;
+        for target in target_handles {
+            let to_seq = graph.get_stranded_seq(target);
+            if ov_usize > to_seq.len()
+                || from_seq[from_seq.len() - ov_usize..] != to_seq[..ov_usize]
+            {
+                continue;
+            }
+            let fwd_key = (item.comp_dir, target, ov);
+            let rev_key = (target.twin(), item.comp_dir.twin(), ov);
+            let canon_key = fwd_key.min(rev_key);
+            restored_arcs.entry(canon_key).or_insert(sup);
+            attached_any = true;
+        }
+
+        if attached_any && target_survived {
+            replaced_dangling.push((orig_target.twin(), item.orig_dir.twin(), ov, sup));
+        }
+    }
+
+    for (src_dir, old_target, ov, sup) in replaced_dangling {
+        let edges = graph.nodes[src_dir.id() as usize].edges_mut(src_dir.is_rc());
+        edges.retain(|e| !(e.target == old_target && e.overlap_k == ov && e.support == sup));
+    }
+
+    for ((from, to, ov), sup) in restored_arcs {
+        let fwd_edge = GraphEdge::with_support(to, ov, sup);
+        let from_node = &mut graph.nodes[from.id() as usize];
+        if from_node.find_edge(from.is_rc(), to, ov).is_none() {
+            from_node.edges_mut(from.is_rc()).push(fwd_edge);
+        }
+
+        let recip_from = to.twin();
+        let recip_to = from.twin();
+        if (recip_from, recip_to) != (from, to) {
+            let rev_edge = GraphEdge::with_support(recip_to, ov, sup);
+            let recip_node = &mut graph.nodes[recip_from.id() as usize];
+            if recip_node
+                .find_edge(recip_from.is_rc(), recip_to, ov)
+                .is_none()
+            {
+                recip_node.edges_mut(recip_from.is_rc()).push(rev_edge);
+            }
+        }
+    }
 }
 
 /// Resolves repeats in `graph` using paired-end link constraints from `PairLinkMatrix`,
@@ -2890,6 +3063,8 @@ fn execute_repeat_resolution(
     let mut used_in_path: HashSet<u32> = HashSet::new();
     let mut cleanup_protected_nodes: HashSet<u32> = HashSet::new();
     let mut consumed_nodes: HashSet<u32> = HashSet::new();
+    let mut pending_terminal_frontiers: Vec<PendingTerminalFrontier> = Vec::new();
+    let mut composite_entry_map: HashMap<DirUnitigId, SmallVec<[DirUnitigId; 2]>> = HashMap::new();
 
     for seed_id in seeds {
         if used_in_path.contains(&seed_id) || graph.nodes[seed_id as usize].is_deleted {
@@ -3075,12 +3250,46 @@ fn execute_repeat_resolution(
                         }
                     }
 
-                    // Push assembled contig
+                    // Push assembled contig with exact overlap-aware k-mer-weighted coverage
+                    // (`M1D-04` / `FB-AUD-008.2`).
+                    let new_kmer_cov = composite_kmer_cov(graph, &full_path);
                     let new_seq_id = graph.arena.push_seq(&assembled_seq);
                     let new_node_id = graph.nodes.len() as u32;
                     let new_len = assembled_seq.len() as u32;
-                    let node = UnitigNode::new(new_node_id, new_seq_id, new_len, 20.0);
+                    let node = UnitigNode::new(new_node_id, new_seq_id, new_len, new_kmer_cov);
                     graph.nodes.push(node);
+
+                    // Record terminal frontier edges for post-pass reciprocal restoration
+                    // (`M1D-05` / `FB-AUD-008.3`). Composites remain edgeless during the
+                    // active pass so Stage-5 decisions stay bit-identical.
+                    let comp_fwd = DirUnitigId::new(new_node_id, false);
+                    let comp_rev = DirUnitigId::new(new_node_id, true);
+                    let first_dir = full_path[0].dir;
+                    let last_dir = full_path[full_path.len() - 1].dir;
+                    composite_entry_map
+                        .entry(first_dir)
+                        .or_default()
+                        .push(comp_fwd);
+                    composite_entry_map
+                        .entry(last_dir.twin())
+                        .or_default()
+                        .push(comp_rev);
+                    for &edge in graph.nodes[last_dir.id() as usize].edges(last_dir.is_rc()) {
+                        pending_terminal_frontiers.push(PendingTerminalFrontier {
+                            comp_dir: comp_fwd,
+                            orig_dir: last_dir,
+                            edge,
+                        });
+                    }
+                    for &edge in
+                        graph.nodes[first_dir.id() as usize].edges(first_dir.twin().is_rc())
+                    {
+                        pending_terminal_frontiers.push(PendingTerminalFrontier {
+                            comp_dir: comp_rev,
+                            orig_dir: first_dir.twin(),
+                            edge,
+                        });
+                    }
 
                     // PB (MR-1): the composite unitig records where its
                     // sequence shifts from the unique-locus prefix into the
@@ -3136,6 +3345,11 @@ fn execute_repeat_resolution(
             node.is_deleted = true;
         }
     }
+
+    // Post-pass composite terminal frontier restoration (`M1D-05` / `FB-AUD-008.3`):
+    // executed strictly after both the seed loop and orphan cleanup so in-pass
+    // Stage-5 path selection and node survival are untouched.
+    restore_composite_terminal_frontiers(graph, &pending_terminal_frontiers, &composite_entry_map);
 
     stats
 }
@@ -3460,5 +3674,628 @@ mod tests {
             prov.anchor_clean(DirUnitigId::new(a, false)),
             "cyclic source SCC must be anchor-clean"
         );
+    }
+
+    fn dna_seq(seed: u64, len: usize) -> Vec<u8> {
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        (0..len)
+            .map(|i| alphabet[(splitmix64(seed.wrapping_add(i as u64)) % 4) as usize])
+            .collect()
+    }
+
+    fn push_seq_node(graph: &mut CdbgGraph, seq: &[u8], kmer_cov: f32) -> u32 {
+        let id = graph.nodes.len() as u32;
+        let seq_id = graph.arena.push_seq(seq);
+        graph
+            .nodes
+            .push(UnitigNode::new(id, seq_id, seq.len() as u32, kmer_cov));
+        id
+    }
+
+    fn link_with_support(
+        graph: &mut CdbgGraph,
+        from: DirUnitigId,
+        to: DirUnitigId,
+        ov: u8,
+        support: u32,
+    ) {
+        graph.nodes[from.id() as usize]
+            .add_edge(from.is_rc(), GraphEdge::with_support(to, ov, support));
+        graph.nodes[to.id() as usize].add_edge(
+            to.twin().is_rc(),
+            GraphEdge::with_support(from.twin(), ov, support),
+        );
+    }
+
+    /// M1D-04 (`FB-AUD-008.2`): composite `kmer_cov` must equal the exact
+    /// overlap-aware k-mer-weighted mean of its constituents (never hardcoded
+    /// 20.0), reflected in FASTA headers, GFA `KC:i:`/`dp:f:`, and `--min-cov`
+    /// curation filtering across both `k - 1` and `k` overlaps.
+    #[test]
+    fn m1d_04_composite_kmer_cov_exact_overlap_aware_mean() {
+        let k = 31usize;
+
+        for (ov, expected_cov, expected_kc) in [
+            // A: 650 bp (620 k-mers) @ 10x, B: 250 bp (220 k-mers) @ 40x, ov = 30 (s = 0)
+            // Exact mean = (620 * 10 + 220 * 40) / 840 = 15000 / 840 = 17.85714286
+            (30usize, (620.0 * 10.0 + 220.0 * 40.0) / 840.0f64, 15_000i64),
+            // A: 650 bp (620 k-mers) @ 10x, B: 250 bp (220 k-mers) @ 40x, ov = 31 (s = 1)
+            // Exact mean = (619.5 * 10 + 219.5 * 40) / 839 = 14975 / 839 = 17.84862932
+            (31usize, (619.5 * 10.0 + 219.5 * 40.0) / 839.0f64, 14_975i64),
+        ] {
+            let mut graph = CdbgGraph::new(k);
+            let seq_a = dna_seq(0x0082_0001 + ov as u64, 650);
+            let mut seq_b = seq_a[seq_a.len() - ov..].to_vec();
+            seq_b.extend_from_slice(&dna_seq(0x0082_0100 + ov as u64, 250 - ov));
+            assert_eq!(seq_b.len(), 250);
+
+            let a_id = push_seq_node(&mut graph, &seq_a, 10.0);
+            let b_id = push_seq_node(&mut graph, &seq_b, 40.0);
+            link_with_support(
+                &mut graph,
+                DirUnitigId::new(a_id, false),
+                DirUnitigId::new(b_id, false),
+                ov as u8,
+                15,
+            );
+
+            let matrix = PairLinkMatrix::new();
+            let dist = InsertSizeDist::default();
+            resolve_repeats_exspander(&mut graph, &matrix, &dist, ExspanderParams::default())
+                .expect("repeat resolution failed");
+
+            let live: Vec<&UnitigNode> = graph.nodes.iter().filter(|n| !n.is_deleted).collect();
+            assert_eq!(live.len(), 1, "expected one spliced composite for ov={ov}");
+            let comp = live[0];
+            assert_eq!(comp.seq_len as usize, 650 + 250 - ov);
+            assert!(
+                (comp.kmer_cov as f64 - expected_cov).abs() < 1e-4,
+                "ov={ov}: expected exact k-mer-weighted mean {expected_cov}, got {}",
+                comp.kmer_cov
+            );
+            assert!(
+                (comp.kmer_cov - 20.0).abs() > 1.0,
+                "ov={ov}: composite must not emit synthetic 20.0 sentinel"
+            );
+
+            // Verify --min-cov filtering distinguishes true depth (~17.85x) from 20.0x.
+            let kept = crate::polish::output::curate_contigs(&graph, 100, 17.0);
+            assert_eq!(kept.len(), 1, "ov={ov}: composite must pass min_cov=17.0");
+            assert!((kept[0].cov as f64 - expected_cov).abs() < 1e-4);
+
+            let dropped = crate::polish::output::curate_contigs(&graph, 100, 18.0);
+            assert!(
+                dropped.is_empty(),
+                "ov={ov}: composite (~17.85x) must be filtered out at min_cov=18.0"
+            );
+
+            // Verify FASTA header and GFA KC:i: / dp:f: tags reflect true composite coverage.
+            let outdir = std::env::temp_dir().join(format!(
+                "fastbact_m1d_04_cov_{}_{}",
+                std::process::id(),
+                ov
+            ));
+            let _ = std::fs::remove_dir_all(&outdir);
+            crate::polish::output::write_outputs(&graph, &kept, &outdir)
+                .expect("write_outputs must succeed for composite");
+            let fa = std::fs::read_to_string(outdir.join("contigs.fa")).expect("read contigs.fa");
+            let header = fa.lines().next().expect("FASTA header");
+            assert!(
+                header.contains(&format!("cov={:.1}", comp.kmer_cov)),
+                "FASTA header '{header}' missing true cov={:.1}",
+                comp.kmer_cov
+            );
+            let gfa = std::fs::read_to_string(outdir.join("assembly_graph.gfa"))
+                .expect("read assembly_graph.gfa");
+            let seg = gfa
+                .lines()
+                .find(|l| l.starts_with("S\t"))
+                .expect("GFA S line");
+            assert!(
+                seg.contains(&format!("KC:i:{expected_kc}")),
+                "GFA segment '{seg}' missing exact KC:i:{expected_kc}"
+            );
+            assert!(
+                seg.contains(&format!("dp:f:{}", comp.kmer_cov)),
+                "GFA segment '{seg}' missing exact dp:f:{}",
+                comp.kmer_cov
+            );
+            let _ = std::fs::remove_dir_all(&outdir);
+        }
+    }
+
+    /// M1D-05 (`FB-AUD-008.3`): post-pass restoration must attach valid
+    /// reciprocal terminal frontier edges (exact strand, overlap, support) to
+    /// surviving external neighbors at both composite terminals, emit valid GFA
+    /// `L` links, and never turn internal branches into false terminal links.
+    #[test]
+    fn m1d_05_post_pass_restores_reciprocal_terminal_frontiers_without_internal_leakage() {
+        let k = 31usize;
+        let mut graph = CdbgGraph::new(k);
+
+        // Upstream bubble root P -> {L1+, L2-} -> U0+ gives U0 single context
+        // (origin = P) while blocking backward extension from U0- at the fork.
+        let p_seq = dna_seq(0x0083_0001, 550);
+        let p_suf30 = p_seq[p_seq.len() - 30..].to_vec();
+
+        let u0_seq = dna_seq(0x0083_0002, 700);
+        let u0_pre30 = u0_seq[..30].to_vec();
+        let u0_pre31 = u0_seq[..31].to_vec();
+        let u0_suf30 = u0_seq[u0_seq.len() - 30..].to_vec();
+
+        let mut l1_seq = p_suf30.clone();
+        l1_seq.extend_from_slice(&dna_seq(0x0083_0003, 140));
+        l1_seq.extend_from_slice(&u0_pre30);
+        assert_eq!(l1_seq.len(), 200);
+
+        // L2 is entered on its reverse strand (L2-): P+ -> L2- (ov=30), L2- -> U0+ (ov=31).
+        let mut l2_rc_seq = p_suf30.clone();
+        l2_rc_seq.extend_from_slice(&dna_seq(0x0083_0004, 139));
+        l2_rc_seq.extend_from_slice(&u0_pre31);
+        assert_eq!(l2_rc_seq.len(), 200);
+        let l2_seq = reverse_complement_ascii(&l2_rc_seq);
+
+        // Middle node M (120 bp) connects U0+ -> M+ -> U1+, with internal branches:
+        //   M+ -> B_out+ (outgoing from middle node)
+        //   B_in+ -> U1+ (incoming into 5' internal side of U1+)
+        let mut m_seq = u0_suf30.clone();
+        m_seq.extend_from_slice(&dna_seq(0x0083_0005, 90));
+        assert_eq!(m_seq.len(), 120);
+        let m_suf30 = m_seq[m_seq.len() - 30..].to_vec();
+
+        let mut u1_seq = m_suf30.clone();
+        u1_seq.extend_from_slice(&dna_seq(0x0083_0006, 570));
+        assert_eq!(u1_seq.len(), 600);
+        let u1_suf30 = u1_seq[u1_seq.len() - 30..].to_vec();
+        let u1_suf31 = u1_seq[u1_seq.len() - 31..].to_vec();
+
+        let mut b_out_seq = m_suf30.clone();
+        b_out_seq.extend_from_slice(&dna_seq(0x0083_0007, 490));
+        assert_eq!(b_out_seq.len(), 520);
+
+        let mut b_in_seq = dna_seq(0x0083_0008, 490);
+        b_in_seq.extend_from_slice(&m_suf30);
+        assert_eq!(b_in_seq.len(), 520);
+
+        // 3' terminal external neighbors of U1+: U1+ -> R1+ (ov=30) and U1+ -> R2- (ov=31).
+        let mut r1_seq = u1_suf30.clone();
+        r1_seq.extend_from_slice(&dna_seq(0x0083_0009, 520));
+        assert_eq!(r1_seq.len(), 550);
+
+        let mut r2_rc_seq = u1_suf31.clone();
+        r2_rc_seq.extend_from_slice(&dna_seq(0x0083_000A, 519));
+        assert_eq!(r2_rc_seq.len(), 550);
+        let r2_seq = reverse_complement_ascii(&r2_rc_seq);
+
+        let p_id = push_seq_node(&mut graph, &p_seq, 30.0);
+        let l1_id = push_seq_node(&mut graph, &l1_seq, 30.0);
+        let l2_id = push_seq_node(&mut graph, &l2_seq, 30.0);
+        let u0_id = push_seq_node(&mut graph, &u0_seq, 30.0);
+        let m_id = push_seq_node(&mut graph, &m_seq, 30.0);
+        let u1_id = push_seq_node(&mut graph, &u1_seq, 30.0);
+        let b_out_id = push_seq_node(&mut graph, &b_out_seq, 30.0);
+        let b_in_id = push_seq_node(&mut graph, &b_in_seq, 30.0);
+        let r1_id = push_seq_node(&mut graph, &r1_seq, 30.0);
+        let r2_id = push_seq_node(&mut graph, &r2_seq, 30.0);
+
+        let p_fwd = DirUnitigId::new(p_id, false);
+        let l1_fwd = DirUnitigId::new(l1_id, false);
+        let l2_rev = DirUnitigId::new(l2_id, true);
+        let u0_fwd = DirUnitigId::new(u0_id, false);
+        let m_fwd = DirUnitigId::new(m_id, false);
+        let u1_fwd = DirUnitigId::new(u1_id, false);
+        let b_out_fwd = DirUnitigId::new(b_out_id, false);
+        let b_in_fwd = DirUnitigId::new(b_in_id, false);
+        let r1_fwd = DirUnitigId::new(r1_id, false);
+        let r2_rev = DirUnitigId::new(r2_id, true);
+
+        link_with_support(&mut graph, p_fwd, l1_fwd, 30, 12);
+        link_with_support(&mut graph, p_fwd, l2_rev, 30, 14);
+        link_with_support(&mut graph, l1_fwd, u0_fwd, 30, 17);
+        link_with_support(&mut graph, l2_rev, u0_fwd, 31, 23);
+        link_with_support(&mut graph, u0_fwd, m_fwd, 30, 19);
+        link_with_support(&mut graph, m_fwd, u1_fwd, 30, 15);
+        link_with_support(&mut graph, m_fwd, b_out_fwd, 30, 13);
+        link_with_support(&mut graph, b_in_fwd, u1_fwd, 30, 11);
+        link_with_support(&mut graph, u1_fwd, r1_fwd, 30, 29);
+        link_with_support(&mut graph, u1_fwd, r2_rev, 31, 37);
+
+        // Paired-end support from U0+ to U1+ across M (sep = 120 - 30 - 30 = 60 bp)
+        // resolves M+ -> U1+ over M+ -> B_out+.
+        let mut matrix = PairLinkMatrix::new();
+        for pair_id in 0..10u32 {
+            matrix.add_evidence(
+                u0_fwd,
+                u1_fwd,
+                ReadPairEvidence {
+                    pair_id,
+                    dist_u1_exit: 220,
+                    dist_u2_entry: 220,
+                    r1_len: 100,
+                    r2_len: 100,
+                },
+            );
+        }
+
+        let dist = InsertSizeDist::default();
+        resolve_repeats_exspander(&mut graph, &matrix, &dist, ExspanderParams::default())
+            .expect("repeat resolution failed");
+
+        // U0, M, U1 must be consumed into a single 1360 bp composite.
+        assert!(graph.nodes[u0_id as usize].is_deleted);
+        assert!(graph.nodes[m_id as usize].is_deleted);
+        assert!(graph.nodes[u1_id as usize].is_deleted);
+
+        let expected_comp_len = (700 + 120 - 30 + 600 - 30) as u32;
+        let comp = graph
+            .nodes
+            .iter()
+            .find(|n| !n.is_deleted && n.seq_len == expected_comp_len)
+            .expect("expected 1360 bp composite [U0+, M+, U1+]");
+        let comp_fwd = DirUnitigId::new(comp.id, false);
+        let comp_rev = DirUnitigId::new(comp.id, true);
+
+        // 3' terminal frontier of C+: R1+ (ov=30, sup=29) and R2- (ov=31, sup=37).
+        assert_eq!(
+            comp.edges_fwd.len(),
+            2,
+            "C+ must have exactly 2 3' frontier edges"
+        );
+        assert_eq!(
+            comp.find_edge(false, r1_fwd, 30),
+            Some(&GraphEdge::with_support(r1_fwd, 30, 29))
+        );
+        assert_eq!(
+            comp.find_edge(false, r2_rev, 31),
+            Some(&GraphEdge::with_support(r2_rev, 31, 37))
+        );
+        // Exact reciprocals on surviving 3' neighbors, with replaced dangling edges removed.
+        assert_eq!(
+            graph.nodes[r1_id as usize].find_edge(true, comp_rev, 30),
+            Some(&GraphEdge::with_support(comp_rev, 30, 29))
+        );
+        assert!(
+            graph.nodes[r1_id as usize]
+                .find_edge(true, u1_fwd.twin(), 30)
+                .is_none(),
+            "dangling edge R1- -> U1- must be replaced"
+        );
+        assert_eq!(
+            graph.nodes[r2_id as usize].find_edge(false, comp_rev, 31),
+            Some(&GraphEdge::with_support(comp_rev, 31, 37))
+        );
+        assert!(
+            graph.nodes[r2_id as usize]
+                .find_edge(false, u1_fwd.twin(), 31)
+                .is_none(),
+            "dangling edge R2+ -> U1- must be replaced"
+        );
+
+        // 5' terminal frontier of C+ (outgoing from C-): L1- (ov=30, sup=17) and L2+ (ov=31, sup=23).
+        assert_eq!(
+            comp.edges_rev.len(),
+            2,
+            "C- must have exactly 2 5' frontier edges"
+        );
+        assert_eq!(
+            comp.find_edge(true, l1_fwd.twin(), 30),
+            Some(&GraphEdge::with_support(l1_fwd.twin(), 30, 17))
+        );
+        assert_eq!(
+            comp.find_edge(true, l2_rev.twin(), 31),
+            Some(&GraphEdge::with_support(l2_rev.twin(), 31, 23))
+        );
+        // Exact reciprocals on surviving 5' neighbors, with replaced dangling edges removed.
+        assert_eq!(
+            graph.nodes[l1_id as usize].find_edge(false, comp_fwd, 30),
+            Some(&GraphEdge::with_support(comp_fwd, 30, 17))
+        );
+        assert!(
+            graph.nodes[l1_id as usize]
+                .find_edge(false, u0_fwd, 30)
+                .is_none(),
+            "dangling edge L1+ -> U0+ must be replaced"
+        );
+        assert_eq!(
+            graph.nodes[l2_id as usize].find_edge(true, comp_fwd, 31),
+            Some(&GraphEdge::with_support(comp_fwd, 31, 23))
+        );
+        assert!(
+            graph.nodes[l2_id as usize]
+                .find_edge(true, u0_fwd, 31)
+                .is_none(),
+            "dangling edge L2- -> U0+ must be replaced"
+        );
+
+        // Internal branches (B_out from M+, B_in into U1+) must survive and must NOT
+        // attach to either composite terminal.
+        assert!(!graph.nodes[b_out_id as usize].is_deleted);
+        assert!(!graph.nodes[b_in_id as usize].is_deleted);
+        for e in comp.edges_fwd.iter().chain(comp.edges_rev.iter()) {
+            assert_ne!(
+                e.target.id(),
+                b_out_id,
+                "internal branch B_out must not become a composite terminal link"
+            );
+            assert_ne!(
+                e.target.id(),
+                b_in_id,
+                "internal branch B_in must not become a composite terminal link"
+            );
+        }
+        for &internal_id in &[b_out_id, b_in_id] {
+            let node = &graph.nodes[internal_id as usize];
+            for e in node.edges_fwd.iter().chain(node.edges_rev.iter()) {
+                assert_ne!(
+                    e.target.id(),
+                    comp.id,
+                    "internal branch node {internal_id} must not point to composite"
+                );
+            }
+        }
+
+        // Verify GFA export validates all reciprocal links and emits exact terminal L records.
+        let contigs = crate::polish::output::curate_contigs(&graph, 100, 1.0);
+        let outdir =
+            std::env::temp_dir().join(format!("fastbact_m1d_05_frontier_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outdir);
+        crate::polish::output::write_outputs(&graph, &contigs, &outdir)
+            .expect("GFA export must validate restored reciprocal terminal frontiers");
+        let gfa = std::fs::read_to_string(outdir.join("assembly_graph.gfa"))
+            .expect("read assembly_graph.gfa");
+        let name_of = |nid: u32| -> String {
+            contigs
+                .iter()
+                .find(|c| c.node_id == nid)
+                .unwrap_or_else(|| panic!("missing curated contig for node {nid}"))
+                .name
+                .clone()
+        };
+        let comp_name = name_of(comp.id);
+        let b_out_name = name_of(b_out_id);
+        let b_in_name = name_of(b_in_id);
+        let comp_links: Vec<&str> = gfa
+            .lines()
+            .filter(|l| l.starts_with("L\t"))
+            .filter(|l| {
+                let cols: Vec<&str> = l.split('\t').collect();
+                cols[1] == comp_name || cols[3] == comp_name
+            })
+            .collect();
+        assert_eq!(
+            comp_links.len(),
+            4,
+            "composite must have exactly 4 canonical GFA L links (2 per terminal), got {comp_links:?}"
+        );
+        for link_line in &comp_links {
+            assert!(
+                !link_line.contains(&b_out_name) && !link_line.contains(&b_in_name),
+                "internal branch leaked into composite GFA link: {link_line}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&outdir);
+    }
+
+    /// M1D-06 (`FB-AUD-008.4`): `composite_provenance` must populate
+    /// `entry_shadow_reach_rev` from `last_step.dir.twin().is_rc()` (the 5'
+    /// entry of the reverse-complement composite) across both terminal
+    /// orientations, enforcing the exact reverse shadow evidence cutoff
+    /// `p > entry_shadow_reach_rev + max_insert` including the boundary row.
+    #[test]
+    fn m1d_06_composite_provenance_reverse_shadow_reach_both_orientations() {
+        let dist = InsertSizeDist::default(); // median=500, mad=50, min=250, max=700 (H=700)
+        let kernel = |span: i64| -> f64 {
+            let z = (span as f64 - dist.median).abs() / (1.4826 * dist.mad);
+            (-0.5 * z * z).exp()
+        };
+
+        // Case 1: terminal constituent walked forward (last_step.dir = T+).
+        // Reverse entry of composite C- is T-, so entry_shadow_reach_rev must
+        // read T.entry_shadow_reach_rev (= 400), NOT T.entry_shadow_reach_fwd (= 100).
+        {
+            let mut graph = CdbgGraph::new(31);
+            let a_id = push_plain_node(&mut graph, 765);
+            let t_id = push_plain_node(&mut graph, 765);
+            let comp_id = push_plain_node(&mut graph, 1500);
+            let dst_id = push_plain_node(&mut graph, 400);
+
+            let mut prov = ProvenanceTable::default();
+            prov.push_composite(NodeProvenanceMeta {
+                external_context_count_fwd: 1,
+                external_context_count_rev: 1,
+                entry_shadow_reach_fwd: 50,
+                entry_shadow_reach_rev: 25,
+                ..NodeProvenanceMeta::default()
+            });
+            prov.push_composite(NodeProvenanceMeta {
+                external_context_count_fwd: 1,
+                external_context_count_rev: 1,
+                entry_shadow_reach_fwd: 100,
+                entry_shadow_reach_rev: 400,
+                ..NodeProvenanceMeta::default()
+            });
+
+            let full_path = vec![
+                PathStep {
+                    dir: DirUnitigId::new(a_id, false),
+                    incoming_edge: None,
+                    overlap: 0,
+                    support: 0,
+                },
+                PathStep {
+                    dir: DirUnitigId::new(t_id, false),
+                    incoming_edge: None,
+                    overlap: 30,
+                    support: 10,
+                },
+            ];
+            let comp_meta = composite_provenance(&graph, &prov, &full_path);
+            assert_eq!(comp_meta.entry_shadow_reach_fwd, 50);
+            assert_eq!(
+                comp_meta.entry_shadow_reach_rev, 400,
+                "forward terminal T+ must supply T-'s shadow reach (400) for composite C-"
+            );
+
+            prov.push_composite(comp_meta);
+            prov.push_composite(NodeProvenanceMeta {
+                external_context_count_fwd: 1,
+                external_context_count_rev: 1,
+                ..NodeProvenanceMeta::default()
+            });
+
+            // Cutoff for C- (len=1500, b=400, H=700): p = 1500 - dist_u1_exit > 1100.
+            let c_rev = DirUnitigId::new(comp_id, true);
+            let dst = DirUnitigId::new(dst_id, false);
+            let mut matrix = PairLinkMatrix::new();
+            // p = 950 (dist_u1_exit = 550): inside true shadow (<= 1100), outside buggy cutoff (800).
+            matrix.add_evidence(
+                c_rev,
+                dst,
+                ReadPairEvidence {
+                    pair_id: 0,
+                    dist_u1_exit: 550,
+                    dist_u2_entry: 100,
+                    r1_len: 100,
+                    r2_len: 100,
+                },
+            );
+            // Exact boundary row: p = 1100 (dist_u1_exit = 400) -> p <= b + H -> MUST be excluded.
+            matrix.add_evidence(
+                c_rev,
+                dst,
+                ReadPairEvidence {
+                    pair_id: 1,
+                    dist_u1_exit: 400,
+                    dist_u2_entry: 100,
+                    r1_len: 100,
+                    r2_len: 100,
+                },
+            );
+            // Just past boundary: p = 1101 (dist_u1_exit = 399) -> p > b + H -> MUST be admitted.
+            matrix.add_evidence(
+                c_rev,
+                dst,
+                ReadPairEvidence {
+                    pair_id: 2,
+                    dist_u1_exit: 399,
+                    dist_u2_entry: 100,
+                    r1_len: 100,
+                    r2_len: 100,
+                },
+            );
+
+            let (count, weight) =
+                score_candidate_path_prov(&matrix, &graph, &prov, &dist, c_rev, dst, 50);
+            assert_eq!(count, 1, "only p=1101 strictly beyond b+H=1100 may count");
+            assert!(
+                (weight - kernel(399 + 50 + 100)).abs() < 1e-12,
+                "expected exact kernel weight for span 549, got {weight}"
+            );
+        }
+
+        // Case 2: terminal constituent walked reverse-complement (last_step.dir = T-).
+        // Reverse entry of composite C- is T+, so entry_shadow_reach_rev must
+        // read T.entry_shadow_reach_fwd (= 100), NOT T.entry_shadow_reach_rev (= 400).
+        {
+            let mut graph = CdbgGraph::new(31);
+            let a_id = push_plain_node(&mut graph, 665);
+            let t_id = push_plain_node(&mut graph, 665);
+            let comp_id = push_plain_node(&mut graph, 1300);
+            let dst_id = push_plain_node(&mut graph, 400);
+
+            let mut prov = ProvenanceTable::default();
+            prov.push_composite(NodeProvenanceMeta {
+                external_context_count_fwd: 1,
+                external_context_count_rev: 1,
+                entry_shadow_reach_fwd: 50,
+                entry_shadow_reach_rev: 25,
+                ..NodeProvenanceMeta::default()
+            });
+            prov.push_composite(NodeProvenanceMeta {
+                external_context_count_fwd: 1,
+                external_context_count_rev: 1,
+                entry_shadow_reach_fwd: 100,
+                entry_shadow_reach_rev: 400,
+                ..NodeProvenanceMeta::default()
+            });
+
+            let full_path = vec![
+                PathStep {
+                    dir: DirUnitigId::new(a_id, false),
+                    incoming_edge: None,
+                    overlap: 0,
+                    support: 0,
+                },
+                PathStep {
+                    dir: DirUnitigId::new(t_id, true),
+                    incoming_edge: None,
+                    overlap: 30,
+                    support: 10,
+                },
+            ];
+            let comp_meta = composite_provenance(&graph, &prov, &full_path);
+            assert_eq!(comp_meta.entry_shadow_reach_fwd, 50);
+            assert_eq!(
+                comp_meta.entry_shadow_reach_rev, 100,
+                "RC terminal T- must supply T+'s shadow reach (100) for composite C-"
+            );
+
+            prov.push_composite(comp_meta);
+            prov.push_composite(NodeProvenanceMeta {
+                external_context_count_fwd: 1,
+                external_context_count_rev: 1,
+                ..NodeProvenanceMeta::default()
+            });
+
+            // Cutoff for C- (len=1300, b=100, H=700): p = 1300 - dist_u1_exit > 800.
+            let c_rev = DirUnitigId::new(comp_id, true);
+            let dst = DirUnitigId::new(dst_id, false);
+            let mut matrix = PairLinkMatrix::new();
+            // Exact boundary row: p = 800 (dist_u1_exit = 500) -> p <= b + H -> MUST be excluded.
+            matrix.add_evidence(
+                c_rev,
+                dst,
+                ReadPairEvidence {
+                    pair_id: 0,
+                    dist_u1_exit: 500,
+                    dist_u2_entry: 0,
+                    r1_len: 100,
+                    r2_len: 100,
+                },
+            );
+            // Just past boundary: p = 801 (dist_u1_exit = 499) -> MUST be admitted
+            // (old buggy b=400 cutoff 1100 would wrongly exclude this row).
+            matrix.add_evidence(
+                c_rev,
+                dst,
+                ReadPairEvidence {
+                    pair_id: 1,
+                    dist_u1_exit: 499,
+                    dist_u2_entry: 0,
+                    r1_len: 100,
+                    r2_len: 100,
+                },
+            );
+            // Clean row at p = 950 (dist_u1_exit = 350) -> MUST be admitted.
+            matrix.add_evidence(
+                c_rev,
+                dst,
+                ReadPairEvidence {
+                    pair_id: 2,
+                    dist_u1_exit: 350,
+                    dist_u2_entry: 0,
+                    r1_len: 100,
+                    r2_len: 100,
+                },
+            );
+
+            let (count, weight) =
+                score_candidate_path_prov(&matrix, &graph, &prov, &dist, c_rev, dst, 0);
+            assert_eq!(count, 2, "p=801 and p=950 must both count beyond b+H=800");
+            assert!(
+                (weight - (kernel(499) + kernel(350))).abs() < 1e-12,
+                "expected exact kernel weight sum for spans 499 and 350, got {weight}"
+            );
+        }
     }
 }
