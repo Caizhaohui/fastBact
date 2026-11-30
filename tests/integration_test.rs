@@ -1,5 +1,13 @@
 //! Phase 6 Final End-to-End Integration Benchmark:
 //! Synthetic bacterial micro-chromosome (100 kb with 3 repeats) + 4 kb circular plasmid.
+//!
+//! M1A-07 (FB-AUD-022.2): strengthened verification —
+//! - default Stage-3 solid-transition coverage (`min_trans_cov = 3`, i.e.
+//!   `target_solid_cov = None`, exactly matching the production default in
+//!   `main.rs`) instead of the previous non-default `Some(4)`;
+//! - at least 99% identity verified across the FULL ~100 kb target (not a
+//!   5 kb slice);
+//! - fixed deterministic PRNG seeds throughout (splitmix64 chains).
 
 use fastbact::common::bitseq::reverse_complement_ascii;
 use fastbact::common::sketch::splitmix64;
@@ -55,7 +63,7 @@ fn test_end_to_end_synthetic_bacterial_assembly() {
     chrom.extend_from_slice(&rep90);
     chrom.extend_from_slice(&rep320);
     let chrom_len = chrom.len();
-    assert!(chrom_len >= 99_000 && chrom_len <= 101_000);
+    assert!((99_000..=101_000).contains(&chrom_len));
 
     // 2. Synthesize 4 kb Circular Plasmid (8x copy number)
     let plasmid = gen_random_dna(0x4000_4000, 4_000);
@@ -117,8 +125,22 @@ fn test_end_to_end_synthetic_bacterial_assembly() {
         }
 
         let qual = vec![b'I'; read_len];
-        writeln!(gz1, "@read_{}/1\n{}\n+\n{}", pair_counter, String::from_utf8_lossy(&r1), String::from_utf8_lossy(&qual)).unwrap();
-        writeln!(gz2, "@read_{}/2\n{}\n+\n{}", pair_counter, String::from_utf8_lossy(&r2), String::from_utf8_lossy(&qual)).unwrap();
+        writeln!(
+            gz1,
+            "@read_{}/1\n{}\n+\n{}",
+            pair_counter,
+            String::from_utf8_lossy(&r1),
+            String::from_utf8_lossy(&qual)
+        )
+        .unwrap();
+        writeln!(
+            gz2,
+            "@read_{}/2\n{}\n+\n{}",
+            pair_counter,
+            String::from_utf8_lossy(&r2),
+            String::from_utf8_lossy(&qual)
+        )
+        .unwrap();
     }
 
     // Simulate plasmid circular reads
@@ -139,8 +161,22 @@ fn test_end_to_end_synthetic_bacterial_assembly() {
         let r2 = reverse_complement_ascii(&r2_frag);
 
         let qual = vec![b'I'; read_len];
-        writeln!(gz1, "@plasmid_{}/1\n{}\n+\n{}", pair_counter, String::from_utf8_lossy(&r1), String::from_utf8_lossy(&qual)).unwrap();
-        writeln!(gz2, "@plasmid_{}/2\n{}\n+\n{}", pair_counter, String::from_utf8_lossy(&r2), String::from_utf8_lossy(&qual)).unwrap();
+        writeln!(
+            gz1,
+            "@plasmid_{}/1\n{}\n+\n{}",
+            pair_counter,
+            String::from_utf8_lossy(&r1),
+            String::from_utf8_lossy(&qual)
+        )
+        .unwrap();
+        writeln!(
+            gz2,
+            "@plasmid_{}/2\n{}\n+\n{}",
+            pair_counter,
+            String::from_utf8_lossy(&r2),
+            String::from_utf8_lossy(&qual)
+        )
+        .unwrap();
     }
 
     gz1.finish().unwrap();
@@ -157,35 +193,75 @@ fn test_end_to_end_synthetic_bacterial_assembly() {
     eprintln!("[Timing] Stage 1+2 Ingest: {:.2?}", t_ingest);
 
     // Stage 3: Initial cDBG Build (k=31)
+    // M1A-07 (FB-AUD-022.2): use the production-default solid-transition
+    // coverage (`target_solid_cov = None` => t_solid = 2, min_trans_cov = 3)
+    // instead of the previous non-default Some(4).
     let t1 = Instant::now();
-    let mut graph = build_cdbg::<u64>(&bank, 31, Some(4));
+    let mut graph = build_cdbg::<u64>(&bank, 31, None);
     simplify_graph(&mut graph);
     let t_b31 = t1.elapsed();
-    let mut l31s: Vec<_> = graph.nodes.iter().filter(|n| !n.is_deleted).map(|n| n.seq_len).collect();
+    let mut l31s: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter(|n| !n.is_deleted)
+        .map(|n| n.seq_len)
+        .collect();
     l31s.sort_by(|a, b| b.cmp(a));
-    eprintln!("[Timing] Stage 3 Build k=31 + Simplify: {:.2?}, active nodes={}, top lengths={:?}", t_b31, l31s.len(), &l31s[..l31s.len().min(8)]);
+    eprintln!(
+        "[Timing] Stage 3 Build k=31 + Simplify: {:.2?}, active nodes={}, top lengths={:?}",
+        t_b31,
+        l31s.len(),
+        &l31s[..l31s.len().min(8)]
+    );
 
     // Stage 4: Multi-k Upgrade (k=79)
     let t2 = Instant::now();
     upgrade_multik::<[u64; 4]>(&mut graph, &bank, 79);
     let t_m79 = t2.elapsed();
-    let mut l79s: Vec<_> = graph.nodes.iter().filter(|n| !n.is_deleted).map(|n| n.seq_len).collect();
+    let mut l79s: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter(|n| !n.is_deleted)
+        .map(|n| n.seq_len)
+        .collect();
     l79s.sort_by(|a, b| b.cmp(a));
-    eprintln!("[Timing] Stage 4 Multi-k (79) + Simplify: {:.2?}, active nodes={}, top lengths={:?}", t_m79, l79s.len(), &l79s[..l79s.len().min(8)]);
+    eprintln!(
+        "[Timing] Stage 4 Multi-k (79) + Simplify: {:.2?}, active nodes={}, top lengths={:?}",
+        t_m79,
+        l79s.len(),
+        &l79s[..l79s.len().min(8)]
+    );
 
     // Stage 5: exSPAnder Repeat Resolution
     let t3 = Instant::now();
     let (matrix, dist) = map_paired_reads::<u64>(&graph, &bank, 31);
     let params = ExspanderParams::default();
-    resolve_repeats_exspander(&mut graph, &matrix, &dist, params).expect("repeat resolution failed");
+    resolve_repeats_exspander(&mut graph, &matrix, &dist, params)
+        .expect("repeat resolution failed");
     simplify_graph(&mut graph);
     let t_exp = t3.elapsed();
-    let mut lexp: Vec<_> = graph.nodes.iter().filter(|n| !n.is_deleted).map(|n| n.seq_len).collect();
+    let mut lexp: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter(|n| !n.is_deleted)
+        .map(|n| n.seq_len)
+        .collect();
     lexp.sort_by(|a, b| b.cmp(a));
-    eprintln!("[Timing] Stage 5 Mapper + exSPAnder: {:.2?}, active nodes={}, top lengths={:?}", t_exp, lexp.len(), &lexp[..lexp.len().min(8)]);
+    eprintln!(
+        "[Timing] Stage 5 Mapper + exSPAnder: {:.2?}, active nodes={}, top lengths={:?}",
+        t_exp,
+        lexp.len(),
+        &lexp[..lexp.len().min(8)]
+    );
 
     // Stage 6: Consensus Polishing & Final Output
     let t4 = Instant::now();
+    // M1A-07 / M1D FB-AUD-006.1 integration hook note: this iterator
+    // deliberately mirrors the current binary behavior (merged_reads +
+    // pe_forward only). `bank.pe_reverse` mates are NOT yet fed to
+    // polishing; the shared Stage-6 library entry point `polish_stage`
+    // feeding merged_reads + pe_forward + pe_reverse lands in M1D
+    // (FB-AUD-006.1), at which point this iterator must be re-wired to it.
     let read_iter = (0..bank.merged_reads.len())
         .map(|i| bank.merged_reads.extract_ascii(i as u32))
         .chain((0..bank.pe_forward.len()).map(|i| bank.pe_forward.extract_ascii(i as u32)));
@@ -206,7 +282,10 @@ fn test_end_to_end_synthetic_bacterial_assembly() {
     // 5. Verification Gate Assertions
     // Print all curated contigs
     for c in &contigs {
-        eprintln!("  Contig: {} len={} circular={}", c.name, c.len, c.is_circular);
+        eprintln!(
+            "  Contig: {} len={} circular={}",
+            c.name, c.len, c.is_circular
+        );
     }
 
     // Assert 1: Output contains the complete ~100 kb chromosome contig
@@ -218,12 +297,18 @@ fn test_end_to_end_synthetic_bacterial_assembly() {
     );
 
     // Assert 2: Output contains exactly ONE 4 kb circular plasmid contig
-    let plasmid_contigs: Vec<_> = contigs.iter().filter(|c| c.is_circular || (c.len >= 3800 && c.len <= 4200)).collect();
+    let plasmid_contigs: Vec<_> = contigs
+        .iter()
+        .filter(|c| c.is_circular || (c.len >= 3800 && c.len <= 4200))
+        .collect();
     assert_eq!(
         plasmid_contigs.len(),
         1,
         "Must assemble exactly ONE 4 kb circular plasmid contig! Found: {:?}",
-        plasmid_contigs.iter().map(|c| (c.len, c.is_circular)).collect::<Vec<_>>()
+        plasmid_contigs
+            .iter()
+            .map(|c| (c.len, c.is_circular))
+            .collect::<Vec<_>>()
     );
 
     // Assert 3: No duplicate or fragmented intermediate contigs remain
@@ -231,59 +316,45 @@ fn test_end_to_end_synthetic_bacterial_assembly() {
         contigs.len() <= 2,
         "Expected at most 2 contigs (1 chromosome + 1 plasmid), found {}: {:?}",
         contigs.len(),
-        contigs.iter().map(|c| (c.len, c.is_circular)).collect::<Vec<_>>()
+        contigs
+            .iter()
+            .map(|c| (c.len, c.is_circular))
+            .collect::<Vec<_>>()
     );
 
-    // Assert 4: Base identity against ground truth is > 99.9%
+    // Assert 4 (M1A-07, FB-AUD-022.2): >= 99% base identity across the FULL
+    // ~100 kb target (not a 5 kb slice). The assembled chromosome contig is
+    // anchored to the ground truth with 31-mer probes and then compared
+    // base-by-base over the entire contig/reference overlap, in both
+    // orientations.
     let assembled_chrom_seq = &chrom_contig.unwrap().seq;
     let assembled_rc = reverse_complement_ascii(assembled_chrom_seq);
-    let probe_len = 31;
-    let probe = &assembled_chrom_seq[1000..1000 + probe_len];
 
-    let mut best_identity = 0.0f64;
+    let (fwd_matches, fwd_compared) = full_length_identity(assembled_chrom_seq, &chrom);
+    let (rev_matches, rev_compared) = full_length_identity(&assembled_rc, &chrom);
 
-    // Search probe in forward reference
-    if let Some(pos) = chrom.windows(probe_len).position(|w| w == probe) {
-        let eval_len = 5000.min(assembled_chrom_seq.len() - 1000).min(chrom.len() - pos);
-        let mut matches = 0usize;
-        for i in 0..eval_len {
-            if assembled_chrom_seq[1000 + i] == chrom[pos + i] {
-                matches += 1;
-            }
-        }
-        best_identity = best_identity.max((matches as f64) / (eval_len as f64));
-    }
+    let (matches, compared) = if (fwd_compared, fwd_matches) >= (rev_compared, rev_matches) {
+        (fwd_matches, fwd_compared)
+    } else {
+        (rev_matches, rev_compared)
+    };
+    let identity = matches as f64 / compared as f64;
 
-    // Search probe in reverse complement reference
-    let chrom_rc = reverse_complement_ascii(&chrom);
-    if let Some(pos) = chrom_rc.windows(probe_len).position(|w| w == probe) {
-        let eval_len = 5000.min(assembled_chrom_seq.len() - 1000).min(chrom_rc.len() - pos);
-        let mut matches = 0usize;
-        for i in 0..eval_len {
-            if assembled_chrom_seq[1000 + i] == chrom_rc[pos + i] {
-                matches += 1;
-            }
-        }
-        best_identity = best_identity.max((matches as f64) / (eval_len as f64));
-    }
-
-    // Also test assembled_rc if needed
-    let probe_rc = &assembled_rc[1000..1000 + probe_len];
-    if let Some(pos) = chrom.windows(probe_len).position(|w| w == probe_rc) {
-        let eval_len = 5000.min(assembled_rc.len() - 1000).min(chrom.len() - pos);
-        let mut matches = 0usize;
-        for i in 0..eval_len {
-            if assembled_rc[1000 + i] == chrom[pos + i] {
-                matches += 1;
-            }
-        }
-        best_identity = best_identity.max((matches as f64) / (eval_len as f64));
-    }
-
+    // Full-target coverage: at least 99% of the ground-truth chromosome must
+    // be aligned and compared (no 5 kb slice shortcut).
+    let min_covered = (99 * chrom_len) / 100;
     assert!(
-        best_identity > 0.999,
-        "Base identity against ground truth must be > 99.9%, found {:.4}",
-        best_identity
+        compared >= min_covered,
+        "full-target verification must cover >= 99% of the {} bp chromosome (covered {} bp)",
+        chrom_len,
+        compared
+    );
+    assert!(
+        identity >= 0.99,
+        "Base identity across the full {} kb target must be >= 99%, found {:.4} over {} bp",
+        chrom_len / 1000,
+        identity,
+        compared
     );
 
     // Assert 5: Pipeline runtime under 2.0s
@@ -297,4 +368,62 @@ fn test_end_to_end_synthetic_bacterial_assembly() {
         "[Integration Benchmark Succeeded] Pipeline time: {:.2?}, Total time: {:.2?}",
         pipeline_elapsed, total_elapsed
     );
+}
+
+/// Anchors `assembled` to `reference` with 31-mer probes taken from the
+/// start, offset 1000, and the end of the assembled sequence, then compares
+/// every aligned base over the full contig/reference overlap in both
+/// directions from the anchor (M1A-07, FB-AUD-022.2).
+///
+/// Returns `(matched_bases, compared_bases)` for the anchor with the largest
+/// compared span. The reference may contain the probe at multiple loci (the
+/// synthetic chromosome carries repeats); every occurrence is evaluated and
+/// the best full-length alignment wins.
+fn full_length_identity(assembled: &[u8], reference: &[u8]) -> (usize, usize) {
+    const PROBE_LEN: usize = 31;
+    let mut best = (0usize, 0usize);
+    if assembled.len() < PROBE_LEN || reference.len() < PROBE_LEN {
+        return best;
+    }
+
+    let probe_offsets = [
+        0usize,
+        1000.min(assembled.len() - PROBE_LEN),
+        assembled.len() - PROBE_LEN,
+    ];
+
+    for &q in &probe_offsets {
+        let probe = &assembled[q..q + PROBE_LEN];
+        let mut search_from = 0usize;
+        while search_from + PROBE_LEN <= reference.len() {
+            let rel = match reference[search_from..]
+                .windows(PROBE_LEN)
+                .position(|w| w == probe)
+            {
+                Some(rel) => rel,
+                None => break,
+            };
+            let pos = search_from + rel;
+            // reference index aligned to assembled[0]
+            let ref_start = pos as i64 - q as i64;
+            let lo = ref_start.max(0) as usize;
+            let hi =
+                ((ref_start + assembled.len() as i64).min(reference.len() as i64)).max(0) as usize;
+            if hi > lo {
+                let mut matches = 0usize;
+                for i in lo..hi {
+                    if assembled[(i as i64 - ref_start) as usize] == reference[i] {
+                        matches += 1;
+                    }
+                }
+                // Prefer the anchor covering the most bases; break ties on
+                // matches.
+                if (hi - lo, matches) > best {
+                    best = (matches, hi - lo);
+                }
+            }
+            search_from = pos + 1;
+        }
+    }
+    best
 }

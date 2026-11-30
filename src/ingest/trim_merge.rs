@@ -6,6 +6,7 @@
 use crate::common::bitseq::{reverse_complement_ascii, ReadBank};
 use crate::common::sketch::splitmix64;
 use anyhow::{Context, Result};
+use std::io::BufRead;
 use std::path::Path;
 
 /// Standard adapter prefixes for 3' clipping.
@@ -26,8 +27,15 @@ pub fn trim_adapter<'a>(seq: &'a [u8], qual: &'a [u8]) -> (&'a [u8], &'a [u8]) {
         let b0 = seq[i].to_ascii_uppercase();
         let b1 = seq[i + 1].to_ascii_uppercase();
 
-        // Check if prefix could match TruSeq/Nextera (AGAT) or Nextera_RC (CTGT)
+        // Check if prefix could match TruSeq/Nextera (AGAT) or Nextera_RC (CTGT).
+        // M1A-08: the redundant sub-terms below trip clippy's
+        // `overly_complex_bool_expr`/`nonminimal_bool` lints (the A3 baseline
+        // never ran clippy). The expression is intentionally preserved
+        // verbatim for the M1B (FB-AUD-007.1) trimmer rewrite, so the lint
+        // is silenced rather than the heuristic edited.
+        #[allow(clippy::overly_complex_bool_expr, clippy::nonminimal_bool)]
         let is_agat = (b0 == b'A' && b1 == b'G') || (b0 == b'A') || (b1 == b'G');
+        #[allow(clippy::overly_complex_bool_expr, clippy::nonminimal_bool)]
         let is_ctgt = (b0 == b'C' && b1 == b'T') || (b0 == b'C') || (b1 == b'T');
 
         if !is_agat && !is_ctgt {
@@ -72,7 +80,17 @@ pub fn trim_adapter<'a>(seq: &'a [u8], qual: &'a [u8]) -> (&'a [u8], &'a [u8]) {
         }
     }
 
-    (&seq[..cut_pos], &qual[..cut_pos])
+    // M1A-01 (FB-AUD-007.2): FASTA records carry no quality line (`qual` is
+    // empty), so slicing `&qual[..cut_pos]` panicked. Guard the slice: when
+    // the quality track is shorter than the cut position (e.g. `&[]`), return
+    // it unchanged. FASTQ trimming (qual.len() == seq.len()) is byte-identical.
+    let trimmed_qual = if qual.len() >= cut_pos {
+        &qual[..cut_pos]
+    } else {
+        qual
+    };
+
+    (&seq[..cut_pos], trimmed_qual)
 }
 
 /// Trims trailing low-quality bases using a sliding window of size 4 with average Phred < min_qual.
@@ -213,11 +231,13 @@ pub fn merge_read_pair(
             let b1 = r1[l1 - best_d + i];
             let b2 = rc2[i];
             let qual1 = q1.get(l1 - best_d + i).copied().unwrap_or(b'I');
-            let qual2 = if i < l2 { q2.get(l2 - 1 - i).copied().unwrap_or(b'I') } else { b'I' };
+            let qual2 = if i < l2 {
+                q2.get(l2 - 1 - i).copied().unwrap_or(b'I')
+            } else {
+                b'I'
+            };
 
-            if b1.eq_ignore_ascii_case(&b2) {
-                merged_seq.push(b1.to_ascii_uppercase());
-            } else if qual1 >= qual2 {
+            if b1.eq_ignore_ascii_case(&b2) || qual1 >= qual2 {
                 merged_seq.push(b1.to_ascii_uppercase());
             } else {
                 merged_seq.push(b2.to_ascii_uppercase());
@@ -237,14 +257,42 @@ pub fn merge_read_pair(
     }
 }
 
-/// Opens a FASTX file, transparently handling gzip decompression if extension is .gz.
+/// RFC 1952 gzip magic bytes.
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
+/// Returns `true` when a peeked file header begins with the RFC 1952 gzip
+/// magic bytes `0x1f 0x8b` (M1A-04, FB-AUD-019.3).
+///
+/// This is the shared, content-based gzip sniffer used by `open_fastx` for
+/// both read ingest (`trim_merge.rs`) and genome-size estimation
+/// (`estimator.rs`). Compression is detected strictly by magic bytes; the
+/// file extension is never consulted.
+pub fn is_gzip_magic(peeked: &[u8]) -> bool {
+    peeked.len() >= 2 && peeked[0] == GZIP_MAGIC[0] && peeked[1] == GZIP_MAGIC[1]
+}
+
+/// Opens a FASTX file, transparently handling gzip decompression when the
+/// stream begins with the RFC 1952 magic bytes `0x1f 0x8b` (M1A-04,
+/// FB-AUD-019.3).
+///
+/// Detection is content-based: a gzip stream named `sample.fq` is
+/// decompressed, and a plain FASTQ named `sample.fastq.gz` is parsed as
+/// plain text. Empty and 1-byte files fall through to the plain parser and
+/// yield a clean EOF/parse error without panicking.
 pub fn open_fastx<P: AsRef<Path>>(path: P) -> Result<Box<dyn needletail::FastxReader>> {
     let path_ref = path.as_ref();
     let file = std::fs::File::open(path_ref)
         .with_context(|| format!("Failed to open file {:?}", path_ref))?;
-    let buf_reader = std::io::BufReader::with_capacity(256 * 1024, file);
+    let mut buf_reader = std::io::BufReader::with_capacity(256 * 1024, file);
 
-    let is_gz = path_ref.extension().map_or(false, |ext| ext == "gz");
+    // Sniff the gzip magic bytes without consuming the stream.
+    let is_gz = {
+        let peek = buf_reader
+            .fill_buf()
+            .with_context(|| format!("Failed to read file {:?}", path_ref))?;
+        is_gzip_magic(peek)
+    };
+
     if is_gz {
         let gz = flate2::read::MultiGzDecoder::new(buf_reader);
         let reader = needletail::parse_fastx_reader(gz)
@@ -278,7 +326,16 @@ pub fn ingest_reads<P: AsRef<Path>>(
     min_len: usize,
     min_qual: u8,
 ) -> Result<ReadBank> {
-    ingest_reads_ext(r1_path, r2_path, subsample_factor, min_len, min_qual, true, true).map(|(bank, _)| bank)
+    ingest_reads_ext(
+        r1_path,
+        r2_path,
+        subsample_factor,
+        min_len,
+        min_qual,
+        true,
+        true,
+    )
+    .map(|(bank, _)| bank)
 }
 
 /// Configurable read ingest with optional trimming, merging, and detailed statistics tracking (seed = 0).
@@ -304,6 +361,9 @@ pub fn ingest_reads_ext<P: AsRef<Path>>(
 }
 
 /// Configurable read ingest with optional trimming, merging, detailed statistics tracking, and custom PRNG seed.
+// Pre-existing A3 public API (8 parameters); M1A keeps the signature stable
+// for existing callers instead of refactoring the ingest entry points.
+#[allow(clippy::too_many_arguments)]
 pub fn ingest_reads_ext_with_seed<P: AsRef<Path>>(
     r1_path: P,
     r2_path: P,
@@ -360,12 +420,10 @@ pub fn ingest_reads_ext_with_seed<P: AsRef<Path>>(
                         (Some((a, b)), Some((c, d))) => (Some(a), Some(b), Some(c), Some(d)),
                         _ => (None, None, None, None),
                     }
+                } else if s1.len() >= min_len && s2.len() >= min_len {
+                    (Some(&s1[..]), Some(q1), Some(&s2[..]), Some(q2))
                 } else {
-                    if s1.len() >= min_len && s2.len() >= min_len {
-                        (Some(&s1[..]), Some(q1), Some(&s2[..]), Some(q2))
-                    } else {
-                        (None, None, None, None)
-                    }
+                    (None, None, None, None)
                 };
 
                 match (t1_seq, t1_q, t2_seq, t2_q) {
@@ -400,7 +458,9 @@ pub fn ingest_reads_ext_with_seed<P: AsRef<Path>>(
             }
             (Some(Err(e)), _) => anyhow::bail!("Corrupted record in R1 FASTQ: {}", e),
             (_, Some(Err(e))) => anyhow::bail!("Corrupted record in R2 FASTQ: {}", e),
-            (Some(Ok(_)), None) | (None, Some(Ok(_))) => anyhow::bail!("Mismatched paired-end FASTQ mate counts between R1 and R2"),
+            (Some(Ok(_)), None) | (None, Some(Ok(_))) => {
+                anyhow::bail!("Mismatched paired-end FASTQ mate counts between R1 and R2")
+            }
             (None, None) => break,
         }
     }
@@ -410,7 +470,9 @@ pub fn ingest_reads_ext_with_seed<P: AsRef<Path>>(
     }
 
     if bank.total_reads() == 0 {
-        anyhow::bail!("No valid reads survived trimming and quality filtering (check input FASTQ files)");
+        anyhow::bail!(
+            "No valid reads survived trimming and quality filtering (check input FASTQ files)"
+        );
     }
 
     Ok((bank, stats))
@@ -458,11 +520,18 @@ mod tests {
         // Overlap should be 150 + 150 - 230 = 70 bp
         let result = merge_read_pair(&r1, &q1, &r2, &q2, 15, 0.10);
         match result {
-            MergeResult::Merged { seq, overlap_len, mismatches } => {
+            MergeResult::Merged {
+                seq,
+                overlap_len,
+                mismatches,
+            } => {
                 assert_eq!(seq.len(), 230, "Merged length should be exactly 230 bp");
                 assert_eq!(overlap_len, 70, "Overlap should be 70 bp");
                 assert_eq!(mismatches, 2, "Should identify 2 mismatches");
-                assert_eq!(seq, frag, "Merged consensus must match the ground-truth 230 bp fragment!");
+                assert_eq!(
+                    seq, frag,
+                    "Merged consensus must match the ground-truth 230 bp fragment!"
+                );
             }
             MergeResult::Unmerged => {
                 panic!("Expected 230 bp read pair to be merged!");
@@ -505,5 +574,242 @@ mod tests {
         let (trimmed_s, trimmed_q) = trim_adapter(&seq, &qual);
         assert_eq!(trimmed_s, b"ACGTACGTACGTACGT");
         assert_eq!(trimmed_q.len(), trimmed_s.len());
+    }
+
+    // ------------------------------------------------------------------
+    // M1A-01 (FB-AUD-007.2): FASTA empty-quality slice guard
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_trim_adapter_empty_qual_no_adapter_match() {
+        // FASTA records carry no quality (`qual = &[]`). No adapter match
+        // means cut_pos == seq.len(); the quality slice must stay empty
+        // instead of panicking on `&qual[..cut_pos]`.
+        let seq = b"ACGTACGTACGTACGTACGTACGTTTGCAACCGGTT";
+        assert!(seq.len() >= 10);
+        let (trimmed_s, trimmed_q) = trim_adapter(seq, &[]);
+        assert_eq!(trimmed_s, &seq[..]);
+        assert!(trimmed_q.is_empty(), "empty quality must stay empty");
+    }
+
+    #[test]
+    fn test_trim_adapter_empty_qual_with_adapter_match() {
+        // Adapter detected (cut_pos < seq.len()) with an empty quality track:
+        // must return `&[]` for the quality slice without panicking.
+        let mut seq = b"ACGTACGTACGT".to_vec();
+        seq.extend_from_slice(b"AGATCGGAAGAGCACAC");
+        let (trimmed_s, trimmed_q) = trim_adapter(&seq, &[]);
+        assert_eq!(trimmed_s, b"ACGTACGTACGT");
+        assert!(trimmed_q.is_empty(), "empty quality must stay empty");
+    }
+
+    #[test]
+    fn test_trim_adapter_fastq_quality_byte_identical() {
+        // Rollback guard for M1A-01: FASTQ trimming output must be
+        // byte-identical when qual.len() == seq.len().
+        let mut seq = b"ACGTACGTACGT".to_vec();
+        seq.extend_from_slice(b"AGATCGGAAGAGCACAC");
+        let qual: Vec<u8> = (0..seq.len()).map(|i| b'!' + (i % 40) as u8).collect();
+        let (trimmed_s, trimmed_q) = trim_adapter(&seq, &qual);
+        assert_eq!(trimmed_s, &seq[..12]);
+        assert_eq!(trimmed_q, &qual[..12]);
+        assert_eq!(trimmed_q.len(), trimmed_s.len());
+    }
+
+    #[test]
+    fn test_fasta_ingest_no_panic_on_empty_quality() {
+        // End-to-end FASTA ingest (M1A-01): needletail returns `None` quality
+        // for FASTA records, which becomes `&[]` in the ingest loop. With
+        // trimming enabled this previously panicked in `trim_adapter`; it
+        // must now fail cleanly via the quality-length guard in
+        // `trim_quality` (pairs discarded -> "No valid reads" error).
+        let tmp = tempfile::tempdir().unwrap();
+        let r1_path = tmp.path().join("reads1.fa");
+        let r2_path = tmp.path().join("reads2.fa");
+        write_fasta(&r1_path, 4, 200);
+        write_fasta(&r2_path, 4, 200);
+
+        let trimmed = ingest_reads_ext_with_seed(&r1_path, &r2_path, 1.0, 30, 20, true, true, 0);
+        match trimmed {
+            Ok(_) => panic!("FASTA pairs must be discarded when trimming requires qualities"),
+            Err(e) => assert!(
+                format!("{e:#}").contains("No valid reads survived"),
+                "unexpected FASTA ingest error: {e:#}"
+            ),
+        }
+
+        // With trimming and merging disabled, the same FASTA pairs ingest
+        // cleanly (empty qualities flow through `merge_read_pair`'s
+        // quality fallback) — no panic anywhere on the FASTA path.
+        let (bank, stats) =
+            ingest_reads_ext_with_seed(&r1_path, &r2_path, 1.0, 30, 20, false, false, 0).unwrap();
+        assert_eq!(bank.pe_forward.len(), 4);
+        assert_eq!(bank.pe_reverse.len(), 4);
+        assert_eq!(stats.retained_read_pairs, 4);
+    }
+
+    fn write_fasta(path: &std::path::Path, n_reads: usize, len: usize) {
+        let mut buf = String::new();
+        for i in 0..n_reads {
+            let seq: String = (0..len)
+                .map(|j| {
+                    let alphabet = [b'A', b'C', b'G', b'T'];
+                    alphabet[(splitmix64(0xFA57_0000 + i as u64 * 131 + j as u64) % 4) as usize]
+                        as char
+                })
+                .collect();
+            buf.push_str(&format!(">read_{}\n{}\n", i, seq));
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // M1A-04 (FB-AUD-019.3): magic-byte gzip stream detection
+    // ------------------------------------------------------------------
+
+    fn fastq_records() -> Vec<(String, String)> {
+        (0..4)
+            .map(|i| {
+                let seq: String = (0..150)
+                    .map(|j| {
+                        let alphabet = [b'A', b'C', b'G', b'T'];
+                        alphabet[(splitmix64(0x6204_0000 + i as u64 * 977 + j as u64) % 4) as usize]
+                            as char
+                    })
+                    .collect();
+                (format!("read_{}", i), seq)
+            })
+            .collect()
+    }
+
+    fn write_fastq_plain(path: &std::path::Path) {
+        let mut buf = String::new();
+        for (name, seq) in fastq_records() {
+            let qual = "I".repeat(seq.len());
+            buf.push_str(&format!("@{}\n{}\n+\n{}\n", name, seq, qual));
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    fn write_fastq_gzip(path: &std::path::Path) {
+        let mut plain = Vec::new();
+        for (name, seq) in fastq_records() {
+            let qual = "I".repeat(seq.len());
+            plain.extend_from_slice(format!("@{}\n{}\n+\n{}\n", name, seq, qual).as_bytes());
+        }
+        let f = std::fs::File::create(path).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+        use std::io::Write as _;
+        gz.write_all(&plain).unwrap();
+        gz.finish().unwrap();
+    }
+
+    fn collect_read_seqs(reader: &mut dyn needletail::FastxReader) -> Vec<Vec<u8>> {
+        let mut seqs = Vec::new();
+        while let Some(rec) = reader.next() {
+            seqs.push(rec.unwrap().seq().to_vec());
+        }
+        seqs
+    }
+
+    #[test]
+    fn test_open_fastx_gzip_content_named_fq() {
+        // (a) gzip stream named `sample.fq`: the extension does NOT say gzip,
+        // the magic bytes do. Must decode the gzip stream transparently.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sample.fq");
+        write_fastq_gzip(&path);
+        let mut reader = open_fastx(&path).unwrap();
+        let seqs = collect_read_seqs(reader.as_mut());
+        let expected: Vec<Vec<u8>> = fastq_records()
+            .into_iter()
+            .map(|(_, s)| s.into_bytes())
+            .collect();
+        assert_eq!(seqs, expected);
+    }
+
+    #[test]
+    fn test_open_fastx_plain_content_named_fastq_gz() {
+        // (b) plain FASTQ named `sample.fastq.gz`: the extension lies; the
+        // content wins. Must be parsed as plain text, not gunzipped.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sample.fastq.gz");
+        write_fastq_plain(&path);
+        let mut reader = open_fastx(&path).unwrap();
+        let seqs = collect_read_seqs(reader.as_mut());
+        let expected: Vec<Vec<u8>> = fastq_records()
+            .into_iter()
+            .map(|(_, s)| s.into_bytes())
+            .collect();
+        assert_eq!(seqs, expected);
+    }
+
+    #[test]
+    fn test_open_fastx_standard_fastq_and_fastq_gz() {
+        // (c) standard `.fastq` and `.fastq.gz` both decode the same reads.
+        let tmp = tempfile::tempdir().unwrap();
+        let plain_path = tmp.path().join("standard.fastq");
+        let gz_path = tmp.path().join("standard.fastq.gz");
+        write_fastq_plain(&plain_path);
+        write_fastq_gzip(&gz_path);
+
+        let mut plain_reader = open_fastx(&plain_path).unwrap();
+        let plain_seqs = collect_read_seqs(plain_reader.as_mut());
+        let mut gz_reader = open_fastx(&gz_path).unwrap();
+        let gz_seqs = collect_read_seqs(gz_reader.as_mut());
+
+        let expected: Vec<Vec<u8>> = fastq_records()
+            .into_iter()
+            .map(|(_, s)| s.into_bytes())
+            .collect();
+        assert_eq!(plain_seqs, expected);
+        assert_eq!(gz_seqs, expected);
+        assert_eq!(plain_seqs, gz_seqs);
+    }
+
+    #[test]
+    fn test_open_fastx_empty_and_one_byte_files() {
+        // (d) empty / 1-byte files: clean EOF or parse error, never a panic.
+        let tmp = tempfile::tempdir().unwrap();
+
+        let empty_path = tmp.path().join("empty.fastq");
+        std::fs::write(&empty_path, b"").unwrap();
+        match open_fastx(&empty_path) {
+            Ok(mut reader) => {
+                assert!(
+                    reader.next().is_none(),
+                    "empty file must yield zero records"
+                );
+            }
+            Err(e) => {
+                // Clean parse error is acceptable; a panic is not.
+                assert!(!format!("{e:#}").is_empty());
+            }
+        }
+
+        let one_byte_path = tmp.path().join("one.fastq");
+        std::fs::write(&one_byte_path, b"@").unwrap();
+        match open_fastx(&one_byte_path) {
+            Ok(mut reader) => {
+                // Either zero records or a record-level error on next();
+                // both are clean. Consume to force any deferred error out.
+                while let Some(rec) = reader.next() {
+                    let _ = rec;
+                }
+            }
+            Err(e) => {
+                assert!(!format!("{e:#}").is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn test_is_gzip_magic_helper() {
+        assert!(is_gzip_magic(&[0x1f, 0x8b]));
+        assert!(is_gzip_magic(&[0x1f, 0x8b, 0x08, 0x00]));
+        assert!(!is_gzip_magic(&[0x1f]));
+        assert!(!is_gzip_magic(&[]));
+        assert!(!is_gzip_magic(&[0x1f, 0x8a]));
+        assert!(!is_gzip_magic(b"@read_1\n"));
     }
 }

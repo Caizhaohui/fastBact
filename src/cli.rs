@@ -3,6 +3,88 @@
 use clap::Parser;
 use std::path::PathBuf;
 
+/// Widest k-mer size supported by any `KmerInt` implementation
+/// (`[u64; 4]::MAX_K`). Enforced at runtime (M1A-02, FB-AUD-019.1);
+/// `debug_assert!`-only checks in `kmer.rs` are not sufficient because
+/// release builds would silently bit-truncate instead of failing.
+pub const MAX_SUPPORTED_K: usize = 127;
+
+/// Maximum first k-mer size: Stage 3 builds the k1 graph with the `u64`
+/// `KmerInt` implementation, whose capacity is 31.
+pub const MAX_FIRST_K: usize = 31;
+
+/// Parses and validates a `-k/--kmers` schedule (M1A-02, FB-AUD-019.1).
+///
+/// Accepted inputs:
+/// - `"auto"`: returns `Ok(Vec::new())`; the caller falls back to the
+///   estimator's dynamic multi-k schedule.
+/// - Comma-separated k-mer sizes, e.g. `"31,63,127"`: every entry must parse
+///   as a `usize`, be odd, satisfy `1 <= k <= 127` (runtime `MAX_K` check),
+///   the first entry must satisfy `k1 <= 31`, and the sequence must be
+///   strictly increasing.
+///
+/// Every invalid input returns a diagnostic `Err(String)` — nothing is
+/// silently dropped (the pre-fix `filter_map` discarded unparseable entries
+/// and could panic on `kmers[0]` for an empty schedule).
+pub fn parse_and_validate_kmers(spec: &str) -> Result<Vec<usize>, String> {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(Vec::new());
+    }
+    if trimmed.is_empty() {
+        return Err("k-mer schedule is empty (use \"auto\" or e.g. \"31,63\")".to_string());
+    }
+
+    let mut kmers = Vec::new();
+    for (idx, raw) in trimmed.split(',').enumerate() {
+        let token = raw.trim();
+        let k: usize = token.parse().map_err(|_| {
+            format!(
+                "k-mer entry {} ({:?}) is not a valid integer",
+                idx + 1,
+                token
+            )
+        })?;
+        if k == 0 {
+            return Err(format!("k-mer entry {} is 0; k must be >= 1", idx + 1));
+        }
+        if k % 2 == 0 {
+            return Err(format!(
+                "k-mer entry {} is {} (even); k-mer sizes must be odd",
+                idx + 1,
+                k
+            ));
+        }
+        if k > MAX_SUPPORTED_K {
+            return Err(format!(
+                "k-mer entry {} is {}; k must be <= {} (runtime MAX_K check)",
+                idx + 1,
+                k,
+                MAX_SUPPORTED_K
+            ));
+        }
+        if idx == 0 && k > MAX_FIRST_K {
+            return Err(format!(
+                "first k-mer is {}; the initial Stage-3 graph uses the u64 k-mer type, so k1 must be <= {}",
+                k, MAX_FIRST_K
+            ));
+        }
+        if let Some(&prev) = kmers.last() {
+            if k <= prev {
+                return Err(format!(
+                    "k-mer schedule must be strictly increasing: entry {} (k={}) follows k={}",
+                    idx + 1,
+                    k,
+                    prev
+                ));
+            }
+        }
+        kmers.push(k);
+    }
+
+    Ok(kmers)
+}
+
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "fastBact",
@@ -98,4 +180,113 @@ pub struct Cli {
     /// Directory to dump intermediate stage FASTAs & telemetry JSON
     #[arg(long, hide = true)]
     pub dump_stages: Option<PathBuf>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ------------------------------------------------------------------
+    // M1A-02 (FB-AUD-019.1): CLI -k schedule validation
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_parse_and_validate_kmers_accepts_valid_schedules() {
+        // "auto" delegates to the estimator (empty schedule marker).
+        assert_eq!(
+            parse_and_validate_kmers("auto").unwrap(),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            parse_and_validate_kmers("AUTO").unwrap(),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            parse_and_validate_kmers(" auto ").unwrap(),
+            Vec::<usize>::new()
+        );
+
+        assert_eq!(parse_and_validate_kmers("31").unwrap(), vec![31]);
+        assert_eq!(parse_and_validate_kmers(" 31 ").unwrap(), vec![31]);
+        assert_eq!(parse_and_validate_kmers("1").unwrap(), vec![1]);
+        assert_eq!(parse_and_validate_kmers("31,63").unwrap(), vec![31, 63]);
+        assert_eq!(
+            parse_and_validate_kmers("31, 63, 127").unwrap(),
+            vec![31, 63, 127]
+        );
+        assert_eq!(
+            parse_and_validate_kmers("21,31,63,127").unwrap(),
+            vec![21, 31, 63, 127]
+        );
+    }
+
+    #[test]
+    fn test_parse_and_validate_kmers_rejects_invalid_schedules() {
+        // Empty specification.
+        assert!(parse_and_validate_kmers("").is_err());
+        assert!(parse_and_validate_kmers("   ").is_err());
+
+        // Non-numeric entries (pre-fix: silently dropped by filter_map).
+        assert!(parse_and_validate_kmers("abc").is_err());
+        assert!(parse_and_validate_kmers("31,bad").is_err());
+        assert!(parse_and_validate_kmers("auto,31").is_err());
+        assert!(parse_and_validate_kmers("31,,63").is_err());
+
+        // Even k-mer sizes.
+        assert!(parse_and_validate_kmers("32").is_err());
+        assert!(parse_and_validate_kmers("31,62,127").is_err());
+
+        // First k-mer larger than the u64 k-mer capacity.
+        assert!(parse_and_validate_kmers("33,63").is_err());
+        assert!(parse_and_validate_kmers("63").is_err());
+
+        // k above the runtime MAX_K bound of 127.
+        assert!(parse_and_validate_kmers("31,129").is_err());
+        assert!(parse_and_validate_kmers("129").is_err());
+
+        // Non-increasing schedules.
+        assert!(parse_and_validate_kmers("63,31").is_err());
+        assert!(parse_and_validate_kmers("31,31").is_err());
+        assert!(parse_and_validate_kmers("31,63,63").is_err());
+        assert!(parse_and_validate_kmers("31,63,55,127").is_err());
+
+        // Zero k-mer size.
+        assert!(parse_and_validate_kmers("0").is_err());
+        assert!(parse_and_validate_kmers("0,31").is_err());
+
+        // Negative / non-usize values.
+        assert!(parse_and_validate_kmers("-31").is_err());
+        assert!(parse_and_validate_kmers("31.5").is_err());
+    }
+
+    #[test]
+    fn test_parse_and_validate_kmers_error_messages_are_diagnostic() {
+        let err = parse_and_validate_kmers("31,129").unwrap_err();
+        assert!(
+            err.contains("129"),
+            "error should name the offending value: {err}"
+        );
+        assert!(err.contains("127"), "error should name the bound: {err}");
+
+        let err = parse_and_validate_kmers("31,bad").unwrap_err();
+        assert!(
+            err.contains("bad"),
+            "error should name the offending token: {err}"
+        );
+
+        // "31,31" hits the strictly-increasing rule (the duplicate check
+        // fires before any first-k bound).
+        let err = parse_and_validate_kmers("31,31").unwrap_err();
+        assert!(
+            err.contains("strictly increasing"),
+            "error should explain the ordering rule: {err}"
+        );
+
+        // "63,31" hits the first-k bound (k1 = 63 > 31) before ordering.
+        let err = parse_and_validate_kmers("63,31").unwrap_err();
+        assert!(
+            err.contains("first k-mer is 63"),
+            "error should name the out-of-bound first k-mer: {err}"
+        );
+    }
 }

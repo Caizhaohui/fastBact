@@ -9,5 +9,6 @@ pub mod ingest;
 pub mod polish;
 pub mod resolve;
 
+pub use cli::parse_and_validate_kmers;
 pub use graph::ResolverLifecycleState;
 pub use resolve::ExspanderError;

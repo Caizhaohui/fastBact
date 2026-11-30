@@ -1,0 +1,73 @@
+# M1A-08 (FB-AUD-022.3): Continuous Integration workflow.
+#
+# Runs the exact locally-verified gate set on every push and pull request:
+# a scoped format check, clippy across all targets, the full debug test
+# suites (library unit tests + integration tests, which include the
+# F23/C0-02R gate suites), and a clean release build. Any test failure
+# fails the build.
+#
+# FORMAT-SCOPE NOTE (M1A): the frozen A3 baseline ships source files that
+# were never rustfmt-formatted (e.g. src/resolve/*.rs, src/common/bitseq.rs,
+# src/graph/cdbg.rs, src/polish/output.rs, tests/test_c0_02r_*.rs,
+# src/bin/*.rs). Re-formatting those unrelated baseline files is
+# intentionally out of M1A scope, so the fmt gate checks ONLY the
+# M1A-modified/new files. `src/lib.rs` is also excluded from the gate:
+# rustfmt resolves `mod` declarations recursively and would cascade the
+# check into the pre-existing unformatted A3 modules (its own content is
+# rustfmt-clean). When a later wave formats the remaining files, this gate
+# can be widened back to `cargo fmt --check`.
+#
+# NOTE: on the HPC cluster these same commands must run on Slurm `qfree`
+# compute nodes, never on login nodes. This workflow only executes on
+# GitHub-hosted runners.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: fmt, clippy, tests, release build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable, rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check (M1A-scoped files)
+        run: |
+          rustfmt --check --edition 2021 \
+            src/cli.rs \
+            src/common/sketch.rs \
+            src/diag.rs \
+            src/graph/local_multik.rs \
+            src/ingest/trim_merge.rs \
+            src/ingest/estimator.rs \
+            src/main.rs \
+            tests/integration_test.rs \
+            tests/test_cli_kmers_validation.rs \
+            tests/test_dump_stages_equivalence.rs
+
+      - name: Clippy (all targets)
+        run: cargo clippy --all-targets
+
+      - name: Library unit tests
+        run: cargo test --lib
+
+      - name: Integration & F23 gate tests
+        run: cargo test --tests
+
+      - name: Release build
+        run: cargo build --release

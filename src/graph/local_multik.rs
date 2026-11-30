@@ -75,11 +75,12 @@ pub fn upgrade_multik_ext<K2: KmerInt>(
     // 1. Identify branching nodes in prev_graph
     let mut has_branching = false;
     for node in &prev_graph.nodes {
-        if !node.is_deleted && !node.is_circular {
-            if node.edges_fwd.len() > 1 || node.edges_rev.len() > 1 {
-                has_branching = true;
-                break;
-            }
+        if !node.is_deleted
+            && !node.is_circular
+            && (node.edges_fwd.len() > 1 || node.edges_rev.len() > 1)
+        {
+            has_branching = true;
+            break;
         }
     }
 
@@ -195,11 +196,12 @@ pub fn upgrade_multik_legacy<K2: KmerInt>(
 
     let mut has_branching = false;
     for node in &prev_graph.nodes {
-        if !node.is_deleted && !node.is_circular {
-            if node.edges_fwd.len() > 1 || node.edges_rev.len() > 1 {
-                has_branching = true;
-                break;
-            }
+        if !node.is_deleted
+            && !node.is_circular
+            && (node.edges_fwd.len() > 1 || node.edges_rev.len() > 1)
+        {
+            has_branching = true;
+            break;
         }
     }
 
@@ -384,11 +386,18 @@ mod tests {
 
     #[test]
     fn test_verification_gate_multik_resolution_and_plasmid() {
-        // Verification Gate for Phase 4:
-        // Synthetic 20 kb sequence containing a 65 bp repeat (unresolvable at k=31, resolvable at k=79)
-        // and a 5 kb high-copy plasmid (25x relative coverage):
-        // Verify that after running simplify + local_multik (31 -> 79), the 20 kb sequence
-        // assembles into a single contig and the 5 kb plasmid is preserved intact.
+        // Verification Gate for Phase 4 (M1A-06 / FB-AUD-022.1):
+        // Synthetic ~20 kb chromosome carrying a GENUINE 2-copy branching
+        // repeat (L1-rep65-R1 and L2-rep65-R2; the 65 bp repeat occurs twice
+        // in distinct flanking contexts, so it is unresolvable at k=31 and
+        // resolvable at k=79) plus a 5 kb high-copy circular plasmid (25x
+        // relative coverage).
+        //
+        // The pre-M1A fixture used a single-copy rep65, which produces NO
+        // branching at k=31: upgrade_multik early-stopped with
+        // NO_BRANCHING_REGIONS and every assertion passed vacuously. This
+        // test fails if upgrade_multik early-stops, drops either repeat
+        // copy, or loses the plasmid.
 
         let alphabet = [b'A', b'C', b'G', b'T'];
         let gen_seq = |seed: u64, len: usize| -> Vec<u8> {
@@ -400,20 +409,26 @@ mod tests {
             buf
         };
 
-        // 65 bp exact repeat
+        // Genuine 2-copy repeat: the same 65 bp repeat flanked by two
+        // distinct contexts (L1/R1 and L2/R2).
         let rep65 = gen_seq(0x1234_5678, 65);
-        let flank1 = gen_seq(0xAAAA_1111, 9900);
-        let flank2 = gen_seq(0xBBBB_2222, 9970);
+        let l1 = gen_seq(0xAAAA_1111, 9_000);
+        let r1 = gen_seq(0xBBBB_2222, 1_500);
+        let l2 = gen_seq(0xCCCC_3333, 1_500);
+        let r2 = gen_seq(0xDDDD_4444, 8_770);
 
-        // 20 kb chromosome with 65 bp repeat: Flank1 -> rep65 -> Flank2
-        let mut chrom = Vec::new();
-        chrom.extend_from_slice(&flank1);
+        // ~20 kb chromosome: L1 - rep65 - R1 - L2 - rep65 - R2
+        let mut chrom = Vec::with_capacity(19_900);
+        chrom.extend_from_slice(&l1);
         chrom.extend_from_slice(&rep65);
-        chrom.extend_from_slice(&flank2);
-        assert_eq!(chrom.len(), 9900 + 65 + 9970); // ~20 kb
+        chrom.extend_from_slice(&r1);
+        chrom.extend_from_slice(&l2);
+        chrom.extend_from_slice(&rep65);
+        chrom.extend_from_slice(&r2);
+        assert_eq!(chrom.len(), 9_000 + 65 + 1_500 + 1_500 + 65 + 8_770);
 
         // 5 kb circular plasmid
-        let plasmid = gen_seq(0xCCCC_3333, 5000);
+        let plasmid = gen_seq(0xEEEE_5555, 5_000);
 
         // Simulate reads:
         // Chromosome: 40x depth of 150bp reads
@@ -441,16 +456,99 @@ mod tests {
             bank.merged_reads.push_seq(&read);
         }
 
-        // 1. Build initial graph at k=31
+        // 1. Build initial graph at k=31 and simplify.
         let mut graph = build_cdbg::<u64>(&bank, 31, Some(5));
         simplify_graph(&mut graph);
 
-        // 2. Upgrade to k=79
-        upgrade_multik::<[u64; 4]>(&mut graph, &bank, 79);
+        // (a) The k=31 graph must exhibit genuine branching at the 2-copy
+        //     repeat (the gate precondition upgrade_multik checks).
+        let has_branching = graph.nodes.iter().any(|n| {
+            !n.is_deleted && !n.is_circular && (n.edges_fwd.len() > 1 || n.edges_rev.len() > 1)
+        });
+        assert!(
+            has_branching,
+            "k=31 graph must exhibit branching at the 2-copy rep65 repeat!"
+        );
+
+        // (b) The repeat must actually fragment the chromosome at k=31
+        //     (otherwise the multi-k assertions below would be vacuous).
+        let max_k31 = graph
+            .nodes
+            .iter()
+            .filter(|n| !n.is_deleted)
+            .map(|n| n.seq_len)
+            .max()
+            .unwrap_or(0);
+        assert!(
+            (max_k31 as usize) < chrom.len() - 500,
+            "k=31 must not already resolve the full ~20 kb chromosome (max contig {} bp)",
+            max_k31
+        );
+
+        // 2. Upgrade to k=79 must execute a real rebuild: no
+        //    NO_BRANCHING_REGIONS early-stop.
+        let upgrade = upgrade_multik_ext::<[u64; 4]>(&mut graph, &bank, 79, None, None);
+        assert!(
+            upgrade.executed,
+            "upgrade_multik must rebuild at k=79 (early_stop={:?})",
+            upgrade.early_stop_reason
+        );
+        assert_ne!(
+            upgrade.early_stop_reason,
+            Some("NO_BRANCHING_REGIONS"),
+            "the 2-copy repeat must prevent the NO_BRANCHING_REGIONS early stop"
+        );
+        assert!(upgrade.early_stop_reason.is_none());
         simplify_graph(&mut graph);
 
-        // Verify:
-        // 1. The 5 kb plasmid is preserved intact with circular=true
+        // 3. Both repeat copies resolve: the full ~20 kb chromosome appears
+        //    as a single contig containing all four unique flanks and BOTH
+        //    copies of the repeat.
+        let chrom_node = graph
+            .nodes
+            .iter()
+            .find(|n| !n.is_deleted && !n.is_circular && n.seq_len + 500 >= chrom.len() as u32);
+        assert!(
+            chrom_node.is_some(),
+            "~20 kb chromosome must resolve into a single contig at k=79! Contig lengths: {:?}",
+            graph
+                .nodes
+                .iter()
+                .filter(|n| !n.is_deleted)
+                .map(|n| n.seq_len)
+                .collect::<Vec<_>>()
+        );
+        let node = chrom_node.unwrap();
+        let seq = graph.get_unitig_seq(node.id);
+        let seq_rc = revcomp(&seq);
+        let contains = |marker: &[u8]| -> bool {
+            seq.windows(marker.len()).any(|w| w == marker)
+                || seq_rc.windows(marker.len()).any(|w| w == marker)
+        };
+        for (name, flank) in [("L1", &l1), ("R1", &r1), ("L2", &l2), ("R2", &r2)] {
+            let mid = flank.len() / 2;
+            let marker = &flank[mid - 40..mid + 40];
+            assert!(
+                contains(marker),
+                "{name} flank missing from resolved contig"
+            );
+        }
+        let rep_copies = seq
+            .windows(rep65.len())
+            .filter(|w| *w == rep65.as_slice())
+            .count();
+        let rep_copies_rc = seq_rc
+            .windows(rep65.len())
+            .filter(|w| *w == rep65.as_slice())
+            .count();
+        assert!(
+            rep_copies.max(rep_copies_rc) >= 2,
+            "both rep65 copies must be present in the resolved contig (fwd={}, rc={})",
+            rep_copies,
+            rep_copies_rc
+        );
+
+        // 4. The 5 kb plasmid is preserved intact with circular=true.
         let plasmid_node = graph.nodes.iter().find(|n| !n.is_deleted && n.is_circular);
         assert!(
             plasmid_node.is_some(),
@@ -459,17 +557,8 @@ mod tests {
         let p_node = plasmid_node.unwrap();
         assert!(
             p_node.seq_len >= 4900 && p_node.seq_len <= 5100,
-            "Plasmid length should be ~5000 bp"
-        );
-
-        // 2. The 20 kb sequence assembles into a large contig (>= 19.5 kb)
-        let chrom_node = graph
-            .nodes
-            .iter()
-            .find(|n| !n.is_deleted && !n.is_circular && n.seq_len >= 19000);
-        assert!(
-            chrom_node.is_some(),
-            "20 kb chromosome must be resolved into a single contig at k=79!"
+            "Plasmid length should be ~5000 bp, got {}",
+            p_node.seq_len
         );
     }
 
@@ -705,7 +794,7 @@ mod tests {
     }
 
     fn push_len(graph: &mut CdbgGraph, len: u32, cov: f32) -> u32 {
-        let stored = len.min(64).max(1) as usize;
+        let stored = len.clamp(1, 64) as usize;
         let id = push_node(graph, &vec![b'A'; stored]);
         let node = &mut graph.nodes[id as usize];
         node.seq_len = len;

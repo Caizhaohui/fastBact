@@ -65,6 +65,22 @@ fn main() -> Result<()> {
     info!("Outdir: {:?}", args.outdir);
     info!("Threads: {}", args.threads);
 
+    // M1A-02 (FB-AUD-019.1): validate the -k/--kmers schedule strictly and
+    // fail fast BEFORE Stage 1. "auto" or odd, strictly increasing k-mers
+    // (1 <= k1 <= 31, k <= 127, runtime MAX_K check). The pre-fix
+    // `filter_map` silently dropped unparseable entries, could panic on
+    // `kmers[0]` for an empty schedule, and let oversized k values reach
+    // `debug_assert!`-only guards. Invalid schedules now exit cleanly with
+    // a diagnostic and a non-zero exit code.
+    let requested_kmers = fastbact::cli::parse_and_validate_kmers(&args.kmers)
+        .map_err(|e| anyhow::anyhow!("invalid --kmers value {:?}: {}", args.kmers, e))?;
+    if !requested_kmers.is_empty() {
+        info!(
+            "Requested multi-k schedule (validated): {:?}",
+            requested_kmers
+        );
+    }
+
     // Set thread pool
     if args.threads > 0 {
         rayon::ThreadPoolBuilder::new()
@@ -234,14 +250,18 @@ fn main() -> Result<()> {
     info!("  subsample_factor: {:.4}", subsample_factor);
     info!("-----------------------------------------------------");
 
-    let kmers = if args.kmers == "auto" {
+    // M1A-02 (FB-AUD-019.1): the schedule is either the validated explicit
+    // list or the estimator's "auto" dynamic ladder. Both paths are
+    // guaranteed non-empty below.
+    let kmers = if requested_kmers.is_empty() {
         estimate.kmers
     } else {
-        args.kmers
-            .split(',')
-            .filter_map(|s| s.trim().parse::<usize>().ok())
-            .collect()
+        requested_kmers
     };
+    anyhow::ensure!(
+        !kmers.is_empty(),
+        "no usable multi-k schedule: the estimator's auto schedule is empty"
+    );
     info!(
         "Multi-k schedule: {:?} (elapsed: {:.2?})",
         kmers,
@@ -317,7 +337,24 @@ fn main() -> Result<()> {
     );
 
     let mut sim_elapsed = std::time::Duration::ZERO;
+
+    // M1A-05 (FB-AUD-020.1): --dump-stages is a strictly read-only snapshot
+    // hook over the EXACT same Stage-3 simplification pass schedule as the
+    // default non-dump mode: a single `simplify_graph_with` cycle with
+    // identical parameters. The pre-M1A dump branch inserted an extra
+    // explicit `clip_tips_with_params` mutation pass before the cycle (an
+    // observer effect that could perturb the graph); that pass is removed
+    // and snapshots are taken only before and after the cycle. The default
+    // (non-dump) mutation sequence is unchanged.
+    let k1_params = isolate_simplify_params(
+        estimate.median_read_len,
+        2.0,
+        args.no_tip_clip,
+        args.no_bubble_pop,
+    );
+
     if let Some(ref dump_dir) = args.dump_stages {
+        // Read-only snapshot: graph immediately after the k1 build.
         fastbact::diag::dump_graph_fasta(&graph, dump_dir.join("stage_01_raw_k1_cdbg.fa"))?;
         let (u, e, c, bp) = fastbact::diag::inspect_graph(&graph);
         stage_telemetries.push(fastbact::diag::StageGraphTelemetry {
@@ -335,64 +372,30 @@ fn main() -> Result<()> {
             early_stop_reason: "NONE_INITIAL_BUILD".to_string(),
             ..Default::default()
         });
+    }
 
-        // Tip clip is recorded before the rest of the cycle. Recompact stays inside
-        // simplify_graph_with so an erroneous bridge is not concatenated first.
-        let k1_params = isolate_simplify_params(
-            estimate.median_read_len,
-            2.0,
-            args.no_tip_clip,
-            args.no_bubble_pop,
-        );
-        let t_clip = Instant::now();
-        let (tips, tip_bp) = if k1_params.enable_tip_clip {
-            fastbact::graph::simplify::clip_tips_with_params(&mut graph, &k1_params)
-        } else {
-            (0, 0)
-        };
-        sim_elapsed += t_clip.elapsed();
-        fastbact::diag::dump_graph_fasta(&graph, dump_dir.join("stage_02_k1_tip_clipped.fa"))?;
+    let t_sim = Instant::now();
+    let k1_sim_stats = fastbact::graph::simplify::simplify_graph_with(&mut graph, &k1_params);
+    sim_elapsed += t_sim.elapsed();
+
+    if let Some(ref dump_dir) = args.dump_stages {
+        // Read-only snapshot: graph after the full default k1 simplification
+        // cycle (tip clip, RDE, bubble pop, EC, recompact to fixed point).
+        fastbact::diag::dump_graph_fasta(&graph, dump_dir.join("stage_02_k1_simplified.fa"))?;
         let (u2, e2, c2, bp2) = fastbact::diag::inspect_graph(&graph);
         stage_telemetries.push(fastbact::diag::StageGraphTelemetry {
-            stage_name: "stage_02_k1_tip_clipped".into(),
+            stage_name: "stage_02_k1_simplified".into(),
             k: k1,
             active_unitigs: u2,
             active_edges: e2,
             isolated_cycles: c2,
-            deleted_tips_count: tips,
-            deleted_tips_bp: tip_bp,
+            deleted_tips_count: k1_sim_stats.deleted_tips_count,
+            deleted_tips_bp: k1_sim_stats.deleted_tips_bp,
+            popped_bubbles_count: k1_sim_stats.popped_bubbles_count,
+            popped_bubbles_bp: k1_sim_stats.popped_bubbles_bp,
             total_graph_bp: bp2,
             ..Default::default()
         });
-
-        let t_sim = Instant::now();
-        let sim_stats = fastbact::graph::simplify::simplify_graph_with(&mut graph, &k1_params);
-        sim_elapsed += t_sim.elapsed();
-        fastbact::diag::dump_graph_fasta(&graph, dump_dir.join("stage_03_k1_bubble_popped.fa"))?;
-        let (u3, e3, c3, bp3) = fastbact::diag::inspect_graph(&graph);
-        stage_telemetries.push(fastbact::diag::StageGraphTelemetry {
-            stage_name: "stage_03_k1_bubble_popped".into(),
-            k: k1,
-            active_unitigs: u3,
-            active_edges: e3,
-            isolated_cycles: c3,
-            deleted_tips_count: tips + sim_stats.deleted_tips_count,
-            deleted_tips_bp: tip_bp + sim_stats.deleted_tips_bp,
-            popped_bubbles_count: sim_stats.popped_bubbles_count,
-            popped_bubbles_bp: sim_stats.popped_bubbles_bp,
-            total_graph_bp: bp3,
-            ..Default::default()
-        });
-    } else {
-        let k1_params = isolate_simplify_params(
-            estimate.median_read_len,
-            2.0,
-            args.no_tip_clip,
-            args.no_bubble_pop,
-        );
-        let t_sim = Instant::now();
-        fastbact::graph::simplify::simplify_graph_with(&mut graph, &k1_params);
-        sim_elapsed = t_sim.elapsed();
     }
     info!(
         "[Stage 3b/6] Initial graph simplification at k={}: {} unitigs (elapsed: {:.2?})",

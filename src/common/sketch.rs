@@ -138,9 +138,9 @@ const CMS_SEEDS: [u64; 4] = [
 /// Lock-free Count-Min Sketch with 4 rows of 4-bit saturating counters (0..15).
 /// Two counters are packed into each `AtomicU8`.
 pub struct CountMinSketch {
-    pub width: usize,        // Number of counters per row (must be power of 2)
-    pub width_mask: usize,   // width - 1
-    pub table: Vec<AtomicU8>,// (CMS_ROWS * width) / 2 bytes
+    pub width: usize,         // Number of counters per row (must be power of 2)
+    pub width_mask: usize,    // width - 1
+    pub table: Vec<AtomicU8>, // (CMS_ROWS * width) / 2 bytes
 }
 
 impl CountMinSketch {
@@ -175,9 +175,21 @@ impl CountMinSketch {
     /// The floor is `STAGE3_CMS_MIN_WIDTH` (2^25 counters per row). With 4 rows
     /// of 4-bit counters that is 64 MiB = 67_108_864 bytes, so a collapsed
     /// genome-size estimate can no longer shrink Stage 3 to the old 4 MiB floor.
+    ///
+    /// M1A-03 (FB-AUD-019.2): BOTH the `* 16` multiplication and the
+    /// `next_power_of_two()` rounding are checked. Rounding overflows first at
+    /// `est = 2^59 + 1` (target `2^63 + 16` rounds to `2^64`) and the
+    /// multiplication overflows at `est = 2^60`; previously this panicked in
+    /// debug and wrapped to the `2^25` floor in release. Extreme inputs now
+    /// saturate at the `1 << 27` cap, and normal bacterial estimates
+    /// (`<= 10^10`) are bit-identical to the legacy formula.
     pub fn width_for_genome_size(est_genome_size: u64) -> usize {
-        let target = (est_genome_size * 16).next_power_of_two() as usize;
-        target.clamp(STAGE3_CMS_MIN_WIDTH, 1 << 27)
+        let target = est_genome_size
+            .checked_mul(16)
+            .and_then(|v| v.checked_next_power_of_two())
+            .unwrap_or(1u64 << 27);
+        let target = target.clamp(STAGE3_CMS_MIN_WIDTH as u64, 1u64 << 27);
+        target as usize
     }
 
     /// Computes the total CMS table size in bytes for a given genome size in bp.
@@ -202,8 +214,8 @@ impl CountMinSketch {
     /// Counters saturate at 15. Lock-free and safe across multiple rayon threads.
     #[inline(always)]
     pub fn add(&self, key: u64) {
-        for r in 0..CMS_ROWS {
-            let h = splitmix64(key ^ CMS_SEEDS[r]);
+        for (r, &seed) in CMS_SEEDS.iter().enumerate() {
+            let h = splitmix64(key ^ seed);
             let col = (h as usize) & self.width_mask;
             let counter_idx = r * self.width + col;
             let byte_idx = counter_idx >> 1;
@@ -212,7 +224,11 @@ impl CountMinSketch {
             let atomic_byte = &self.table[byte_idx];
             let mut cur = atomic_byte.load(Ordering::Relaxed);
             loop {
-                let cnt = if is_high { (cur >> 4) & 0x0F } else { cur & 0x0F };
+                let cnt = if is_high {
+                    (cur >> 4) & 0x0F
+                } else {
+                    cur & 0x0F
+                };
                 if cnt >= 15 {
                     break;
                 }
@@ -239,15 +255,19 @@ impl CountMinSketch {
     #[inline(always)]
     pub fn estimate(&self, key: u64) -> u8 {
         let mut min_val = 15u8;
-        for r in 0..CMS_ROWS {
-            let h = splitmix64(key ^ CMS_SEEDS[r]);
+        for (r, &seed) in CMS_SEEDS.iter().enumerate() {
+            let h = splitmix64(key ^ seed);
             let col = (h as usize) & self.width_mask;
             let counter_idx = r * self.width + col;
             let byte_idx = counter_idx >> 1;
             let is_high = (counter_idx & 1) == 1;
 
             let cur = self.table[byte_idx].load(Ordering::Relaxed);
-            let cnt = if is_high { (cur >> 4) & 0x0F } else { cur & 0x0F };
+            let cnt = if is_high {
+                (cur >> 4) & 0x0F
+            } else {
+                cur & 0x0F
+            };
             if cnt < min_val {
                 min_val = cnt;
             }
@@ -475,5 +495,98 @@ mod tests {
         assert_eq!(CountMinSketch::width_for_genome_size(50_000_000), 1 << 27);
         let cap_bytes = CountMinSketch::allocated_bytes_for_genome_size(50_000_000);
         assert_eq!(cap_bytes, 256 * 1024 * 1024);
+    }
+
+    // ------------------------------------------------------------------
+    // M1A-03 (FB-AUD-019.2): CMS width overflow guards.
+    // These tests pass in BOTH debug and release profiles: the pre-fix code
+    // panicked in debug (`est * 16` / `next_power_of_two` overflow) and
+    // wrapped to the 2^25 floor in release.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_cms_width_extreme_sizes_saturate_at_cap() {
+        // Rounding overflows first at est = 2^59 + 1; multiplication
+        // overflows at est = 2^60. All extreme inputs must return the
+        // 1 << 27 cap: zero panics, zero wrap to the 2^25 floor.
+        assert_eq!(CountMinSketch::width_for_genome_size(1u64 << 59), 1 << 27);
+        assert_eq!(
+            CountMinSketch::width_for_genome_size((1u64 << 59) + 1),
+            1 << 27
+        );
+        assert_eq!(CountMinSketch::width_for_genome_size(1u64 << 60), 1 << 27);
+        assert_eq!(
+            CountMinSketch::width_for_genome_size((1u64 << 63) / 16 + 1),
+            1 << 27
+        );
+        assert_eq!(CountMinSketch::width_for_genome_size(u64::MAX), 1 << 27);
+        assert_eq!(
+            CountMinSketch::allocated_bytes_for_genome_size(u64::MAX),
+            256 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn test_cms_width_normal_bacterial_sizes_bit_identical() {
+        // Rollback guard: for normal bacterial genome estimates (<= 10^10)
+        // the guarded formula is bit-identical to the legacy expression
+        // (which cannot overflow below 2^60).
+        let legacy = |est: u64| {
+            let target = (est * 16).next_power_of_two() as usize;
+            target.clamp(STAGE3_CMS_MIN_WIDTH, 1 << 27)
+        };
+        let sizes = [
+            0u64,
+            1,
+            15_998,
+            500_000,
+            1_000_000,
+            4_640_000,
+            5_000_000,
+            10_000_000,
+            50_000_000,
+            100_000_000,
+            1_000_000_000,
+            5_000_000_000,
+            10_000_000_000,
+        ];
+        for &est in &sizes {
+            assert_eq!(CountMinSketch::width_for_genome_size(est), legacy(est));
+        }
+    }
+
+    #[test]
+    fn test_cms_width_monotonic_across_u64_domain() {
+        // Acceptance: monotonic (non-decreasing) across all u64 inputs.
+        let mut samples: Vec<u64> = Vec::new();
+        for shift in 0..64 {
+            samples.push(1u64 << shift);
+            samples.push((1u64 << shift) + 1);
+            if shift > 0 {
+                samples.push((1u64 << shift) - 1);
+            }
+        }
+        // Multiplication-overflow boundary neighborhood.
+        samples.push((1u64 << 63) / 16);
+        samples.push((1u64 << 63) / 16 + 1);
+        samples.push(u64::MAX - 1);
+        samples.push(u64::MAX);
+        samples.sort_unstable();
+        samples.dedup();
+
+        let mut prev = 0usize;
+        for &est in &samples {
+            let width = CountMinSketch::width_for_genome_size(est);
+            assert!(
+                width >= prev,
+                "width must be non-decreasing: est={} width={} prev={}",
+                est,
+                width,
+                prev
+            );
+            assert!(width >= STAGE3_CMS_MIN_WIDTH);
+            assert!(width <= 1 << 27);
+            prev = width;
+        }
     }
 }

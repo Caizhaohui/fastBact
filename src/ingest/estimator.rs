@@ -186,10 +186,7 @@ pub fn compute_dynamic_kmers(median_len: usize, target_max_k: Option<usize>) -> 
 ///
 /// Validates pairing synchronization, checks header prefixes, computes base totals,
 /// and calculates exact length statistics in O(1) memory.
-pub fn count_fastx_exact<P: AsRef<Path>>(
-    r1_path: P,
-    r2_path: P,
-) -> Result<ExactCountStats> {
+pub fn count_fastx_exact<P: AsRef<Path>>(r1_path: P, r2_path: P) -> Result<ExactCountStats> {
     let mut r1_reader = crate::ingest::trim_merge::open_fastx(&r1_path)?;
     let mut r2_reader = crate::ingest::trim_merge::open_fastx(&r2_path)?;
 
@@ -275,7 +272,7 @@ pub fn count_fastx_exact<P: AsRef<Path>>(
     let mean_read_len = total_bases as f64 / total_reads as f64;
 
     // Compute median length from frequency histogram
-    let median_target = (total_reads + 1) / 2;
+    let median_target = total_reads.div_ceil(2);
     let mut cum = 0usize;
     let mut median_read_len = 0usize;
 
@@ -650,6 +647,156 @@ mod tests {
         Ok(())
     }
 
+    // ------------------------------------------------------------------
+    // M1A-04 (FB-AUD-019.3): magic-byte gzip detection in the estimator
+    // ------------------------------------------------------------------
+
+    /// Wraps a file in a fast gzip encoder for writing test fixtures.
+    fn gz_writer(path: &std::path::Path) -> flate2::write::GzEncoder<std::fs::File> {
+        flate2::write::GzEncoder::new(
+            std::fs::File::create(path).unwrap(),
+            flate2::Compression::fast(),
+        )
+    }
+
+    /// Writes `n` deterministic read pairs (length `read_len`) sampled from a
+    /// fixed random genome into two FASTQ writers.
+    fn write_pair_set<W1: Write, W2: Write>(w1: &mut W1, w2: &mut W2, n: usize, read_len: usize) {
+        let genome = random_genome(64 * 1024, 0x1F8B_2026u64);
+        assert!(genome.len() > read_len);
+        for i in 0..n {
+            let start = (i * 977 + 13) % (genome.len() - read_len);
+            let r1 = genome[start..start + read_len].to_vec();
+            let r2 = crate::common::bitseq::reverse_complement_ascii(&r1);
+            write_pair(w1, w2, i, &r1, &r2);
+        }
+    }
+
+    #[test]
+    fn test_count_fastx_exact_gzip_content_named_plain_fq() -> Result<()> {
+        // (a) gzip streams named `sample.fq`: the extension does NOT say
+        // gzip, the `0x1f 0x8b` magic bytes do. The estimator must decode
+        // the gzip stream transparently (M1A-04, FB-AUD-019.3).
+        let tmp = tempfile::tempdir()?;
+        let r1_path = tmp.path().join("sample_R1.fq");
+        let r2_path = tmp.path().join("sample_R2.fq");
+        {
+            let mut gz1 = gz_writer(&r1_path);
+            let mut gz2 = gz_writer(&r2_path);
+            write_pair_set(&mut gz1, &mut gz2, 25, 150);
+            gz1.finish()?;
+            gz2.finish()?;
+        }
+
+        let stats = count_fastx_exact(&r1_path, &r2_path)?;
+        assert_eq!(stats.exact_read_pairs, 25);
+        assert_eq!(stats.total_bases_r1, 25 * 150);
+        assert_eq!(stats.total_bases_r2, 25 * 150);
+        assert_eq!(stats.total_bases, 25 * 300);
+        assert_eq!(stats.min_read_len, 150);
+        assert_eq!(stats.max_read_len, 150);
+        assert_eq!(stats.median_read_len, 150);
+        Ok(())
+    }
+
+    #[test]
+    fn test_count_fastx_exact_plain_content_named_fastq_gz() -> Result<()> {
+        // (b) plain FASTQ named `sample.fastq.gz`: the extension lies; the
+        // content wins. Must be parsed as plain text, not gunzipped.
+        let tmp = tempfile::tempdir()?;
+        let r1_path = tmp.path().join("sample_R1.fastq.gz");
+        let r2_path = tmp.path().join("sample_R2.fastq.gz");
+        {
+            let mut f1 = std::io::BufWriter::new(std::fs::File::create(&r1_path)?);
+            let mut f2 = std::io::BufWriter::new(std::fs::File::create(&r2_path)?);
+            write_pair_set(&mut f1, &mut f2, 25, 150);
+            f1.flush()?;
+            f2.flush()?;
+        }
+
+        let stats = count_fastx_exact(&r1_path, &r2_path)?;
+        assert_eq!(stats.exact_read_pairs, 25);
+        assert_eq!(stats.total_bases_r1, 25 * 150);
+        assert_eq!(stats.total_bases_r2, 25 * 150);
+        assert_eq!(stats.total_bases, 25 * 300);
+        assert_eq!(stats.min_read_len, 150);
+        assert_eq!(stats.max_read_len, 150);
+        assert_eq!(stats.median_read_len, 150);
+        Ok(())
+    }
+
+    #[test]
+    fn test_count_fastx_exact_content_not_filename_decides() -> Result<()> {
+        // (c) content — not the filename — decides decoding: gzip renamed to
+        // `.fq`, plain renamed to `.fastq.gz`, and standard gzip
+        // `.fastq.gz` all yield identical `ExactCountStats`.
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+
+        let (mut g1, mut g2) = (
+            gz_writer(&dir.join("r1_gz_as_fq.fq")),
+            gz_writer(&dir.join("r2_gz_as_fq.fq")),
+        );
+        write_pair_set(&mut g1, &mut g2, 12, 150);
+        g1.finish()?;
+        g2.finish()?;
+
+        let (mut s1, mut s2) = (
+            gz_writer(&dir.join("r1_standard.fastq.gz")),
+            gz_writer(&dir.join("r2_standard.fastq.gz")),
+        );
+        write_pair_set(&mut s1, &mut s2, 12, 150);
+        s1.finish()?;
+        s2.finish()?;
+
+        let (mut p1, mut p2) = (
+            std::io::BufWriter::new(std::fs::File::create(dir.join("r1_plain_as_gz.fastq.gz"))?),
+            std::io::BufWriter::new(std::fs::File::create(dir.join("r2_plain_as_gz.fastq.gz"))?),
+        );
+        write_pair_set(&mut p1, &mut p2, 12, 150);
+        p1.flush()?;
+        p2.flush()?;
+
+        let stats_gz_renamed =
+            count_fastx_exact(dir.join("r1_gz_as_fq.fq"), dir.join("r2_gz_as_fq.fq"))?;
+        let stats_gz_standard = count_fastx_exact(
+            dir.join("r1_standard.fastq.gz"),
+            dir.join("r2_standard.fastq.gz"),
+        )?;
+        let stats_plain_renamed = count_fastx_exact(
+            dir.join("r1_plain_as_gz.fastq.gz"),
+            dir.join("r2_plain_as_gz.fastq.gz"),
+        )?;
+
+        assert_eq!(stats_gz_renamed, stats_gz_standard);
+        assert_eq!(stats_gz_renamed, stats_plain_renamed);
+        Ok(())
+    }
+
+    #[test]
+    fn test_estimate_genome_reads_gzip_content_named_plain_fq() -> Result<()> {
+        // (d) `estimate_genome` opens the inputs twice (exact counting pass
+        // + HLL/CMS sampling pass); both readers share the magic-byte
+        // sniffer, so a gzip stream named `.fq` is decoded on both passes.
+        let tmp = tempfile::tempdir()?;
+        let r1_path = tmp.path().join("reads_R1.fq");
+        let r2_path = tmp.path().join("reads_R2.fq");
+        {
+            let mut gz1 = gz_writer(&r1_path);
+            let mut gz2 = gz_writer(&r2_path);
+            write_pair_set(&mut gz1, &mut gz2, 600, 150);
+            gz1.finish()?;
+            gz2.finish()?;
+        }
+
+        let est = estimate_genome(&r1_path, &r2_path, 250_000, 120.0)?;
+        assert_eq!(est.exact_read_pairs, 600);
+        assert_eq!(est.total_bases, 600 * 300);
+        assert_eq!(est.max_read_len, 150);
+        assert!(!est.kmers.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn test_compute_dynamic_kmers_standard_150bp() {
         let kmers = compute_dynamic_kmers(150, None);
@@ -657,7 +804,7 @@ mod tests {
         assert_eq!(*kmers.last().unwrap(), 127);
         for &k in &kmers {
             assert_eq!(k % 2, 1, "k-mer {} must be odd", k);
-            assert!(k >= 31 && k <= 127);
+            assert!((31..=127).contains(&k));
         }
     }
 
@@ -802,7 +949,7 @@ mod tests {
         // 8× keeps solid depth above the unreliable cutoff (D_k >= 5) without
         // approaching the 1500× guard.
         let n_pairs = genome_len * 8 / (read_len * 2);
-        let genome = random_genome(genome_len, 0xA11C_E5u64);
+        let genome = random_genome(genome_len, 0x00A1_1CE5u64);
         let mut f1 = NamedTempFile::new().unwrap();
         let mut f2 = NamedTempFile::new().unwrap();
         let mut rng = 0x5151_0001u64;
