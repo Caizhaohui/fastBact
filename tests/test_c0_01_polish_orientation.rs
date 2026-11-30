@@ -309,8 +309,10 @@ fn test_reverse_reads_with_small_sequencing_errors() {
 #[test]
 fn test_repeated_seed_and_unanchored_reads() {
     let mut contig_seq = make_deterministic_dna(0x1111_2222, 500);
-    let seed50 = contig_seq[50..81].to_vec();
-    contig_seq[250..281].copy_from_slice(&seed50);
+    // Duplicate the entire 75 bp read span so every 31-mer seed in `rev_read` is repeated
+    // under the M1D-01 coprime (15, 2) seed grid as well as the legacy (25, 30) grid.
+    let seed75 = contig_seq[50..125].to_vec();
+    contig_seq[250..325].copy_from_slice(&seed75);
 
     let mut graph = create_test_graph(&contig_seq);
 
