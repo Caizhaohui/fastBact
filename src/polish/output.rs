@@ -23,11 +23,7 @@ pub struct AssembledContig {
 }
 
 /// Curates contigs from the cDBG graph and returns filtered, circularity-trimmed contigs.
-pub fn curate_contigs(
-    graph: &CdbgGraph,
-    min_len: usize,
-    min_cov: f32,
-) -> Vec<AssembledContig> {
+pub fn curate_contigs(graph: &CdbgGraph, min_len: usize, min_cov: f32) -> Vec<AssembledContig> {
     let _k = graph.k;
     let mut contigs = Vec::new();
 
@@ -47,7 +43,11 @@ pub fn curate_contigs(
             for ov in (25..=130.min(seq.len() / 2)).rev() {
                 let p = &seq[..ov];
                 let s = &seq[seq.len() - ov..];
-                let mismatches = p.iter().zip(s.iter()).filter(|(a, b)| !a.eq_ignore_ascii_case(b)).count();
+                let mismatches = p
+                    .iter()
+                    .zip(s.iter())
+                    .filter(|(a, b)| !a.eq_ignore_ascii_case(b))
+                    .count();
                 if mismatches <= 2 && (mismatches as f32 / ov as f32) <= 0.10 {
                     is_circular = true;
                     best_ov = ov;
@@ -99,7 +99,10 @@ pub fn curate_contigs(
 
         for kept in &kept_contigs {
             // Check if cand is a circular duplicate
-            if cand.is_circular && kept.is_circular && (kept.len as i64 - cand.len as i64).abs() <= 120 {
+            if cand.is_circular
+                && kept.is_circular
+                && (kept.len as i64 - cand.len as i64).abs() <= 120
+            {
                 is_sub = true;
                 break;
             }
@@ -117,7 +120,9 @@ pub fn curate_contigs(
                 let probe = &cand.seq[..probe_len];
                 let probe_rc = &cand_rc[..probe_len];
 
-                let probe_match = haystack.windows(probe_len).any(|w| w == probe || w == probe_rc);
+                let probe_match = haystack
+                    .windows(probe_len)
+                    .any(|w| w == probe || w == probe_rc);
                 if probe_match
                     && (haystack.windows(cand.len).any(|w| w == cand.seq)
                         || haystack.windows(cand.len).any(|w| w == cand_rc))
@@ -207,16 +212,15 @@ pub fn write_outputs<P: AsRef<Path>>(
 
         for edge in &node.edges_fwd {
             let target_id = edge.target.id();
-            if (target_id as usize) < graph.nodes.len() && !graph.nodes[target_id as usize].is_deleted {
+            if (target_id as usize) < graph.nodes.len()
+                && !graph.nodes[target_id as usize].is_deleted
+            {
                 if let Some(target_name) = node_to_name.get(&target_id) {
                     let target_strand = if edge.target.is_rc() { "-" } else { "+" };
                     writeln!(
                         gfa_writer,
                         "L\t{}\t+\t{}\t{}\t{}M",
-                        source_name,
-                        target_name,
-                        target_strand,
-                        edge.overlap_k
+                        source_name, target_name, target_strand, edge.overlap_k
                     )?;
                 }
             }

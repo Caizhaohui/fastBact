@@ -1,4 +1,6 @@
-use fastbact::graph::cdbg::{CdbgGraph, DirUnitigId, GraphEdge, ResolverLifecycleState, UnitigNode};
+use fastbact::graph::cdbg::{
+    CdbgGraph, DirUnitigId, GraphEdge, ResolverLifecycleState, UnitigNode,
+};
 use fastbact::resolve::exspander::{
     resolve_repeats_exspander_with_stats, validate_and_splice_path, ExspanderParams, PathStep,
 };

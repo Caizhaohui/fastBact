@@ -11,9 +11,7 @@
 use fastbact::common::bitseq::reverse_complement_ascii;
 use fastbact::common::sketch::splitmix64;
 use fastbact::graph::cdbg::{CdbgGraph, DirUnitigId, GraphEdge, UnitigNode};
-use fastbact::resolve::exspander::{
-    resolve_repeats_exspander_with_stats, ExspanderParams,
-};
+use fastbact::resolve::exspander::{resolve_repeats_exspander_with_stats, ExspanderParams};
 use fastbact::resolve::mapper::{InsertSizeDist, PairLinkMatrix};
 
 fn make_deterministic_dna(seed: u64, len: usize) -> Vec<u8> {
@@ -57,7 +55,16 @@ fn add_bidirected_edge(
 #[derive(Clone, Debug, PartialEq)]
 struct GraphSnapshot {
     nodes_count: usize,
-    node_data: Vec<(u32, u32, f32, bool, bool, Vec<GraphEdge>, Vec<GraphEdge>, Vec<u8>)>,
+    node_data: Vec<(
+        u32,
+        u32,
+        f32,
+        bool,
+        bool,
+        Vec<GraphEdge>,
+        Vec<GraphEdge>,
+        Vec<u8>,
+    )>,
 }
 
 fn capture_graph_snapshot(graph: &CdbgGraph) -> GraphSnapshot {
@@ -113,7 +120,8 @@ fn test_g1_verification_failure_leaves_graph_snapshot_identical() {
             min_support: 5,
             decision_threshold: 2.5,
         },
-    ).expect("repeat resolution failed");
+    )
+    .expect("repeat resolution failed");
 
     assert_eq!(stats.valid_k_joins, 0);
     assert_eq!(stats.valid_k_minus_1_joins, 0);
@@ -171,14 +179,22 @@ fn test_g2_path_rejection_does_not_pollute_used_state_for_other_paths() {
             min_support: 5,
             decision_threshold: 2.5,
         },
-    ).expect("repeat resolution failed");
+    )
+    .expect("repeat resolution failed");
 
     // First seed u0 failed, but second seed u2 MUST succeed because u1 was not polluted by used_in_path!
     assert_eq!(stats.valid_k_joins, 1, "Seed u2 must legally splice u1");
-    assert!(stats.rejected_invalid_joins >= 1, "Seed u0 must be rejected");
+    assert!(
+        stats.rejected_invalid_joins >= 1,
+        "Seed u0 must be rejected"
+    );
 
     let active_nodes: Vec<_> = graph.nodes.iter().filter(|n| !n.is_deleted).collect();
-    assert_eq!(active_nodes.len(), 2, "u0 remains intact, u2+u1 merged into 1 contig");
+    assert_eq!(
+        active_nodes.len(),
+        2,
+        "u0 remains intact, u2+u1 merged into 1 contig"
+    );
     assert!(!graph.nodes[0].is_deleted, "u0 must remain active");
     assert!(graph.nodes[1].is_deleted, "u1 was merged by u2");
     assert!(graph.nodes[2].is_deleted, "u2 was merged with u1");
@@ -223,7 +239,8 @@ fn test_g3_consecutive_candidate_paths_isolated_failure() {
             min_support: 5,
             decision_threshold: 2.5,
         },
-    ).expect("repeat resolution failed");
+    )
+    .expect("repeat resolution failed");
 
     assert_eq!(stats.valid_k_joins, 1);
     assert!(stats.rejected_invalid_joins >= 1);
@@ -265,7 +282,8 @@ fn test_g4_short_nodes_in_rejected_paths_preserved_by_cleanup() {
             min_support: 5,
             decision_threshold: 2.5,
         },
-    ).expect("repeat resolution failed");
+    )
+    .expect("repeat resolution failed");
 
     assert_eq!(stats.valid_k_joins, 0);
     assert!(stats.rejected_invalid_joins >= 1);
@@ -308,7 +326,8 @@ fn test_g5_unrelated_isolated_short_nodes_deleted_by_policy() {
             min_support: 5,
             decision_threshold: 2.5,
         },
-    ).expect("repeat resolution failed");
+    )
+    .expect("repeat resolution failed");
 
     // Contract 2: u1 was part of rejected path -> protected
     assert!(
@@ -360,7 +379,8 @@ fn test_g6_successful_commit_no_abnormal_deletion_or_lost_nodes() {
             min_support: 5,
             decision_threshold: 2.5,
         },
-    ).expect("repeat resolution failed");
+    )
+    .expect("repeat resolution failed");
 
     assert_eq!(stats.valid_k_joins, 1);
 

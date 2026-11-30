@@ -92,8 +92,10 @@ pub fn index_terminal_kmers<K: KmerInt>(
 ) -> FxHashMap<u64, (DirUnitigId, u32)> {
     let n_active = graph.nodes.iter().filter(|n| !n.is_deleted).count();
     let est_kmers = (n_active * 2000).max(1024);
-    let mut kmer_counts: FxHashMap<u64, u32> = FxHashMap::with_capacity_and_hasher(est_kmers, Default::default());
-    let mut kmer_pos: FxHashMap<u64, (DirUnitigId, u32)> = FxHashMap::with_capacity_and_hasher(est_kmers, Default::default());
+    let mut kmer_counts: FxHashMap<u64, u32> =
+        FxHashMap::with_capacity_and_hasher(est_kmers, Default::default());
+    let mut kmer_pos: FxHashMap<u64, (DirUnitigId, u32)> =
+        FxHashMap::with_capacity_and_hasher(est_kmers, Default::default());
 
     for id in 0..graph.nodes.len() as u32 {
         let node = &graph.nodes[id as usize];
@@ -258,7 +260,10 @@ pub fn map_paired_reads<K: KmerInt>(
     let dist = if insert_sizes.len() >= 20 {
         insert_sizes.sort_unstable();
         let med = insert_sizes[insert_sizes.len() / 2] as f64;
-        let mut diffs: Vec<f64> = insert_sizes.iter().map(|&x| (x as f64 - med).abs()).collect();
+        let mut diffs: Vec<f64> = insert_sizes
+            .iter()
+            .map(|&x| (x as f64 - med).abs())
+            .collect();
         diffs.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let mad = diffs[diffs.len() / 2].max(20.0);
 

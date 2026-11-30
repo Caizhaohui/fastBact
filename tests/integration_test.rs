@@ -417,8 +417,12 @@ fn full_length_identity(assembled: &[u8], reference: &[u8]) -> (usize, usize) {
                     }
                 }
                 // Prefer the anchor covering the most bases; break ties on
-                // matches.
-                if (hi - lo, matches) > best {
+                // matches. M1A-07 repair (M1A-REV): compare (span, matches)
+                // on BOTH sides — the candidate tuple was previously built
+                // as (span, matches) but compared against the stored
+                // (matches, span), so a shorter overlap with more matches
+                // could replace the longest one.
+                if (hi - lo, matches) > (best.1, best.0) {
                     best = (matches, hi - lo);
                 }
             }

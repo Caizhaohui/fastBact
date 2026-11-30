@@ -34,7 +34,8 @@ fn add_node(graph: &mut CdbgGraph, seq: &[u8]) -> DirUnitigId {
 
 fn add_edge(graph: &mut CdbgGraph, from: DirUnitigId, to: DirUnitigId, overlap: u8) {
     graph.nodes[from.id() as usize].add_edge(from.is_rc(), GraphEdge::new(to, overlap, 10));
-    graph.nodes[to.id() as usize].add_edge(to.twin().is_rc(), GraphEdge::new(from.twin(), overlap, 10));
+    graph.nodes[to.id() as usize]
+        .add_edge(to.twin().is_rc(), GraphEdge::new(from.twin(), overlap, 10));
 }
 
 fn sha256_of_bytes(bytes: &[u8]) -> String {
@@ -50,7 +51,9 @@ fn sha256_of_bytes(bytes: &[u8]) -> String {
         .expect("failed to open stdin")
         .write_all(bytes)
         .expect("failed to write to sha256sum");
-    let output = child.wait_with_output().expect("failed to wait on sha256sum");
+    let output = child
+        .wait_with_output()
+        .expect("failed to wait on sha256sum");
     let out_str = String::from_utf8_lossy(&output.stdout);
     out_str.split_whitespace().next().unwrap_or("").to_string()
 }
@@ -91,7 +94,10 @@ fn test_case_8_node_count_and_reference_audit() {
     // Topology: S (700 bp) -> R1 (100 bp) -> ... -> R65 (100 bp)
     // 1 seed node (S) + 65 repeat nodes (R1..R65) = 66 total nodes
     let total_nodes = 1 + n_repeat;
-    assert_eq!(total_nodes, 66, "Case 8 path has 66 nodes: 1 seed S + 65 R nodes");
+    assert_eq!(
+        total_nodes, 66,
+        "Case 8 path has 66 nodes: 1 seed S + 65 R nodes"
+    );
 
     // Overlap k = 31 bp between every consecutive node.
     // Net contribution:
@@ -125,7 +131,9 @@ fn test_boundary_sweep_63_64_65_66_short_nodes() {
         let mut graph = CdbgGraph::new(k);
 
         // Junctions are unique 31-mers
-        let junctions: Vec<Vec<u8>> = (0..=n_repeat).map(|i| dna(0x6100_0000 + i as u64, k)).collect();
+        let junctions: Vec<Vec<u8>> = (0..=n_repeat)
+            .map(|i| dna(0x6100_0000 + i as u64, k))
+            .collect();
 
         // Node S: 700 bp
         let mut s_seq = dna(0x5300_0001, 700 - k);
@@ -164,7 +172,8 @@ fn test_boundary_sweep_63_64_65_66_short_nodes() {
             &PairLinkMatrix::new(),
             &InsertSizeDist::default(),
             ExspanderParams::default(),
-        ).expect("repeat resolution failed");
+        )
+        .expect("repeat resolution failed");
 
         // Level A & B: Graph node survival and cleanup retention
         let active_nodes: Vec<_> = graph.nodes.iter().filter(|n| !n.is_deleted).collect();
@@ -189,8 +198,14 @@ fn test_boundary_sweep_63_64_65_66_short_nodes() {
                     short_survivors, 2,
                     "N=66 must retain both unmerged short nodes R65 and R66, not merely one of them"
                 );
-                assert!(!graph.nodes[65].is_deleted, "R65 node identity must survive cleanup");
-                assert!(!graph.nodes[66].is_deleted, "R66 node identity must survive cleanup");
+                assert!(
+                    !graph.nodes[65].is_deleted,
+                    "R65 node identity must survive cleanup"
+                );
+                assert!(
+                    !graph.nodes[66].is_deleted,
+                    "R66 node identity must survive cleanup"
+                );
                 assert_eq!(
                     graph.get_unitig_seq(65),
                     repeat_seqs[64],
@@ -203,14 +218,28 @@ fn test_boundary_sweep_63_64_65_66_short_nodes() {
                 );
                 let r65_unique = &repeat_seqs[64][k..];
                 let r66_unique = &repeat_seqs[65][k..];
-                assert_eq!(r65_unique.len(), 69, "R65 contributes 69 bp beyond the 31 bp overlap");
-                assert_eq!(r66_unique.len(), 69, "R66 contributes 69 bp beyond the 31 bp overlap");
+                assert_eq!(
+                    r65_unique.len(),
+                    69,
+                    "R65 contributes 69 bp beyond the 31 bp overlap"
+                );
+                assert_eq!(
+                    r66_unique.len(),
+                    69,
+                    "R66 contributes 69 bp beyond the 31 bp overlap"
+                );
                 assert!(
-                    graph.get_unitig_seq(65).windows(69).any(|w| w == r65_unique),
+                    graph
+                        .get_unitig_seq(65)
+                        .windows(69)
+                        .any(|w| w == r65_unique),
                     "R65 unique tail must survive in the graph"
                 );
                 assert!(
-                    graph.get_unitig_seq(66).windows(69).any(|w| w == r66_unique),
+                    graph
+                        .get_unitig_seq(66)
+                        .windows(69)
+                        .any(|w| w == r66_unique),
                     "R66 unique tail must survive in the graph"
                 );
             } else {
@@ -258,11 +287,15 @@ fn test_boundary_sweep_63_64_65_66_short_nodes() {
             let r65_unique = &repeat_seqs[64][k..];
             let r66_unique = &repeat_seqs[65][k..];
             assert!(
-                contigs_raw.iter().any(|c| c.seq.windows(r65_unique.len()).any(|w| w == r65_unique)),
+                contigs_raw
+                    .iter()
+                    .any(|c| c.seq.windows(r65_unique.len()).any(|w| w == r65_unique)),
                 "R65 unique sequence must survive raw curation (min_len = 0)"
             );
             assert!(
-                contigs_raw.iter().any(|c| c.seq.windows(r66_unique.len()).any(|w| w == r66_unique)),
+                contigs_raw
+                    .iter()
+                    .any(|c| c.seq.windows(r66_unique.len()).any(|w| w == r66_unique)),
                 "R66 unique sequence must survive raw curation (min_len = 0)"
             );
 
@@ -292,14 +325,24 @@ fn test_boundary_sweep_63_64_65_66_short_nodes() {
 
         // Level D: Reference coverage & Minimap2 alignment
         let mm2_output_default = Command::new(MINIMAP2_BIN)
-            .args(&["-c", "--cs=short", ref_path.to_str().unwrap(), default_fa_path.to_str().unwrap()])
+            .args(&[
+                "-c",
+                "--cs=short",
+                ref_path.to_str().unwrap(),
+                default_fa_path.to_str().unwrap(),
+            ])
             .output()
             .expect("minimap2 execution");
         assert!(mm2_output_default.status.success());
         let paf_default = String::from_utf8_lossy(&mm2_output_default.stdout);
 
         let mm2_output_raw = Command::new(MINIMAP2_BIN)
-            .args(&["-c", "--cs=short", ref_path.to_str().unwrap(), raw_fa_path.to_str().unwrap()])
+            .args(&[
+                "-c",
+                "--cs=short",
+                ref_path.to_str().unwrap(),
+                raw_fa_path.to_str().unwrap(),
+            ])
             .output()
             .expect("minimap2 execution");
         assert!(mm2_output_raw.status.success());
@@ -346,7 +389,9 @@ fn test_boundary_sweep_with_terminal_flank_node() {
         let mut graph = CdbgGraph::new(k);
 
         // Junctions are unique 31-mers
-        let junctions: Vec<Vec<u8>> = (0..=n_repeat).map(|i| dna(0x8100_0000 + i as u64, k)).collect();
+        let junctions: Vec<Vec<u8>> = (0..=n_repeat)
+            .map(|i| dna(0x8100_0000 + i as u64, k))
+            .collect();
 
         // Node S: 700 bp
         let mut s_seq = dna(0x5300_0002, 700 - k);
@@ -387,7 +432,8 @@ fn test_boundary_sweep_with_terminal_flank_node() {
             &PairLinkMatrix::new(),
             &InsertSizeDist::default(),
             ExspanderParams::default(),
-        ).expect("repeat resolution failed");
+        )
+        .expect("repeat resolution failed");
 
         // Curate contigs under standard production settings: min_len = 500
         let contigs = curate_contigs(&graph, 500, 2.0);
@@ -411,7 +457,12 @@ fn test_boundary_sweep_with_terminal_flank_node() {
 
         // Minimap2 alignment
         let mm2_output = Command::new(MINIMAP2_BIN)
-            .args(&["-c", "--cs=short", ref_path.to_str().unwrap(), assembly_path.to_str().unwrap()])
+            .args(&[
+                "-c",
+                "--cs=short",
+                ref_path.to_str().unwrap(),
+                assembly_path.to_str().unwrap(),
+            ])
             .output()
             .expect("minimap2 execution");
         assert!(mm2_output.status.success());
@@ -419,7 +470,9 @@ fn test_boundary_sweep_with_terminal_flank_node() {
 
         println!(
             "[Flanked n_repeat={}] RefLen={}, Contigs={}",
-            n_repeat, expected_ref_len, contigs.len()
+            n_repeat,
+            expected_ref_len,
+            contigs.len()
         );
 
         // Check reference coverage from PAF
@@ -433,7 +486,11 @@ fn test_boundary_sweep_with_terminal_flank_node() {
                     covered[i] = true;
                 }
                 // Verify zero mismatches/indels
-                assert!(line.contains("NM:i:0"), "PAF line must have NM:i:0: {}", line);
+                assert!(
+                    line.contains("NM:i:0"),
+                    "PAF line must have NM:i:0: {}",
+                    line
+                );
             }
         }
 
@@ -550,11 +607,18 @@ fn test_case_7_depth_truncation_safety_comprehensive_audit() {
             min_support: 5,
             decision_threshold: 2.0,
         };
-        resolve_repeats_exspander_with_stats(&mut graph, &matrix, &dist, params).expect("repeat resolution failed");
+        resolve_repeats_exspander_with_stats(&mut graph, &matrix, &dist, params)
+            .expect("repeat resolution failed");
 
         let shortcut_len = a_seq.len() + (r_seq.len() - k) + (b_seq.len() - k);
-        let shortcut_committed = graph.nodes.iter().any(|n| !n.is_deleted && n.seq_len == shortcut_len as u32);
-        assert!(!shortcut_committed, "Shortcut must NOT be committed when deeper admissible path exists");
+        let shortcut_committed = graph
+            .nodes
+            .iter()
+            .any(|n| !n.is_deleted && n.seq_len == shortcut_len as u32);
+        assert!(
+            !shortcut_committed,
+            "Shortcut must NOT be committed when deeper admissible path exists"
+        );
 
         // Verify fork preservation: both exits from R remain intact
         let r_exits = graph.nodes[r_id.id() as usize]
@@ -643,7 +707,8 @@ fn test_case_7_depth_truncation_safety_comprehensive_audit() {
             min_support: 5,
             decision_threshold: 2.0,
         };
-        resolve_repeats_exspander_with_stats(&mut graph, &matrix, &dist, params).expect("repeat resolution failed");
+        resolve_repeats_exspander_with_stats(&mut graph, &matrix, &dist, params)
+            .expect("repeat resolution failed");
 
         let authentic_assembled = graph
             .nodes
@@ -752,8 +817,13 @@ fn test_case_9_pair_id_deduplication_comprehensive_audit() {
     // Pair 2: span 500 bp.
     // Pair 4: span 500 bp.
     let (count_b, weight_b) = score_candidate_path(&matrix, &dist, u1, u2, 100);
-    assert_eq!(count_b, 3, "Candidate B must also evaluate pairs 1, 2, 4 independently");
+    assert_eq!(
+        count_b, 3,
+        "Candidate B must also evaluate pairs 1, 2, 4 independently"
+    );
     let expected_w = 3.0 * (-0.5 * (200.0 / 148.26_f64).powi(2)).exp();
-    assert!((weight_b - expected_w).abs() < 1e-4, "Candidate B weight formula verified");
+    assert!(
+        (weight_b - expected_w).abs() < 1e-4,
+        "Candidate B weight formula verified"
+    );
 }
-

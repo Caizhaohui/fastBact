@@ -21,9 +21,17 @@ fn make_dna_seq(len: usize, gc: f64, seed: u64) -> Vec<u8> {
         let is_gc = rng < threshold;
         rng = splitmix64(rng);
         let b = if is_gc {
-            if (rng & 1) == 0 { b'C' } else { b'G' }
+            if (rng & 1) == 0 {
+                b'C'
+            } else {
+                b'G'
+            }
         } else {
-            if (rng & 1) == 0 { b'A' } else { b'T' }
+            if (rng & 1) == 0 {
+                b'A'
+            } else {
+                b'T'
+            }
         };
         seq.push(b);
     }
@@ -32,7 +40,9 @@ fn make_dna_seq(len: usize, gc: f64, seed: u64) -> Vec<u8> {
 
 fn main() {
     println!("==========================================================================================");
-    println!(" EXPERIMENT A: Multi-Scale (50kb - 8Mb) & Multi-GC (30% - 70%) HLL Cardinality Benchmark ");
+    println!(
+        " EXPERIMENT A: Multi-Scale (50kb - 8Mb) & Multi-GC (30% - 70%) HLL Cardinality Benchmark "
+    );
     println!("==========================================================================================");
 
     let sizes = [
@@ -58,7 +68,15 @@ fn main() {
 
     println!(
         "{:<22} {:<18} {:>10} {:>12} {:>12} {:>12} {:>12} {:>12} {:<6}",
-        "Scale", "GC", "True BP", "Exact Kmers", "Raw HLL", "Raw Err%", "Fixed HLL", "Fixed Err%", "Gate"
+        "Scale",
+        "GC",
+        "True BP",
+        "Exact Kmers",
+        "Raw HLL",
+        "Raw Err%",
+        "Fixed HLL",
+        "Fixed Err%",
+        "Gate"
     );
     println!("{}", "-".repeat(115));
 

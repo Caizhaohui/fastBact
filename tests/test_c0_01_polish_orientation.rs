@@ -19,7 +19,9 @@ fn make_deterministic_dna(seed: u64, len: usize) -> Vec<u8> {
 fn create_test_graph(contig_seq: &[u8]) -> CdbgGraph {
     let mut graph = CdbgGraph::new(31);
     let seq_id = graph.arena.push_seq(contig_seq);
-    graph.nodes.push(UnitigNode::new(0, seq_id, contig_seq.len() as u32, 20.0));
+    graph
+        .nodes
+        .push(UnitigNode::new(0, seq_id, contig_seq.len() as u32, 20.0));
     graph
 }
 
@@ -29,8 +31,16 @@ fn make_reverse_read(contig: &[u8], c_pos: usize, r_pos: usize, read_len: usize)
     let k = 31;
     let max_contig_pos = c_pos + k - 1 + r_pos;
     let min_contig_pos = max_contig_pos - (read_len - 1);
-    assert!(max_contig_pos < contig.len(), "Contig overflow: max_pos={}", max_contig_pos);
-    assert!(min_contig_pos <= c_pos, "Seed must be inside read window: min_pos={}", min_contig_pos);
+    assert!(
+        max_contig_pos < contig.len(),
+        "Contig overflow: max_pos={}",
+        max_contig_pos
+    );
+    assert!(
+        min_contig_pos <= c_pos,
+        "Seed must be inside read window: min_pos={}",
+        min_contig_pos
+    );
 
     let contig_window = &contig[min_contig_pos..=max_contig_pos];
     assert_eq!(contig_window.len(), read_len);
@@ -154,67 +164,118 @@ fn test_reverse_snv_correction() {
         "Reverse read pileup failed to correct SNV at pos {} from {} to {}",
         err_pos, mutated_base as char, true_base as char
     );
-    assert_eq!(polished_seq, truth_seq, "Entire polished contig must match truth");
+    assert_eq!(
+        polished_seq, truth_seq,
+        "Entire polished contig must match truth"
+    );
     assert_eq!(stats.bases_modified, 1);
     assert_eq!(stats.rev_mapped_reads, 10);
 }
 
 // 3. Matrix tests: Read length (75, 100, 150) x Seed offset (0, 30, 60) x Orientation (fwd, rev, mixed)
 #[test]
-fn test_matrix_len075_offset00_fwd() { run_matrix_case(75, 0, "fwd"); }
+fn test_matrix_len075_offset00_fwd() {
+    run_matrix_case(75, 0, "fwd");
+}
 #[test]
-fn test_matrix_len075_offset00_rev() { run_matrix_case(75, 0, "rev"); }
+fn test_matrix_len075_offset00_rev() {
+    run_matrix_case(75, 0, "rev");
+}
 #[test]
-fn test_matrix_len075_offset00_mixed() { run_matrix_case(75, 0, "mixed"); }
+fn test_matrix_len075_offset00_mixed() {
+    run_matrix_case(75, 0, "mixed");
+}
 
 #[test]
-fn test_matrix_len075_offset30_fwd() { run_matrix_case(75, 30, "fwd"); }
+fn test_matrix_len075_offset30_fwd() {
+    run_matrix_case(75, 30, "fwd");
+}
 #[test]
-fn test_matrix_len075_offset30_rev() { run_matrix_case(75, 30, "rev"); }
+fn test_matrix_len075_offset30_rev() {
+    run_matrix_case(75, 30, "rev");
+}
 #[test]
-fn test_matrix_len075_offset30_mixed() { run_matrix_case(75, 30, "mixed"); }
+fn test_matrix_len075_offset30_mixed() {
+    run_matrix_case(75, 30, "mixed");
+}
 
 #[test]
-fn test_matrix_len100_offset00_fwd() { run_matrix_case(100, 0, "fwd"); }
+fn test_matrix_len100_offset00_fwd() {
+    run_matrix_case(100, 0, "fwd");
+}
 #[test]
-fn test_matrix_len100_offset00_rev() { run_matrix_case(100, 0, "rev"); }
+fn test_matrix_len100_offset00_rev() {
+    run_matrix_case(100, 0, "rev");
+}
 #[test]
-fn test_matrix_len100_offset00_mixed() { run_matrix_case(100, 0, "mixed"); }
+fn test_matrix_len100_offset00_mixed() {
+    run_matrix_case(100, 0, "mixed");
+}
 
 #[test]
-fn test_matrix_len100_offset30_fwd() { run_matrix_case(100, 30, "fwd"); }
+fn test_matrix_len100_offset30_fwd() {
+    run_matrix_case(100, 30, "fwd");
+}
 #[test]
-fn test_matrix_len100_offset30_rev() { run_matrix_case(100, 30, "rev"); }
+fn test_matrix_len100_offset30_rev() {
+    run_matrix_case(100, 30, "rev");
+}
 #[test]
-fn test_matrix_len100_offset30_mixed() { run_matrix_case(100, 30, "mixed"); }
+fn test_matrix_len100_offset30_mixed() {
+    run_matrix_case(100, 30, "mixed");
+}
 
 #[test]
-fn test_matrix_len100_offset60_fwd() { run_matrix_case(100, 60, "fwd"); }
+fn test_matrix_len100_offset60_fwd() {
+    run_matrix_case(100, 60, "fwd");
+}
 #[test]
-fn test_matrix_len100_offset60_rev() { run_matrix_case(100, 60, "rev"); }
+fn test_matrix_len100_offset60_rev() {
+    run_matrix_case(100, 60, "rev");
+}
 #[test]
-fn test_matrix_len100_offset60_mixed() { run_matrix_case(100, 60, "mixed"); }
+fn test_matrix_len100_offset60_mixed() {
+    run_matrix_case(100, 60, "mixed");
+}
 
 #[test]
-fn test_matrix_len150_offset00_fwd() { run_matrix_case(150, 0, "fwd"); }
+fn test_matrix_len150_offset00_fwd() {
+    run_matrix_case(150, 0, "fwd");
+}
 #[test]
-fn test_matrix_len150_offset00_rev() { run_matrix_case(150, 0, "rev"); }
+fn test_matrix_len150_offset00_rev() {
+    run_matrix_case(150, 0, "rev");
+}
 #[test]
-fn test_matrix_len150_offset00_mixed() { run_matrix_case(150, 0, "mixed"); }
+fn test_matrix_len150_offset00_mixed() {
+    run_matrix_case(150, 0, "mixed");
+}
 
 #[test]
-fn test_matrix_len150_offset30_fwd() { run_matrix_case(150, 30, "fwd"); }
+fn test_matrix_len150_offset30_fwd() {
+    run_matrix_case(150, 30, "fwd");
+}
 #[test]
-fn test_matrix_len150_offset30_rev() { run_matrix_case(150, 30, "rev"); }
+fn test_matrix_len150_offset30_rev() {
+    run_matrix_case(150, 30, "rev");
+}
 #[test]
-fn test_matrix_len150_offset30_mixed() { run_matrix_case(150, 30, "mixed"); }
+fn test_matrix_len150_offset30_mixed() {
+    run_matrix_case(150, 30, "mixed");
+}
 
 #[test]
-fn test_matrix_len150_offset60_fwd() { run_matrix_case(150, 60, "fwd"); }
+fn test_matrix_len150_offset60_fwd() {
+    run_matrix_case(150, 60, "fwd");
+}
 #[test]
-fn test_matrix_len150_offset60_rev() { run_matrix_case(150, 60, "rev"); }
+fn test_matrix_len150_offset60_rev() {
+    run_matrix_case(150, 60, "rev");
+}
 #[test]
-fn test_matrix_len150_offset60_mixed() { run_matrix_case(150, 60, "mixed"); }
+fn test_matrix_len150_offset60_mixed() {
+    run_matrix_case(150, 60, "mixed");
+}
 
 // 4. Sequencing errors tolerance test
 #[test]

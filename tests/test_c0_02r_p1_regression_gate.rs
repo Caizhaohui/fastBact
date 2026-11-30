@@ -4,7 +4,9 @@ use fastbact::graph::cdbg::{CdbgGraph, DirUnitigId, GraphEdge, UnitigNode};
 use fastbact::resolve::exspander::{
     resolve_repeats_exspander_with_stats, score_candidate_path, ExspanderParams,
 };
-use fastbact::resolve::mapper::{map_paired_reads, InsertSizeDist, PairLinkMatrix, ReadPairEvidence};
+use fastbact::resolve::mapper::{
+    map_paired_reads, InsertSizeDist, PairLinkMatrix, ReadPairEvidence,
+};
 
 fn make_deterministic_dna(seed: u64, len: usize) -> Vec<u8> {
     let alphabet = [b'A', b'C', b'G', b'T'];
@@ -72,20 +74,44 @@ fn test_case_1_shortcut_must_not_be_selected() {
 
     // Edges with reciprocal edges
     // A -> R
-    graph.nodes[a_id as usize].add_edge(false, GraphEdge::new(DirUnitigId::new(r_id, false), k as u8, 10));
-    graph.nodes[r_id as usize].add_edge(true, GraphEdge::new(DirUnitigId::new(a_id, true), k as u8, 10));
+    graph.nodes[a_id as usize].add_edge(
+        false,
+        GraphEdge::new(DirUnitigId::new(r_id, false), k as u8, 10),
+    );
+    graph.nodes[r_id as usize].add_edge(
+        true,
+        GraphEdge::new(DirUnitigId::new(a_id, true), k as u8, 10),
+    );
 
     // R -> B (erroneous shortcut)
-    graph.nodes[r_id as usize].add_edge(false, GraphEdge::new(DirUnitigId::new(b_id, false), k as u8, 10));
-    graph.nodes[b_id as usize].add_edge(true, GraphEdge::new(DirUnitigId::new(r_id, true), k as u8, 10));
+    graph.nodes[r_id as usize].add_edge(
+        false,
+        GraphEdge::new(DirUnitigId::new(b_id, false), k as u8, 10),
+    );
+    graph.nodes[b_id as usize].add_edge(
+        true,
+        GraphEdge::new(DirUnitigId::new(r_id, true), k as u8, 10),
+    );
 
     // R -> C (true path step 1)
-    graph.nodes[r_id as usize].add_edge(false, GraphEdge::new(DirUnitigId::new(c_id, false), k as u8, 10));
-    graph.nodes[c_id as usize].add_edge(true, GraphEdge::new(DirUnitigId::new(r_id, true), k as u8, 10));
+    graph.nodes[r_id as usize].add_edge(
+        false,
+        GraphEdge::new(DirUnitigId::new(c_id, false), k as u8, 10),
+    );
+    graph.nodes[c_id as usize].add_edge(
+        true,
+        GraphEdge::new(DirUnitigId::new(r_id, true), k as u8, 10),
+    );
 
     // C -> B (true path step 2)
-    graph.nodes[c_id as usize].add_edge(false, GraphEdge::new(DirUnitigId::new(b_id, false), k as u8, 10));
-    graph.nodes[b_id as usize].add_edge(true, GraphEdge::new(DirUnitigId::new(c_id, true), k as u8, 10));
+    graph.nodes[c_id as usize].add_edge(
+        false,
+        GraphEdge::new(DirUnitigId::new(b_id, false), k as u8, 10),
+    );
+    graph.nodes[b_id as usize].add_edge(
+        true,
+        GraphEdge::new(DirUnitigId::new(c_id, true), k as u8, 10),
+    );
 
     // True genome sequence: A -> R -> C -> B
     let mut true_genome = Vec::new();
@@ -120,12 +146,16 @@ fn test_case_1_shortcut_must_not_be_selected() {
         min_support: 5,
         decision_threshold: 2.0,
     };
-    resolve_repeats_exspander_with_stats(&mut graph, &matrix, &dist, params).expect("repeat resolution failed");
+    resolve_repeats_exspander_with_stats(&mut graph, &matrix, &dist, params)
+        .expect("repeat resolution failed");
 
     // REGRESSION GATE ASSERTION:
     // A correct algorithm must NOT select the 391 bp shortcut!
     // Expected shortcut length is: |A| + |R| - 31 + |B| - 31 = 500 + 69 + 469 = 1038 bp.
-    let shortcut_node = graph.nodes.iter().find(|n| !n.is_deleted && n.id != 0 && n.seq_len == 1038);
+    let shortcut_node = graph
+        .nodes
+        .iter()
+        .find(|n| !n.is_deleted && n.id != 0 && n.seq_len == 1038);
     assert!(
         shortcut_node.is_none(),
         "REGRESSION FAILURE (P1): exSPAnder falsely committed shortcut A->R->B (len 1038 bp) \
@@ -225,23 +255,33 @@ fn test_case_3_two_copy_repeat_insufficient_support_preserves_branch() {
     let mut graph = CdbgGraph::new(31);
     let na1 = DirUnitigId::new(graph.nodes.len() as u32, false);
     let sid_a1 = graph.arena.push_seq(&a1);
-    graph.nodes.push(UnitigNode::new(na1.id(), sid_a1, a1.len() as u32, 25.0));
+    graph
+        .nodes
+        .push(UnitigNode::new(na1.id(), sid_a1, a1.len() as u32, 25.0));
 
     let na2 = DirUnitigId::new(graph.nodes.len() as u32, false);
     let sid_a2 = graph.arena.push_seq(&a2);
-    graph.nodes.push(UnitigNode::new(na2.id(), sid_a2, a2.len() as u32, 25.0));
+    graph
+        .nodes
+        .push(UnitigNode::new(na2.id(), sid_a2, a2.len() as u32, 25.0));
 
     let nr = DirUnitigId::new(graph.nodes.len() as u32, false);
     let sid_r = graph.arena.push_seq(&r);
-    graph.nodes.push(UnitigNode::new(nr.id(), sid_r, r.len() as u32, 25.0));
+    graph
+        .nodes
+        .push(UnitigNode::new(nr.id(), sid_r, r.len() as u32, 25.0));
 
     let nb1 = DirUnitigId::new(graph.nodes.len() as u32, false);
     let sid_b1 = graph.arena.push_seq(&b1);
-    graph.nodes.push(UnitigNode::new(nb1.id(), sid_b1, b1.len() as u32, 25.0));
+    graph
+        .nodes
+        .push(UnitigNode::new(nb1.id(), sid_b1, b1.len() as u32, 25.0));
 
     let nb2 = DirUnitigId::new(graph.nodes.len() as u32, false);
     let sid_b2 = graph.arena.push_seq(&b2);
-    graph.nodes.push(UnitigNode::new(nb2.id(), sid_b2, b2.len() as u32, 25.0));
+    graph
+        .nodes
+        .push(UnitigNode::new(nb2.id(), sid_b2, b2.len() as u32, 25.0));
 
     // Connect edges
     graph.nodes[na1.id() as usize].add_edge(false, GraphEdge::new(nr, k as u8, 10));
@@ -267,12 +307,24 @@ fn test_case_3_two_copy_repeat_insufficient_support_preserves_branch() {
         min_support: 5,
         decision_threshold: 2.0,
     };
-    let stats = resolve_repeats_exspander_with_stats(&mut graph, &matrix, &InsertSizeDist::default(), params).expect("repeat resolution failed");
+    let stats = resolve_repeats_exspander_with_stats(
+        &mut graph,
+        &matrix,
+        &InsertSizeDist::default(),
+        params,
+    )
+    .expect("repeat resolution failed");
 
     // Assert that insufficient support prevents resolution: 0 joins, all 5 nodes remain active
-    assert_eq!(stats.valid_k_joins + stats.valid_k_minus_1_joins + stats.valid_other_joins, 0);
+    assert_eq!(
+        stats.valid_k_joins + stats.valid_k_minus_1_joins + stats.valid_other_joins,
+        0
+    );
     assert_eq!(graph.nodes.len(), 5, "No merged node may be created");
-    assert!(graph.nodes.iter().all(|n| !n.is_deleted), "All 5 nodes must remain intact");
+    assert!(
+        graph.nodes.iter().all(|n| !n.is_deleted),
+        "All 5 nodes must remain intact"
+    );
 }
 
 /// Case 4: Reverse/twin orientation must provide exact reciprocal support without double-counting.
@@ -288,10 +340,26 @@ fn test_case_4_twin_orientation_support_reciprocity() {
         matrix.add_link(u1.twin(), u0.twin());
     }
 
-    assert_eq!(matrix.get_support(u0, u1), 10, "Direct link support must be exactly 10");
-    assert_eq!(matrix.get_support(u1.twin(), u0.twin()), 10, "Reciprocal twin support must be exactly 10");
-    assert_eq!(matrix.get_support(u0, u1.twin()), 0, "Wrong orientation must have 0 support");
-    assert_eq!(matrix.get_support(u0.twin(), u1), 0, "Wrong orientation must have 0 support");
+    assert_eq!(
+        matrix.get_support(u0, u1),
+        10,
+        "Direct link support must be exactly 10"
+    );
+    assert_eq!(
+        matrix.get_support(u1.twin(), u0.twin()),
+        10,
+        "Reciprocal twin support must be exactly 10"
+    );
+    assert_eq!(
+        matrix.get_support(u0, u1.twin()),
+        0,
+        "Wrong orientation must have 0 support"
+    );
+    assert_eq!(
+        matrix.get_support(u0.twin(), u1),
+        0,
+        "Wrong orientation must have 0 support"
+    );
 }
 
 /// Case 5: Large coordinates (> 65,535 bp) and long unitigs must not overflow.
@@ -303,7 +371,9 @@ fn test_case_5_large_coordinates_no_overflow() {
     // Create a 80,000 bp unitig (> 65,535, overflowing u16)
     let long_seq = make_deterministic_dna(0x5555_0001, 80_000);
     let long_sid = graph.arena.push_seq(&long_seq);
-    graph.nodes.push(UnitigNode::new(0, long_sid, long_seq.len() as u32, 30.0));
+    graph
+        .nodes
+        .push(UnitigNode::new(0, long_sid, long_seq.len() as u32, 30.0));
 
     let mut bank = ReadBank::new();
 
@@ -372,27 +442,59 @@ fn test_case_6_short_c_shortcut_must_not_be_selected_f1_p1_001() {
     let c_sid = graph.arena.push_seq(&c_seq);
     let b_sid = graph.arena.push_seq(&b_seq);
 
-    graph.nodes.push(UnitigNode::new(a_id, a_sid, a_seq.len() as u32, 30.0));
-    graph.nodes.push(UnitigNode::new(r_id, r_sid, r_seq.len() as u32, 30.0));
-    graph.nodes.push(UnitigNode::new(c_id, c_sid, c_seq.len() as u32, 30.0));
-    graph.nodes.push(UnitigNode::new(b_id, b_sid, b_seq.len() as u32, 30.0));
+    graph
+        .nodes
+        .push(UnitigNode::new(a_id, a_sid, a_seq.len() as u32, 30.0));
+    graph
+        .nodes
+        .push(UnitigNode::new(r_id, r_sid, r_seq.len() as u32, 30.0));
+    graph
+        .nodes
+        .push(UnitigNode::new(c_id, c_sid, c_seq.len() as u32, 30.0));
+    graph
+        .nodes
+        .push(UnitigNode::new(b_id, b_sid, b_seq.len() as u32, 30.0));
 
     // Edges with reciprocal edges
     // A -> R
-    graph.nodes[a_id as usize].add_edge(false, GraphEdge::new(DirUnitigId::new(r_id, false), k as u8, 10));
-    graph.nodes[r_id as usize].add_edge(true, GraphEdge::new(DirUnitigId::new(a_id, true), k as u8, 10));
+    graph.nodes[a_id as usize].add_edge(
+        false,
+        GraphEdge::new(DirUnitigId::new(r_id, false), k as u8, 10),
+    );
+    graph.nodes[r_id as usize].add_edge(
+        true,
+        GraphEdge::new(DirUnitigId::new(a_id, true), k as u8, 10),
+    );
 
     // R -> B (erroneous shortcut)
-    graph.nodes[r_id as usize].add_edge(false, GraphEdge::new(DirUnitigId::new(b_id, false), k as u8, 10));
-    graph.nodes[b_id as usize].add_edge(true, GraphEdge::new(DirUnitigId::new(r_id, true), k as u8, 10));
+    graph.nodes[r_id as usize].add_edge(
+        false,
+        GraphEdge::new(DirUnitigId::new(b_id, false), k as u8, 10),
+    );
+    graph.nodes[b_id as usize].add_edge(
+        true,
+        GraphEdge::new(DirUnitigId::new(r_id, true), k as u8, 10),
+    );
 
     // R -> C (true path step 1)
-    graph.nodes[r_id as usize].add_edge(false, GraphEdge::new(DirUnitigId::new(c_id, false), k as u8, 10));
-    graph.nodes[c_id as usize].add_edge(true, GraphEdge::new(DirUnitigId::new(r_id, true), k as u8, 10));
+    graph.nodes[r_id as usize].add_edge(
+        false,
+        GraphEdge::new(DirUnitigId::new(c_id, false), k as u8, 10),
+    );
+    graph.nodes[c_id as usize].add_edge(
+        true,
+        GraphEdge::new(DirUnitigId::new(r_id, true), k as u8, 10),
+    );
 
     // C -> B (true path step 2)
-    graph.nodes[c_id as usize].add_edge(false, GraphEdge::new(DirUnitigId::new(b_id, false), k as u8, 10));
-    graph.nodes[b_id as usize].add_edge(true, GraphEdge::new(DirUnitigId::new(c_id, true), k as u8, 10));
+    graph.nodes[c_id as usize].add_edge(
+        false,
+        GraphEdge::new(DirUnitigId::new(b_id, false), k as u8, 10),
+    );
+    graph.nodes[b_id as usize].add_edge(
+        true,
+        GraphEdge::new(DirUnitigId::new(c_id, true), k as u8, 10),
+    );
 
     // True genome sequence: A -> R -> C -> B (len 500 + 69 + 69 + 469 = 1107 bp)
     let mut true_genome = Vec::new();
@@ -427,11 +529,15 @@ fn test_case_6_short_c_shortcut_must_not_be_selected_f1_p1_001() {
         min_support: 5,
         decision_threshold: 2.0,
     };
-    resolve_repeats_exspander_with_stats(&mut graph, &matrix, &dist, params).expect("repeat resolution failed");
+    resolve_repeats_exspander_with_stats(&mut graph, &matrix, &dist, params)
+        .expect("repeat resolution failed");
 
     // REGRESSION GATE ASSERTION:
     // 1. Erroneous shortcut A -> R -> B (len 1038 bp) must NOT be committed!
-    let shortcut_node = graph.nodes.iter().find(|n| !n.is_deleted && n.id != 0 && n.seq_len == 1038);
+    let shortcut_node = graph
+        .nodes
+        .iter()
+        .find(|n| !n.is_deleted && n.id != 0 && n.seq_len == 1038);
     assert!(
         shortcut_node.is_none(),
         "REGRESSION FAILURE (F1-P1-001): exSPAnder falsely committed shortcut A->R->B (len 1038 bp) \
@@ -439,7 +545,10 @@ fn test_case_6_short_c_shortcut_must_not_be_selected_f1_p1_001() {
     );
 
     // 2. The authentic path A -> R -> C -> B (len 1107 bp) must be assembled!
-    let true_node = graph.nodes.iter().find(|n| !n.is_deleted && n.id != 0 && n.seq_len == 1107);
+    let true_node = graph
+        .nodes
+        .iter()
+        .find(|n| !n.is_deleted && n.id != 0 && n.seq_len == 1107);
     assert!(
         true_node.is_some(),
         "Production exSPAnder must assemble true path A->R->C->B (len 1107 bp) when supported by 25 read pairs!"
@@ -505,7 +614,10 @@ fn test_case_7_depth_limit_must_not_commit_shortcut_f3_p1_001() {
     let junctions = [&k_ar, &k_join, &k_12, &k_23, &k_34];
     for i in 0..junctions.len() {
         for j in (i + 1)..junctions.len() {
-            assert_ne!(junctions[i], junctions[j], "junction k-mers must be distinct");
+            assert_ne!(
+                junctions[i], junctions[j],
+                "junction k-mers must be distinct"
+            );
         }
     }
 
@@ -544,7 +656,10 @@ fn test_case_7_depth_limit_must_not_commit_shortcut_f3_p1_001() {
     let c3_id = push_node(&mut graph, &c3_seq);
     let c4_id = push_node(&mut graph, &c4_seq);
     let b_id = push_node(&mut graph, &b_seq);
-    assert_eq!((a_id, r_id, c1_id, c2_id, c3_id, c4_id, b_id), (1, 2, 3, 4, 5, 6, 7));
+    assert_eq!(
+        (a_id, r_id, c1_id, c2_id, c3_id, c4_id, b_id),
+        (1, 2, 3, 4, 5, 6, 7)
+    );
 
     let overlap = k as u8;
     add_reciprocal(&mut graph, a_id, r_id, overlap);
@@ -565,8 +680,16 @@ fn test_case_7_depth_limit_must_not_commit_shortcut_f3_p1_001() {
     true_genome.extend_from_slice(&b_seq[k..]);
 
     let b_origin = true_genome.len() - b_seq.len();
-    assert_eq!(&true_genome[b_origin..], b_seq.as_slice(), "B must occupy a known genome interval");
-    assert_eq!(b_origin - a_seq.len(), 314, "true A-exit to B-entry separation");
+    assert_eq!(
+        &true_genome[b_origin..],
+        b_seq.as_slice(),
+        "B must occupy a known genome interval"
+    );
+    assert_eq!(
+        b_origin - a_seq.len(),
+        314,
+        "true A-exit to B-entry separation"
+    );
     assert_eq!(r_seq.len() - 2 * k, 38, "shortcut separation across R");
     let shortcut_len = a_seq.len() + (r_seq.len() - k) + (b_seq.len() - k);
     assert_eq!(shortcut_len, 1039);
@@ -575,8 +698,14 @@ fn test_case_7_depth_limit_must_not_commit_shortcut_f3_p1_001() {
     let r1_start = a_seq.len() - 200;
     let r2_end = b_origin + 186;
     assert_eq!(r2_end - r1_start, 700, "true fragment span");
-    assert!(r1_start + 150 <= a_seq.len() - k, "R1 must stay inside A's unique prefix");
-    assert!(r2_end - 150 >= b_origin + k, "R2 must stay inside B's unique suffix");
+    assert!(
+        r1_start + 150 <= a_seq.len() - k,
+        "R1 must stay inside A's unique prefix"
+    );
+    assert!(
+        r2_end - 150 >= b_origin + k,
+        "R2 must stay inside B's unique suffix"
+    );
     assert!(r2_end <= true_genome.len());
 
     let mut bank = ReadBank::new();
@@ -675,7 +804,8 @@ fn test_case_7_depth_limit_must_not_commit_shortcut_f3_p1_001() {
         min_support: 5,
         decision_threshold: 2.0,
     };
-    resolve_repeats_exspander_with_stats(&mut graph, &matrix, &dist, params).expect("repeat resolution failed");
+    resolve_repeats_exspander_with_stats(&mut graph, &matrix, &dist, params)
+        .expect("repeat resolution failed");
 
     let shortcut_committed = graph
         .nodes

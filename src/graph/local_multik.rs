@@ -397,7 +397,9 @@ mod tests {
         // branching at k=31: upgrade_multik early-stopped with
         // NO_BRANCHING_REGIONS and every assertion passed vacuously. This
         // test fails if upgrade_multik early-stops, drops either repeat
-        // copy, or loses the plasmid.
+        // copy, loses the plasmid, or scrambles the flank pairing
+        // (L1-rep65-R1 / L2-rep65-R2 must be resolved as paired traversals
+        // of the repeat, not as presence of four independent markers).
 
         let alphabet = [b'A', b'C', b'G', b'T'];
         let gen_seq = |seed: u64, len: usize| -> Vec<u8> {
@@ -521,13 +523,21 @@ mod tests {
         let node = chrom_node.unwrap();
         let seq = graph.get_unitig_seq(node.id);
         let seq_rc = revcomp(&seq);
+        let mid_marker = |flank: &[u8]| -> Vec<u8> {
+            let mid = flank.len() / 2;
+            flank[mid - 40..mid + 40].to_vec()
+        };
+        let (l1m, r1m, l2m, r2m) = (
+            mid_marker(&l1),
+            mid_marker(&r1),
+            mid_marker(&l2),
+            mid_marker(&r2),
+        );
         let contains = |marker: &[u8]| -> bool {
             seq.windows(marker.len()).any(|w| w == marker)
                 || seq_rc.windows(marker.len()).any(|w| w == marker)
         };
-        for (name, flank) in [("L1", &l1), ("R1", &r1), ("L2", &l2), ("R2", &r2)] {
-            let mid = flank.len() / 2;
-            let marker = &flank[mid - 40..mid + 40];
+        for (name, marker) in [("L1", &l1m), ("R1", &r1m), ("L2", &l2m), ("R2", &r2m)] {
             assert!(
                 contains(marker),
                 "{name} flank missing from resolved contig"
@@ -546,6 +556,69 @@ mod tests {
             "both rep65 copies must be present in the resolved contig (fwd={}, rc={})",
             rep_copies,
             rep_copies_rc
+        );
+
+        // (c) Flank PAIRING (Repair 2, M1A-REV M1A-06): the four markers
+        //     above prove only PRESENCE, and the rep65 count above proves
+        //     only copy number — a scrambled resolution (chimeric contigs
+        //     such as L1-rep65-L2 and R1-rep65-R2) would still pass both.
+        //     L1 must be paired with R1 across one rep65 copy and L2 with
+        //     R2 across the other, in chromosome order.
+        let forward_orient = seq.windows(l1m.len()).any(|w| w == l1m.as_slice());
+        let orient: &[u8] = if forward_orient { &seq } else { &seq_rc };
+        let find_marker = |needle: &[u8]| -> Option<usize> {
+            orient.windows(needle.len()).position(|w| w == needle)
+        };
+        let find_all = |needle: &[u8]| -> Vec<usize> {
+            orient
+                .windows(needle.len())
+                .enumerate()
+                .filter(|(_, w)| *w == needle)
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let rep_pos = find_all(&rep65);
+        assert_eq!(
+            rep_pos.len(),
+            2,
+            "resolved contig must carry exactly 2 rep65 copies in the \
+             L1→R2 orientation (found {})",
+            rep_pos.len()
+        );
+        let (l1p, r1p) = (
+            find_marker(&l1m).expect("L1 marker in oriented contig"),
+            find_marker(&r1m).expect("R1 marker in oriented contig"),
+        );
+        let (l2p, r2p) = (
+            find_marker(&l2m).expect("L2 marker in oriented contig"),
+            find_marker(&r2m).expect("R2 marker in oriented contig"),
+        );
+        assert!(
+            l1p < r1p && r1p < l2p && l2p < r2p,
+            "flanks must appear in chromosome order L1 < R1 < L2 < R2 \
+             (found L1@{} R1@{} L2@{} R2@{})",
+            l1p,
+            r1p,
+            l2p,
+            r2p
+        );
+        assert!(
+            l1p + l1m.len() <= rep_pos[0] && rep_pos[0] + rep65.len() <= r1p,
+            "L1 must pair with R1 across the FIRST rep65 copy \
+             (L1 marker ends @{}, rep65 spans {}..{}, R1 marker starts @{})",
+            l1p + l1m.len(),
+            rep_pos[0],
+            rep_pos[0] + rep65.len(),
+            r1p
+        );
+        assert!(
+            l2p + l2m.len() <= rep_pos[1] && rep_pos[1] + rep65.len() <= r2p,
+            "L2 must pair with R2 across the SECOND rep65 copy \
+             (L2 marker ends @{}, rep65 spans {}..{}, R2 marker starts @{})",
+            l2p + l2m.len(),
+            rep_pos[1],
+            rep_pos[1] + rep65.len(),
+            r2p
         );
 
         // 4. The 5 kb plasmid is preserved intact with circular=true.

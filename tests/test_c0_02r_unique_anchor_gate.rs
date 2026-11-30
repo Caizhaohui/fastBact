@@ -77,10 +77,8 @@ fn add_node(graph: &mut CdbgGraph, seq: &[u8]) -> DirUnitigId {
 
 fn add_edge(graph: &mut CdbgGraph, from: DirUnitigId, to: DirUnitigId, overlap: u8) {
     graph.nodes[from.id() as usize].add_edge(from.is_rc(), GraphEdge::new(to, overlap, 10));
-    graph.nodes[to.id() as usize].add_edge(
-        to.twin().is_rc(),
-        GraphEdge::new(from.twin(), overlap, 10),
-    );
+    graph.nodes[to.id() as usize]
+        .add_edge(to.twin().is_rc(), GraphEdge::new(from.twin(), overlap, 10));
 }
 
 fn add_rows(
@@ -815,13 +813,8 @@ fn collapsed_long_node_must_not_reset_anchor_and_false_accept() {
         "pooled L evidence should favor W by the configured decision threshold"
     );
 
-    let stats = resolve_repeats_exspander_with_stats(
-        &mut fx.graph,
-        &fx.matrix,
-        &dist,
-        params,
-    )
-    .expect("repeat resolution failed");
+    let stats = resolve_repeats_exspander_with_stats(&mut fx.graph, &fx.matrix, &dist, params)
+        .expect("repeat resolution failed");
 
     let seqs = active_sequences(&fx.graph);
     let chimera_sa_w = seqs
@@ -889,14 +882,8 @@ fn collapsed_long_node_must_not_reset_anchor_and_false_accept() {
         w_score.1 / t_score.1,
         params.decision_threshold
     );
-    eprintln!(
-        "[AUD01_DIAG] pe_L_to_W {}",
-        pe_summary(fx.w_id)
-    );
-    eprintln!(
-        "[AUD01_DIAG] pe_L_to_T {}",
-        pe_summary(fx.t_id)
-    );
+    eprintln!("[AUD01_DIAG] pe_L_to_W {}", pe_summary(fx.w_id));
+    eprintln!("[AUD01_DIAG] pe_L_to_T {}", pe_summary(fx.t_id));
     eprintln!("[AUD01_DIAG] candidate_trace=CANDIDATE_TRACE_UNAVAILABLE");
     for (index, seq) in seqs.iter().enumerate() {
         eprintln!(
@@ -951,7 +938,8 @@ fn unique_short_chain_beyond_horizon_conservatively_withheld() {
     for i in 0..fx.short_bodies.len() {
         for j in (i + 1)..fx.short_bodies.len() {
             assert_ne!(
-                fx.short_bodies[i], fx.short_bodies[j],
+                fx.short_bodies[i],
+                fx.short_bodies[j],
                 "short chain bodies C{} and C{} must be unique for this oracle",
                 i + 1,
                 j + 1
@@ -1231,17 +1219,29 @@ fn f23_opus_f4_shared_short_predecessor_bypass() {
     let w = add_node(&mut graph, &w_seq);
 
     for (from, to) in [
-        (sa, c1), (c1, c2), (c2, c3), (c3, x),
+        (sa, c1),
+        (c1, c2),
+        (c2, c3),
+        (c3, x),
         (sb, x),
         (x, l),
         (l, f),
-        (f, t), (f, w),
+        (f, t),
+        (f, w),
     ] {
         add_edge(&mut graph, from, to, 30);
     }
 
-    assert_eq!(graph.nodes[x.id() as usize].edges(x.twin().is_rc()).len(), 2, "X must have in-degree 2");
-    assert_eq!(graph.nodes[l.id() as usize].edges(l.twin().is_rc()).len(), 1, "L has immediate in-degree 1");
+    assert_eq!(
+        graph.nodes[x.id() as usize].edges(x.twin().is_rc()).len(),
+        2,
+        "X must have in-degree 2"
+    );
+    assert_eq!(
+        graph.nodes[l.id() as usize].edges(l.twin().is_rc()).len(),
+        1,
+        "L has immediate in-degree 1"
+    );
 
     let mut matrix = PairLinkMatrix::new();
     f23_add_pair_rows(&mut matrix, l, w, 0..16, 120, 120, 100);
@@ -1264,7 +1264,10 @@ fn f23_opus_f4_shared_short_predecessor_bypass() {
         !f23_same_contig(&seqs, sa_tail, w_tail) && !f23_same_contig(&seqs, sa_tail, t_tail),
         "short predecessor X must propagate shared context to L; fork must withhold"
     );
-    assert!(stats.withheld_no_unique_anchor >= 1, "fork must be withheld");
+    assert!(
+        stats.withheld_no_unique_anchor >= 1,
+        "fork must be withheld"
+    );
 }
 
 /// F5: Legal resolution through a short repeat (Positive Control).
@@ -1295,9 +1298,7 @@ fn f23_opus_f5_legal_resolution_through_short_repeat() {
     let t = add_node(&mut graph, &t_seq);
     let w = add_node(&mut graph, &w_seq);
 
-    for (from, to) in [
-        (sa, c1), (c1, l), (sb, l), (l, f), (f, t), (f, w),
-    ] {
+    for (from, to) in [(sa, c1), (c1, l), (sb, l), (l, f), (f, t), (f, w)] {
         add_edge(&mut graph, from, to, 30);
     }
 
@@ -1404,9 +1405,7 @@ fn f23_opus_f6b_snp_bubble_continuity() {
     let t = add_node(&mut graph, &t_seq);
     let w = add_node(&mut graph, &w_seq);
 
-    for (from, to) in [
-        (s, b1), (s, b2), (b1, l), (b2, l), (l, f), (f, t), (f, w),
-    ] {
+    for (from, to) in [(s, b1), (s, b2), (b1, l), (b2, l), (l, f), (f, t), (f, w)] {
         add_edge(&mut graph, from, to, 30);
     }
 
@@ -1440,11 +1439,17 @@ fn f23_opus_f6b_snp_bubble_continuity() {
 fn f23_opus_f7_case_b_boundary_distances() {
     let gap_admit_exact = (263 - 30) + (263 - 30) + (264 - 30);
     assert_eq!(gap_admit_exact, 700);
-    assert!(gap_admit_exact <= 700, "gap 700 <= 700 must be admitted under Case B");
+    assert!(
+        gap_admit_exact <= 700,
+        "gap 700 <= 700 must be admitted under Case B"
+    );
 
     let gap_withhold = (263 - 30) + (264 - 30) + (264 - 30);
     assert_eq!(gap_withhold, 701);
-    assert!(gap_withhold > 700, "gap 701 > 700 must be withheld under Case B");
+    assert!(
+        gap_withhold > 700,
+        "gap 701 > 700 must be withheld under Case B"
+    );
 }
 
 /// F8: Reverse-complement mirror of F4.
@@ -1475,11 +1480,15 @@ fn f23_opus_f8_reverse_mirror_f4() {
     let w = f23_add_bio_node(&mut graph, &w_seq, true);
 
     for (from, to) in [
-        (sa, c1), (c1, c2), (c2, c3), (c3, x),
+        (sa, c1),
+        (c1, c2),
+        (c2, c3),
+        (c3, x),
         (sb, x),
         (x, l),
         (l, f),
-        (f, t), (f, w),
+        (f, t),
+        (f, w),
     ] {
         add_edge(&mut graph, from, to, 30);
     }
@@ -1534,10 +1543,14 @@ fn f23_opus_f9a_merge_remap_retains_convergence() {
     let w = add_node(&mut graph, &w_seq);
 
     for (from, to) in [
-        (sa, c1), (c1, c2), (c2, c3), (c3, l),
+        (sa, c1),
+        (c1, c2),
+        (c2, c3),
+        (c3, l),
         (sb_m, l),
         (l, f),
-        (f, t), (f, w),
+        (f, t),
+        (f, w),
     ] {
         add_edge(&mut graph, from, to, 30);
     }
@@ -1601,11 +1614,16 @@ fn f23_opus_f9b_qualified_cycle_reentry_withholds() {
     let w = add_node(&mut graph, &w_seq);
 
     for (from, to) in [
-        (sa, c1), (c1, c2), (c2, c3), (c3, l),
+        (sa, c1),
+        (c1, c2),
+        (c2, c3),
+        (c3, l),
         (sb, l),
-        (l, r), (r, l), // Cycle: L -> R -> L
+        (l, r),
+        (r, l), // Cycle: L -> R -> L
         (l, f),
-        (f, t), (f, w),
+        (f, t),
+        (f, w),
     ] {
         add_edge(&mut graph, from, to, 30);
     }
@@ -1631,7 +1649,16 @@ fn f23_opus_f9b_qualified_cycle_reentry_withholds() {
         !f23_same_contig(&seqs, sa_tail, w_tail) && !f23_same_contig(&seqs, sa_tail, t_tail),
         "multi-context cycle re-entry must not restore attribution or commit chimera S_A..W"
     );
-    assert!(!graph.nodes[sa.id() as usize].is_deleted, "S_A must remain unconsumed");
-    assert!(!graph.nodes[sb.id() as usize].is_deleted, "S_B must remain unconsumed");
-    assert!(stats.withheld_no_unique_anchor >= 1, "targeted fork must be withheld");
+    assert!(
+        !graph.nodes[sa.id() as usize].is_deleted,
+        "S_A must remain unconsumed"
+    );
+    assert!(
+        !graph.nodes[sb.id() as usize].is_deleted,
+        "S_B must remain unconsumed"
+    );
+    assert!(
+        stats.withheld_no_unique_anchor >= 1,
+        "targeted fork must be withheld"
+    );
 }

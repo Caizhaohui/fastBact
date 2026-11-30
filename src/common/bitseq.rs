@@ -143,9 +143,9 @@ pub fn rev_comp_word(word: u64, num_bases: usize) -> u64 {
 /// Sequences are addressed by 0-based handle index `u32`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BitSeqArena {
-    pub data: Vec<u64>,       // 32 bases per u64 word
-    pub offsets: Vec<u64>,    // Base start index in `data`
-    pub lengths: Vec<u32>,    // Sequence length in bp
+    pub data: Vec<u64>,    // 32 bases per u64 word
+    pub offsets: Vec<u64>, // Base start index in `data`
+    pub lengths: Vec<u32>, // Sequence length in bp
 }
 
 impl BitSeqArena {
@@ -301,7 +301,13 @@ impl BitSeqArena {
     /// Reconstructs a subslice of sequence `id` as uppercase ASCII `Vec<u8>`.
     pub fn extract_subseq_ascii(&self, id: u32, start: usize, len: usize) -> Vec<u8> {
         let seq_len = self.lengths[id as usize] as usize;
-        assert!(start + len <= seq_len, "Subsequence out of range: start={}, len={}, seq_len={}", start, len, seq_len);
+        assert!(
+            start + len <= seq_len,
+            "Subsequence out of range: start={}, len={}, seq_len={}",
+            start,
+            len,
+            seq_len
+        );
         let mut buf = Vec::with_capacity(len);
         let start_pos = self.offsets[id as usize] + start as u64;
 
@@ -334,7 +340,14 @@ impl BitSeqArena {
 
     /// Computes the Hamming distance (number of mismatches) between two sequence slices
     /// in the arena, up to length `len`.
-    pub fn mismatch_count(&self, id1: u32, start1: usize, id2: u32, start2: usize, len: usize) -> usize {
+    pub fn mismatch_count(
+        &self,
+        id1: u32,
+        start1: usize,
+        id2: u32,
+        start2: usize,
+        len: usize,
+    ) -> usize {
         let mut mismatches = 0;
         for i in 0..len {
             if self.get_base(id1, start1 + i) != self.get_base(id2, start2 + i) {
@@ -348,9 +361,9 @@ impl BitSeqArena {
 /// Packed Read Pool separating merged single-end long reads from unmerged paired-end reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadBank {
-    pub merged_reads: BitSeqArena,   // Overlapping PE reads merged into 180-280bp reads
-    pub pe_forward: BitSeqArena,     // Unmerged R1 reads
-    pub pe_reverse: BitSeqArena,     // Unmerged R2 reads
+    pub merged_reads: BitSeqArena, // Overlapping PE reads merged into 180-280bp reads
+    pub pe_forward: BitSeqArena,   // Unmerged R1 reads
+    pub pe_reverse: BitSeqArena,   // Unmerged R2 reads
 }
 
 impl ReadBank {
@@ -371,7 +384,9 @@ impl ReadBank {
     }
 
     pub fn total_bases(&self) -> usize {
-        self.merged_reads.total_bases() + self.pe_forward.total_bases() + self.pe_reverse.total_bases()
+        self.merged_reads.total_bases()
+            + self.pe_forward.total_bases()
+            + self.pe_reverse.total_bases()
     }
 
     /// Iterates over all reads of length >= k without allocating a new Vec per read.
@@ -479,7 +494,9 @@ mod tests {
         let mut rng_state: u64 = 0x123456789ABCDEF;
 
         let mut next_rand = || {
-            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng_state = rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             rng_state
         };
 

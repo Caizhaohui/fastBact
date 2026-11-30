@@ -3536,8 +3536,7 @@ fn test_t37_beta_distance_boundary() {
 
         let d_deleted = graph.nodes[d_id.id() as usize].is_deleted;
         assert_eq!(
-            d_deleted,
-            should_commit_decoy,
+            d_deleted, should_commit_decoy,
             "At p_len={p_len}, decoy commit status was {d_deleted}, expected {should_commit_decoy}"
         );
     }

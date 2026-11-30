@@ -83,7 +83,9 @@ fn simulate_v010_estimator<P: AsRef<Path>>(r1_path: P, r2_path: P) -> (u64, f64)
     }
 
     // v0.1.0 extrapolation via R1 file size / 75
-    let file_bytes = std::fs::metadata(r1_path.as_ref()).map(|m| m.len()).unwrap_or(sampled_bases);
+    let file_bytes = std::fs::metadata(r1_path.as_ref())
+        .map(|m| m.len())
+        .unwrap_or(sampled_bases);
     let approx_bytes_per_pair = 75u64;
     let total_pairs_est = (file_bytes / approx_bytes_per_pair).max(pair_count as u64);
     let sample_ratio = (total_pairs_est as f64) / (pair_count as f64);
@@ -197,7 +199,18 @@ fn main() {
 
     println!(
         "{:<12} {:>10} {:>10} {:>9} {:>10} {:>9} {:>6} {:>8} {:>8} {:>9} {:>8} {:<18}",
-        "Dataset", "True G", "v0.1.0 G", "v0.1 Err", "C1b2 G", "C1b2 Err", "TrueCov", "v0.1 Cov", "C1b2 Cov", "Cov Err", "SampleD", "Confidence"
+        "Dataset",
+        "True G",
+        "v0.1.0 G",
+        "v0.1 Err",
+        "C1b2 G",
+        "C1b2 Err",
+        "TrueCov",
+        "v0.1 Cov",
+        "C1b2 Cov",
+        "Cov Err",
+        "SampleD",
+        "Confidence"
     );
     println!("{}", "-".repeat(128));
 
@@ -206,11 +219,13 @@ fn main() {
     for d in &datasets {
         // 1. Simulate v0.1.0 estimator
         let (v010_g, v010_cov) = simulate_v010_estimator(d.r1, d.r2);
-        let v010_err_pct = (v010_g as f64 - d.true_genome_bp as f64) / (d.true_genome_bp as f64) * 100.0;
+        let v010_err_pct =
+            (v010_g as f64 - d.true_genome_bp as f64) / (d.true_genome_bp as f64) * 100.0;
 
         // 2. Run C1b-2 estimator
         let c1b2 = estimate_genome(d.r1, d.r2, 250_000, 0.0).unwrap();
-        let c1b2_err_pct = (c1b2.genome_size as f64 - d.true_genome_bp as f64) / (d.true_genome_bp as f64) * 100.0;
+        let c1b2_err_pct =
+            (c1b2.genome_size as f64 - d.true_genome_bp as f64) / (d.true_genome_bp as f64) * 100.0;
         let c1b2_cov_err_pct = (c1b2.estimated_cov - d.true_cov) / d.true_cov * 100.0;
 
         // Verify criteria

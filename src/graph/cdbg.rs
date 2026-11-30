@@ -63,9 +63,9 @@ impl GraphEdge {
 #[derive(Clone, Debug)]
 pub struct UnitigNode {
     pub id: u32,
-    pub seq_id: u32,     // Sequence ID inside graph's BitSeqArena
-    pub seq_len: u32,    // Length in bases (>= k)
-    pub kmer_cov: f32,   // Mean k-mer coverage depth
+    pub seq_id: u32,                         // Sequence ID inside graph's BitSeqArena
+    pub seq_len: u32,                        // Length in bases (>= k)
+    pub kmer_cov: f32,                       // Mean k-mer coverage depth
     pub edges_fwd: SmallVec<[GraphEdge; 4]>, // Outgoing from 3' end of forward strand
     pub edges_rev: SmallVec<[GraphEdge; 4]>, // Outgoing from 3' end of reverse strand
     pub is_deleted: bool,
@@ -106,7 +106,9 @@ impl UnitigNode {
 
     #[inline(always)]
     pub fn find_edge(&self, is_rc: bool, target: DirUnitigId, overlap_k: u8) -> Option<&GraphEdge> {
-        self.edges(is_rc).iter().find(|e| e.target == target && e.overlap_k == overlap_k)
+        self.edges(is_rc)
+            .iter()
+            .find(|e| e.target == target && e.overlap_k == overlap_k)
     }
 
     #[inline(always)]
@@ -173,7 +175,11 @@ impl CdbgGraph {
     }
 
     pub fn total_active_bases(&self) -> usize {
-        self.nodes.iter().filter(|n| !n.is_deleted).map(|n| n.seq_len as usize).sum()
+        self.nodes
+            .iter()
+            .filter(|n| !n.is_deleted)
+            .map(|n| n.seq_len as usize)
+            .sum()
     }
 
     /// Retrieves unitig sequence as ASCII bytes in forward orientation.

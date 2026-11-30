@@ -483,7 +483,9 @@ impl ProvenanceTable {
             if !has_external_in {
                 // Root component: if any node in SCC has length >= 500 bp, it defines its own unique Single lineage.
                 // If all nodes are short without external entry, it has no witness -> Unknown (0).
-                let long_node = scc_nodes[su].iter().find(|&&v| graph.nodes[(v as usize) >> 1].seq_len >= 500);
+                let long_node = scc_nodes[su]
+                    .iter()
+                    .find(|&&v| graph.nodes[(v as usize) >> 1].seq_len >= 500);
                 if let Some(&root_v) = long_node {
                     acc = LineageAcc::One(root_v);
                 } else {
@@ -628,7 +630,8 @@ impl ProvenanceTable {
                         for &v in &scc_nodes[su] {
                             best_fwd[v as usize] = min_d;
                             bci_downstream[v as usize] = true;
-                            entry_shadow_reach[v as usize] = entry_shadow_reach[v as usize].max(reach);
+                            entry_shadow_reach[v as usize] =
+                                entry_shadow_reach[v as usize].max(reach);
                         }
                     }
                     min_d
@@ -767,11 +770,7 @@ fn anchor_reset_eligible(
 /// shadows (!bci_downstream) or has its exit physically isolated from all upstream
 /// confluences (exit_isolated, R-I).
 #[inline]
-fn seed_anchor_eligible(
-    graph: &CdbgGraph,
-    prov: &ProvenanceTable,
-    node: DirUnitigId,
-) -> bool {
+fn seed_anchor_eligible(graph: &CdbgGraph, prov: &ProvenanceTable, node: DirUnitigId) -> bool {
     let m = prov.meta(node.id());
     graph.nodes[node.id() as usize].seq_len >= 500
         && m.external_context_count(node.is_rc()) == 1
@@ -986,12 +985,12 @@ pub fn score_candidate_path_prov(
         return (0, 0.0);
     }
     let u1_len = graph.nodes[u1.id() as usize].seq_len;
-    let boundary = m
-        .provenance_boundary
-        .map(|b| u1_len.saturating_sub(b));
+    let boundary = m.provenance_boundary.map(|b| u1_len.saturating_sub(b));
     let reach = m.entry_shadow_reach(u1.is_rc());
     match matrix.get_evidence(u1, u2) {
-        Some(evidences) => score_evidence_rows(evidences, dist, path_separation, boundary, u1_len, reach),
+        Some(evidences) => {
+            score_evidence_rows(evidences, dist, path_separation, boundary, u1_len, reach)
+        }
         None => (0, 0.0),
     }
 }
@@ -1640,9 +1639,7 @@ fn candidate_pair_weights(
         return SmallVec::new();
     }
     let anc_len = graph.nodes[evidence_anchor.id() as usize].seq_len;
-    let pooled_suffix_exit = m
-        .provenance_boundary
-        .map(|b| anc_len.saturating_sub(b));
+    let pooled_suffix_exit = m.provenance_boundary.map(|b| anc_len.saturating_sub(b));
     let reach = m.entry_shadow_reach(evidence_anchor.is_rc());
     let mut acc: SmallVec<[(u32, f64); 8]> = SmallVec::new();
     let mut absorb = |rows: SmallVec<[(u32, f64); 8]>| {
@@ -1707,11 +1704,16 @@ fn differential_rivals_agree(
     min_support: u32,
     decision_threshold: f64,
 ) -> bool {
-    let best_pairs = candidate_pair_weights(
-        matrix, graph, prov, dist, evidence_anchor, sep_offset, best,
-    );
+    let best_pairs =
+        candidate_pair_weights(matrix, graph, prov, dist, evidence_anchor, sep_offset, best);
     let second_pairs = candidate_pair_weights(
-        matrix, graph, prov, dist, evidence_anchor, sep_offset, second,
+        matrix,
+        graph,
+        prov,
+        dist,
+        evidence_anchor,
+        sep_offset,
+        second,
     );
     let rival_weight = |pairs: &SmallVec<[(u32, f64); 8]>, pid: u32| {
         pairs
@@ -2058,14 +2060,26 @@ fn extend_one_direction(
                 // for like.
                 for cand in &mut candidate_paths {
                     let pairs = candidate_pair_weights(
-                        matrix, graph, prov, dist, evidence_anchor, sep_offset, cand,
+                        matrix,
+                        graph,
+                        prov,
+                        dist,
+                        evidence_anchor,
+                        sep_offset,
+                        cand,
                     );
                     cand.support_count = pairs.len() as u32;
                     cand.total_weight = pairs.iter().map(|&(_, w)| w).sum();
                 }
                 for shadow in &mut shadow_paths {
                     let pairs = candidate_pair_weights(
-                        matrix, graph, prov, dist, evidence_anchor, sep_offset, shadow,
+                        matrix,
+                        graph,
+                        prov,
+                        dist,
+                        evidence_anchor,
+                        sep_offset,
+                        shadow,
                     );
                     shadow.support_count = pairs.len() as u32;
                     shadow.total_weight = pairs.iter().map(|&(_, w)| w).sum();
@@ -2099,8 +2113,12 @@ fn extend_one_direction(
                     // only the single-candidate quality bar applies (average
                     // weight >= 0.05, Z <= 2.45, rejects tail outliers).
                     (best.total_weight / best.support_count as f64) >= 0.05
-                } else if prov.meta(evidence_anchor.id()).bci_downstream(evidence_anchor.is_rc())
-                    && divergent_rivals.iter().any(|r| r.support_count >= params.min_support)
+                } else if prov
+                    .meta(evidence_anchor.id())
+                    .bci_downstream(evidence_anchor.is_rc())
+                    && divergent_rivals
+                        .iter()
+                        .any(|r| r.support_count >= params.min_support)
                 {
                     // F24 Invariant F24-I04 & N01: An evidence anchor carrying an upstream
                     // confluence shadow (bci_downstream) cannot decide between divergent rivals
@@ -2325,14 +2343,27 @@ fn extend_one_direction(
         // in-window pairs. Shadows get the same recomputation so
         // `shadow_blocks_decision` compares like for like.
         for cand in &mut candidate_paths {
-            let pairs =
-                candidate_pair_weights(matrix, graph, prov, dist, evidence_anchor, sep_offset, cand);
+            let pairs = candidate_pair_weights(
+                matrix,
+                graph,
+                prov,
+                dist,
+                evidence_anchor,
+                sep_offset,
+                cand,
+            );
             cand.support_count = pairs.len() as u32;
             cand.total_weight = pairs.iter().map(|&(_, w)| w).sum();
         }
         for shadow in &mut shadow_paths {
             let pairs = candidate_pair_weights(
-                matrix, graph, prov, dist, evidence_anchor, sep_offset, shadow,
+                matrix,
+                graph,
+                prov,
+                dist,
+                evidence_anchor,
+                sep_offset,
+                shadow,
             );
             shadow.support_count = pairs.len() as u32;
             shadow.total_weight = pairs.iter().map(|&(_, w)| w).sum();
@@ -2365,8 +2396,12 @@ fn extend_one_direction(
             // the single-candidate quality bar applies (average weight
             // >= 0.05, Z <= 2.45, rejects tail outliers).
             (best.total_weight / best.support_count as f64) >= 0.05
-        } else if prov.meta(evidence_anchor.id()).bci_downstream(evidence_anchor.is_rc())
-            && divergent_rivals.iter().any(|r| r.support_count >= params.min_support)
+        } else if prov
+            .meta(evidence_anchor.id())
+            .bci_downstream(evidence_anchor.is_rc())
+            && divergent_rivals
+                .iter()
+                .any(|r| r.support_count >= params.min_support)
         {
             // F24 Invariant F24-I04 & N01: An evidence anchor carrying an upstream
             // confluence shadow (bci_downstream) cannot decide between divergent rivals
@@ -2685,7 +2720,16 @@ fn composite_provenance(
     for (idx, step) in full_path.iter().enumerate() {
         let node = &graph.nodes[step.dir.id() as usize];
         let m = prov.meta(step.dir.id());
-        let (fwd_cnt, rev_cnt, bci_fwd, bci_rev, bci_downstream_fwd, bci_downstream_rev, exit_iso_fwd, exit_iso_rev) = if step.dir.is_rc() {
+        let (
+            fwd_cnt,
+            rev_cnt,
+            bci_fwd,
+            bci_rev,
+            bci_downstream_fwd,
+            bci_downstream_rev,
+            exit_iso_fwd,
+            exit_iso_rev,
+        ) = if step.dir.is_rc() {
             (
                 m.external_context_count_rev,
                 m.external_context_count_fwd,
