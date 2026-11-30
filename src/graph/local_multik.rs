@@ -4,7 +4,9 @@ use crate::common::bitseq::ReadBank;
 use crate::common::kmer::KmerInt;
 use crate::common::sketch::CountMinSketch;
 use crate::diag::inspect_graph;
-use crate::graph::build::build_cdbg_with_contigs_ext;
+use crate::graph::build::{
+    build_cdbg_with_prior_contigs_ext, estimate_adaptive_min_trans_cov, PriorContig,
+};
 use crate::graph::cdbg::{CdbgGraph, DirUnitigId, GraphEdge, UnitigNode};
 use crate::graph::simplify::{simplify_graph, simplify_graph_with, SimplifyParams};
 
@@ -186,6 +188,69 @@ fn rescue_circular_replicons(prev_graph: &CdbgGraph, new_graph: &mut CdbgGraph, 
     }
 }
 
+/// Checks whether `bank` contains sufficient read length support for a multi-k
+/// upgrade to `k2` (`M1D-02` / `FB-AUD-009.1`).
+///
+/// - Any `k2` requires at least one read of length `>= k2 + 1` (the minimum
+///   length needed to witness a `(k2 + 1)`-mer transition; so `k2 = 127`
+///   always skips libraries whose max read length is `<= 127 bp`).
+/// - For `k2 >= 127`, upgrades must not rely solely on short unmerged PE reads
+///   (e.g. 150 bp PE reads with no merged reads, where only `23/150 ≈ 15.3%`
+///   of read bases witness `(k2 + 1)`-mer transitions, `< 25%`, independent of
+///   `prev_graph.k`), while permitting long unmerged libraries (e.g. 251 bp PE
+///   reads) and libraries with merged reads `>= k2 + 1` (`>= 5%` of reads).
+fn check_multik_read_length_guard(bank: &ReadBank, k2: usize) -> Option<&'static str> {
+    let min_k2_len = k2 + 1;
+
+    let mut total_reads: u64 = 0;
+    let mut total_bases: u64 = 0;
+    let mut merged_ge_kp1: u64 = 0;
+    let mut pe_ge_kp1: u64 = 0;
+    let mut long_transitions: u64 = 0;
+
+    for &len_u32 in &bank.merged_reads.lengths {
+        let len = len_u32 as usize;
+        total_reads += 1;
+        total_bases = total_bases.saturating_add(len as u64);
+        if len >= min_k2_len {
+            merged_ge_kp1 += 1;
+            long_transitions = long_transitions.saturating_add((len - k2) as u64);
+        }
+    }
+
+    for arena in [&bank.pe_forward, &bank.pe_reverse] {
+        for &len_u32 in &arena.lengths {
+            let len = len_u32 as usize;
+            total_reads += 1;
+            total_bases = total_bases.saturating_add(len as u64);
+            if len >= min_k2_len {
+                pe_ge_kp1 += 1;
+                long_transitions = long_transitions.saturating_add((len - k2) as u64);
+            }
+        }
+    }
+
+    let long_reads = merged_ge_kp1 + pe_ge_kp1;
+    if long_reads == 0 {
+        return Some("INSUFFICIENT_READ_LENGTH");
+    }
+
+    if k2 >= 127 {
+        if merged_ge_kp1 == 0 {
+            if total_bases == 0 || long_transitions.saturating_mul(4) < total_bases {
+                return Some("INSUFFICIENT_LONG_READS_FOR_K127");
+            }
+        } else if total_reads > 0
+            && merged_ge_kp1.saturating_mul(20) < total_reads
+            && long_transitions.saturating_mul(4) < total_bases
+        {
+            return Some("INSUFFICIENT_LONG_READS_FOR_K127");
+        }
+    }
+
+    None
+}
+
 /// Upgrades an existing cDBG graph from k1 to k2 with explicit genome size propagation.
 ///
 /// `simplify_params` is applied to the rebuilt graph. `None` keeps `simplify_graph`.
@@ -239,18 +304,68 @@ pub fn upgrade_multik_ext<K2: KmerInt>(
         };
     }
 
-    // Freeze long linear regions: collect all active NON-CIRCULAR unitig sequences from prev_graph
-    let prior_contigs: Vec<Vec<u8>> = prev_graph
+    if let Some(reason) = check_multik_read_length_guard(bank, k2) {
+        return MultiKUpgradeResult {
+            executed: false,
+            early_stop_reason: Some(reason),
+            genome_size_source: "SKIPPED",
+            genome_size_used: 0,
+            cms_width: 0,
+            cms_allocated_bytes: 0,
+            active_unitigs_before: u_before,
+            active_edges_before: e_before,
+            active_unitigs_after: u_before,
+            active_edges_after: e_before,
+        };
+    }
+
+    // Freeze long linear regions: collect all active NON-CIRCULAR unitig sequences
+    // and their read-derived prior coverage (fallback-only for interior k-mers
+    // whose reads are dropped by `filter_active_reads`; never added to read depth).
+    let prior_records: Vec<(Vec<u8>, f32)> = prev_graph
         .nodes
         .iter()
         .filter(|n| !n.is_deleted && !n.is_circular)
-        .map(|n| prev_graph.get_unitig_seq(n.id))
+        .map(|n| (prev_graph.get_unitig_seq(n.id), n.kmer_cov))
+        .collect();
+    let prior_contigs: Vec<PriorContig<'_>> = prior_records
+        .iter()
+        .map(|(seq, cov)| PriorContig {
+            seq: seq.as_slice(),
+            prior_cov: Some(*cov),
+        })
         .collect();
 
-    // 2. Filter active reads: drop interior reads of long resolved unitigs
+    // 2. Derive adaptive `min_trans_cov(k2)` from the full unbiased `bank`
+    //    (before `filter_active_reads` strips single-copy chromosome interiors,
+    //    which would otherwise skew the k-mer histogram toward high-copy
+    //    circular plasmids, multi-copy repeats, and tapered boundary windows).
+    let adaptive_est = estimate_adaptive_min_trans_cov::<K2>(bank, k2);
+    let adaptive_min_cov = adaptive_est.min_trans_cov.min(u8::MAX as u16) as u8;
+    eprintln!(
+        "[DIAG_MULTIK_ADAPTIVE] k2={} min_trans_cov={} mode={} valley={} sampled={} stride=1/{}",
+        k2,
+        adaptive_est.min_trans_cov,
+        adaptive_est.genomic_mode,
+        adaptive_est.histogram_valley,
+        adaptive_est.sampled_kmers,
+        adaptive_est.sample_stride
+    );
+    tracing::info!(
+        "[ADAPTIVE_THRESHOLD] multik k={}: min_trans_cov={} (mode={}, valley={}, sampled_kmers={}, stride=1/{})",
+        k2,
+        adaptive_est.min_trans_cov,
+        adaptive_est.genomic_mode,
+        adaptive_est.histogram_valley,
+        adaptive_est.sampled_kmers,
+        adaptive_est.sample_stride
+    );
+
+    // 3. Filter active reads: drop interior reads of long resolved unitigs
     let active_bank = filter_active_reads(bank, prev_graph);
 
-    // 3. Build cDBG at k2, incorporating prior contigs with active boundary reads
+    // 4. Build cDBG at k2 with unbiased adaptive `min_trans_cov(k2)` and clean
+    //    flag-based prior-contig protection (`M1D-02` / `FB-AUD-009.1`).
     let (est_g, source) = if let Some(g) = genome_size {
         (g.max(50_000), "EXPLICIT_PASSED")
     } else {
@@ -262,8 +377,13 @@ pub fn upgrade_multik_ext<K2: KmerInt>(
     let cms_width = CountMinSketch::width_for_genome_size(est_g);
     let cms_allocated_bytes = CountMinSketch::allocated_bytes_for_genome_size(est_g);
 
-    let mut new_graph =
-        build_cdbg_with_contigs_ext::<K2>(&active_bank, &prior_contigs, k2, Some(4), Some(est_g));
+    let mut new_graph = build_cdbg_with_prior_contigs_ext::<K2>(
+        &active_bank,
+        &prior_contigs,
+        k2,
+        Some(adaptive_min_cov),
+        Some(est_g),
+    );
     simplify_upgraded_graph(&mut new_graph, simplify_params);
 
     // 4. Preserve isolated circular plasmids from prev_graph if not present in new_graph
@@ -340,20 +460,44 @@ pub fn upgrade_multik_legacy<K2: KmerInt>(
         };
     }
 
-    let prior_contigs: Vec<Vec<u8>> = prev_graph
+    if let Some(reason) = check_multik_read_length_guard(bank, k2) {
+        return MultiKUpgradeResult {
+            executed: false,
+            early_stop_reason: Some(reason),
+            genome_size_source: "SKIPPED",
+            genome_size_used: 0,
+            cms_width: 0,
+            cms_allocated_bytes: 0,
+            active_unitigs_before: u_before,
+            active_edges_before: e_before,
+            active_unitigs_after: u_before,
+            active_edges_after: e_before,
+        };
+    }
+
+    let prior_records: Vec<(Vec<u8>, f32)> = prev_graph
         .nodes
         .iter()
         .filter(|n| !n.is_deleted && !n.is_circular)
-        .map(|n| prev_graph.get_unitig_seq(n.id))
+        .map(|n| (prev_graph.get_unitig_seq(n.id), n.kmer_cov))
+        .collect();
+    let prior_contigs: Vec<PriorContig<'_>> = prior_records
+        .iter()
+        .map(|(seq, cov)| PriorContig {
+            seq: seq.as_slice(),
+            prior_cov: Some(*cov),
+        })
         .collect();
 
+    let adaptive_est = estimate_adaptive_min_trans_cov::<K2>(bank, k2);
+    let adaptive_min_cov = adaptive_est.min_trans_cov.min(u8::MAX as u16) as u8;
     let active_bank = filter_active_reads(bank, prev_graph);
 
     // Legacy formula from Var 1 / dac6a57: sum of prior contigs lengths
-    let legacy_est_g = if !prior_contigs.is_empty() {
-        prior_contigs
+    let legacy_est_g = if !prior_records.is_empty() {
+        prior_records
             .iter()
-            .map(|c| c.len() as u64)
+            .map(|(c, _)| c.len() as u64)
             .sum::<u64>()
             .max(50_000)
     } else {
@@ -362,11 +506,11 @@ pub fn upgrade_multik_legacy<K2: KmerInt>(
     let cms_width = CountMinSketch::width_for_genome_size(legacy_est_g);
     let cms_allocated_bytes = CountMinSketch::allocated_bytes_for_genome_size(legacy_est_g);
 
-    let mut new_graph = build_cdbg_with_contigs_ext::<K2>(
+    let mut new_graph = build_cdbg_with_prior_contigs_ext::<K2>(
         &active_bank,
         &prior_contigs,
         k2,
-        Some(4),
+        Some(adaptive_min_cov),
         Some(legacy_est_g),
     );
     simplify_upgraded_graph(&mut new_graph, simplify_params);
@@ -484,7 +628,7 @@ mod tests {
     use super::*;
     use crate::common::bitseq::ReadBank;
     use crate::common::sketch::splitmix64;
-    use crate::graph::build::{build_cdbg, build_cdbg_with_contigs_ext};
+    use crate::graph::build::build_cdbg;
     use crate::graph::simplify::filter_relative_dead_ends;
 
     #[test]
@@ -1110,15 +1254,22 @@ mod tests {
         }
         let _ = &mut deep_body;
 
-        let prior: Vec<Vec<u8>> = graph
+        let prior_records: Vec<(Vec<u8>, f32)> = graph
             .nodes
             .iter()
             .filter(|node| !node.is_deleted && !node.is_circular)
-            .map(|node| graph.get_unitig_seq(node.id))
+            .map(|node| (graph.get_unitig_seq(node.id), node.kmer_cov))
+            .collect();
+        let prior: Vec<PriorContig<'_>> = prior_records
+            .iter()
+            .map(|(seq, cov)| PriorContig {
+                seq: seq.as_slice(),
+                prior_cov: Some(*cov),
+            })
             .collect();
         let active = filter_active_reads(&bank, &graph);
         let mut raw =
-            build_cdbg_with_contigs_ext::<u64>(&active, &prior, k2, Some(4), Some(50_000));
+            build_cdbg_with_prior_contigs_ext::<u64>(&active, &prior, k2, None, Some(50_000));
         let non_circular = raw
             .nodes
             .iter()
@@ -1734,12 +1885,13 @@ mod tests {
     #[test]
     fn test_m1c01_note01_stage4_connectivity_k79_and_k127() {
         // M1C-01 (NOTE-01): exercise reached Stage-4 upgrades at BOTH k2=79 and
-        // k2=127. At the Stage-4 threshold of 4, verify:
+        // k2=127. Under M1D-02 adaptive `min_trans_cov(k2)` (floor 2 on this
+        // low-depth active bank), verify:
         //   - prior-supported lanes alone yield 0 o=k2 joins;
         //   - flanks supported separately (`a J c` and `d J b`) yield 0 o=k2 joins;
         //   - reads of length `k2 + 1` support `o = k2 - 1` but contribute 0 `k2 + 2` witnesses;
-        //   - 3 complete `a J b` witnesses in active bank yield 0 o=k2 joins;
-        //   - 4 complete `a J b` witnesses in active bank yield a qualifying reciprocal o=k2 join (support == 4).
+        //   - 1 complete `a J b` witness (< 2) in active bank yields 0 o=k2 joins;
+        //   - 2 complete `a J b` witnesses (== 2) in active bank yield a qualifying reciprocal o=k2 join (support == 2).
         let alphabet = [b'A', b'C', b'G', b'T'];
         let gen = |seed: u64, len: usize| -> Vec<u8> {
             (0..len)
@@ -1854,41 +2006,218 @@ mod tests {
                 "k2={k2}: reads of length k2+1 must contribute zero o=k2 joins"
             );
 
-            // (b) Separate flanks (`A J T` 6x and `C J G` 6x) + `3` complete `A J G` witnesses:
-            //     `A J T` and `C J G` each have 6 witnesses (connecting those pairs),
-            //     while `A J G` has only 3 (< Stage-4 threshold 4) -> `left_a -> right_g` o=k2 must NOT link!
-            let (_, g_three) = run_upgrade(&[
+            // (b) Separate flanks (`A J T` 6x and `C J G` 6x) + `1` complete `A J G` witness:
+            //     Under M1D-02 adaptive `min_trans_cov(k2)`, this low-depth active bank uses
+            //     threshold 2; `A J T` and `C J G` each have 6 witnesses (connecting those pairs),
+            //     while `A J G` has only 1 (< 2) -> `left_a -> right_g` o=k2 must NOT link!
+            let (_, g_below) = run_upgrade(&[
                 (sep_ajt.as_slice(), 6),
                 (sep_cjg.as_slice(), 6),
-                (witness_ajg.as_slice(), 3),
+                (witness_ajg.as_slice(), 1),
             ]);
-            let edges_3 = count_ok_edges(&g_three, k2 as u8);
+            let edges_below = count_ok_edges(&g_below, k2 as u8);
             // Only the 2 reciprocal pairs for `A J T` (sup 6) and `C J G` (sup 6) = 4 directed edges.
             assert_eq!(
-                edges_3.len(),
+                edges_below.len(),
                 4,
-                "k2={k2}: 3 complete AJG witnesses (<4) must not qualify; got supports {edges_3:?}"
+                "k2={k2}: 1 complete AJG witness (< adaptive threshold 2) must not qualify; got supports {edges_below:?}"
             );
-            assert!(edges_3.iter().all(|&s| s == 6));
+            assert!(edges_below.iter().all(|&s| s == 6));
 
-            // (c) Adding the 4th complete `A J G` witness (exact threshold 4):
-            //     Now `A J G` qualifies as an exact reciprocal `o = k2` pair with support == 4!
-            let (_, g_four) = run_upgrade(&[
+            // (c) Adding the 2nd complete `A J G` witness (exact adaptive threshold 2):
+            //     Now `A J G` qualifies as an exact reciprocal `o = k2` pair with support == 2!
+            let (_, g_exact) = run_upgrade(&[
                 (sep_ajt.as_slice(), 6),
                 (sep_cjg.as_slice(), 6),
-                (witness_ajg.as_slice(), 4),
+                (witness_ajg.as_slice(), 2),
             ]);
-            let edges_4 = count_ok_edges(&g_four, k2 as u8);
+            let edges_exact = count_ok_edges(&g_exact, k2 as u8);
             assert_eq!(
-                edges_4.len(),
+                edges_exact.len(),
                 6,
-                "k2={k2}: 4 complete AJG witnesses must qualify as reciprocal o=k2 pair; got {edges_4:?}"
+                "k2={k2}: 2 complete AJG witnesses must qualify as reciprocal o=k2 pair; got {edges_exact:?}"
             );
             assert_eq!(
-                edges_4.iter().filter(|&&s| s == 4).count(),
+                edges_exact.iter().filter(|&&s| s == 2).count(),
                 2,
-                "k2={k2}: qualifying AJG reciprocal pair must carry exact support 4"
+                "k2={k2}: qualifying AJG reciprocal pair must carry exact support 2"
             );
         }
+    }
+
+    #[test]
+    fn test_m1d02_k127_schedule_guard_skips_short_and_unmerged_reads() {
+        // M1D-02 (FB-AUD-009.1): `k=127` upgrade must skip when max read length
+        // is `<= 127 bp` (cannot witness a 128-bp transition) or when there are
+        // no merged reads and unmerged PE reads are short (e.g. 150 bp PE, even
+        // when upgrading from `prev_graph.k = 63`), while allowing 251 bp PE
+        // libraries and libraries with merged reads `>= 128 bp`.
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let gen = |mut state: u64, len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    state = splitmix64(state);
+                    alphabet[(state % 4) as usize]
+                })
+                .collect()
+        };
+
+        let make_branching_k63 = || -> CdbgGraph {
+            let mut g = CdbgGraph::new(63);
+            let stem = push_node(&mut g, &gen(0x1270_0001, 200));
+            let arm_a = push_node(&mut g, &gen(0x1270_0002, 200));
+            let arm_b = push_node(&mut g, &gen(0x1270_0003, 200));
+            link_fwd(&mut g, stem, arm_a);
+            link_fwd(&mut g, stem, arm_b);
+            g
+        };
+
+        // (a) 100 bp unmerged PE reads (< 127 bp): must skip with INSUFFICIENT_READ_LENGTH.
+        let mut bank_100 = ReadBank::new();
+        let r100 = gen(0x1270_1000, 100);
+        for _ in 0..20 {
+            bank_100.pe_forward.push_seq(&r100);
+            bank_100.pe_reverse.push_seq(&r100);
+        }
+        let mut g_ext = make_branching_k63();
+        let res_100 =
+            upgrade_multik_ext::<[u64; 4]>(&mut g_ext, &bank_100, 127, Some(50_000), None);
+        assert!(!res_100.executed);
+        assert_eq!(res_100.early_stop_reason, Some("INSUFFICIENT_READ_LENGTH"));
+        assert_eq!(g_ext.k, 63);
+
+        let mut g_leg = make_branching_k63();
+        let res_100_leg = upgrade_multik_legacy::<[u64; 4]>(&mut g_leg, &bank_100, 127, None);
+        assert!(!res_100_leg.executed);
+        assert_eq!(
+            res_100_leg.early_stop_reason,
+            Some("INSUFFICIENT_READ_LENGTH")
+        );
+
+        // (b) Exact 127 bp unmerged PE reads (0 transitions of length 128): must skip.
+        let mut bank_127 = ReadBank::new();
+        let r127 = gen(0x1270_1270, 127);
+        for _ in 0..20 {
+            bank_127.pe_forward.push_seq(&r127);
+            bank_127.pe_reverse.push_seq(&r127);
+        }
+        let mut g_127 = make_branching_k63();
+        let res_127 =
+            upgrade_multik_ext::<[u64; 4]>(&mut g_127, &bank_127, 127, Some(50_000), None);
+        assert!(!res_127.executed);
+        assert_eq!(res_127.early_stop_reason, Some("INSUFFICIENT_READ_LENGTH"));
+
+        // (c) 150 bp PE reads with ZERO merged reads from k1=63: must skip k=127.
+        let mut bank_150_unmerged = ReadBank::new();
+        let r150 = gen(0x1270_1500, 150);
+        for _ in 0..40 {
+            bank_150_unmerged.pe_forward.push_seq(&r150);
+            bank_150_unmerged.pe_reverse.push_seq(&r150);
+        }
+        let mut g_150 = make_branching_k63();
+        let res_150 =
+            upgrade_multik_ext::<[u64; 4]>(&mut g_150, &bank_150_unmerged, 127, Some(50_000), None);
+        assert!(!res_150.executed);
+        assert_eq!(
+            res_150.early_stop_reason,
+            Some("INSUFFICIENT_LONG_READS_FOR_K127")
+        );
+        assert_eq!(g_150.k, 63);
+
+        let mut g_150_leg = make_branching_k63();
+        let res_150_leg =
+            upgrade_multik_legacy::<[u64; 4]>(&mut g_150_leg, &bank_150_unmerged, 127, None);
+        assert!(!res_150_leg.executed);
+        assert_eq!(
+            res_150_leg.early_stop_reason,
+            Some("INSUFFICIENT_LONG_READS_FOR_K127")
+        );
+
+        // (d) 251 bp unmerged PE reads (e.g. CS-PA01): allowed for k=127.
+        let mut bank_251 = ReadBank::new();
+        let r251 = gen(0x1270_2510, 251);
+        for _ in 0..20 {
+            bank_251.pe_forward.push_seq(&r251);
+            bank_251.pe_reverse.push_seq(&r251);
+        }
+        assert_eq!(check_multik_read_length_guard(&bank_251, 127), None);
+
+        // (e) 150 bp PE reads + >= 5% merged reads (220 bp): allowed for k=127.
+        let mut bank_merged = bank_150_unmerged;
+        let r220 = gen(0x1270_2200, 220);
+        for _ in 0..10 {
+            bank_merged.merged_reads.push_seq(&r220);
+        }
+        assert_eq!(check_multik_read_length_guard(&bank_merged, 127), None);
+    }
+
+    #[test]
+    fn test_m1d02_upgrade_multik_protects_prior_contigs_without_cov_inflation() {
+        // M1D-02 (FB-AUD-009.1): upgrading a branching k1=31 graph with long
+        // (>= 2000 bp) flanking unitigs whose interior reads are skipped by
+        // `filter_active_reads` must preserve the resolved contig via the clean
+        // `is_prior_contig` flag and keep read-derived `kmer_cov` realistic
+        // (zero `+100` / `+50` inflation).
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let gen = |mut state: u64, len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    state = splitmix64(state);
+                    alphabet[(state % 4) as usize]
+                })
+                .collect()
+        };
+
+        let l1 = gen(0x9001_0001, 2_500);
+        let rep = gen(0x9001_0002, 50);
+        let mid = gen(0x9001_0003, 600);
+        let r2 = gen(0x9001_0004, 2_500);
+
+        let mut chrom = Vec::with_capacity(l1.len() + rep.len() + mid.len() + rep.len() + r2.len());
+        chrom.extend_from_slice(&l1);
+        chrom.extend_from_slice(&rep);
+        chrom.extend_from_slice(&mid);
+        chrom.extend_from_slice(&rep);
+        chrom.extend_from_slice(&r2);
+
+        // Tile 150 bp reads at step 15 (2 passes -> ~20x base depth).
+        let mut bank = ReadBank::new();
+        for _ in 0..2 {
+            for start in (0..=chrom.len() - 150).step_by(15) {
+                bank.merged_reads.push_seq(&chrom[start..start + 150]);
+            }
+            bank.merged_reads.push_seq(&chrom[chrom.len() - 150..]);
+        }
+
+        let mut graph = build_cdbg::<u64>(&bank, 31, None);
+        simplify_graph(&mut graph);
+        assert!(
+            graph.nodes.iter().any(|n| !n.is_deleted
+                && !n.is_circular
+                && (n.edges_fwd.len() > 1 || n.edges_rev.len() > 1)),
+            "k1=31 graph must branch across the 2-copy 50 bp repeat"
+        );
+
+        let res = upgrade_multik_ext::<u128>(&mut graph, &bank, 63, Some(50_000), None);
+        assert!(
+            res.executed,
+            "k2=63 upgrade must execute (early_stop={:?})",
+            res.early_stop_reason
+        );
+
+        let resolved = graph
+            .nodes
+            .iter()
+            .find(|n| !n.is_deleted && !n.is_circular && n.seq_len >= 5_500)
+            .expect("k2=63 upgrade must resolve the ~5.7 kb chromosome into one contig");
+        assert!(
+            resolved.is_prior_contig,
+            "resolved contig spanning prior-stage unitigs must set is_prior_contig=true"
+        );
+        assert!(
+            (8.0..=30.0).contains(&resolved.kmer_cov),
+            "multi-k upgraded contig must preserve realistic ~12-16x kmer_cov without +100 inflation (got {:.2})",
+            resolved.kmer_cov
+        );
     }
 }

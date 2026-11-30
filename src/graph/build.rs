@@ -44,12 +44,54 @@ impl<K: KmerInt> DirKmer<K> {
 
 /// Frozen solid k-mer record used by the unitig walk.
 ///
-/// Four bytes: coverage, 8-bit extension mask, and visited bits.
+/// Coverage, 8-bit extension mask, visited bits, and explicit prior-contig
+/// protection flag (`M1D-02` / `FB-AUD-009.1`).
 #[derive(Clone, Copy, Default, Debug)]
 pub struct SolidKmerNode {
     pub cov: u16,
     pub mask: u8,
     pub visited: u8,
+    /// True when at least one transition on this k-mer was contributed by a
+    /// prior-stage contig (replaces synthetic `+100` coverage inflation).
+    pub is_prior: bool,
+}
+
+/// Prior-stage contig passed into a multi-k cDBG rebuild (`M1D-02` / `FB-AUD-009.1`).
+///
+/// Transitions in `seq` are protected via an explicit prior-contig flag bit
+/// (`KmerAcc::prior_mask` -> `SolidKmerNode::is_prior` -> `UnitigNode::is_prior_contig`)
+/// rather than artificially inflating read-derived `kmer_cov` by `+100` or
+/// `edge_counts` by `+1000`. Optional `prior_cov` is used strictly as a
+/// fallback when zero reads cover a prior-contig k-mer (e.g., interior regions
+/// skipped by `filter_active_reads`) and is NEVER added to read-derived coverage.
+#[derive(Clone, Copy, Debug)]
+pub struct PriorContig<'a> {
+    pub seq: &'a [u8],
+    pub prior_cov: Option<f32>,
+}
+
+/// Maximum exact k-mer multiplicity bin tracked in the adaptive threshold histogram.
+pub const KMER_HIST_MAX: usize = 512;
+/// Minimum adaptive solid transition threshold (`min_trans_cov(k)` floor).
+pub const ADAPTIVE_MIN_TRANS_COV_FLOOR: u16 = 2;
+/// Maximum adaptive solid transition threshold (kept below the 4-bit CMS
+/// saturation limit of 15 and safe for low-copy plasmids).
+pub const ADAPTIVE_MIN_TRANS_COV_CEIL: u16 = 12;
+
+/// Diagnostic summary of adaptive `min_trans_cov(k)` derived from the read
+/// k-mer coverage histogram (`M1D-02` / `FB-AUD-009.1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdaptiveThresholdEstimate {
+    /// Derived adaptive `min_trans_cov(k)`, bounded in `[2, 12]`.
+    pub min_trans_cov: u16,
+    /// Primary genomic k-mer coverage mode estimated from the read histogram (0 if none).
+    pub genomic_mode: u16,
+    /// First error-to-genome valley below the genomic mode (0 if none).
+    pub histogram_valley: u16,
+    /// Distinct sampled canonical k-mers contributing to the histogram.
+    pub sampled_kmers: u64,
+    /// Power-of-two k-mer hash sampling stride (`1` = 100%, up to `1024`).
+    pub sample_stride: u64,
 }
 
 /// Chunked exact-key table for one solid k-mer shard.
@@ -72,6 +114,7 @@ struct RawUnitig {
     seq: Vec<u8>,
     cov: f32,
     is_circular: bool,
+    is_prior_contig: bool,
     closure_support: u32,
 }
 
@@ -212,13 +255,21 @@ const READ_CHUNK: u32 = 4096;
 /// stays resident for the whole ingest.
 const PRESIZE_DIV: usize = 8;
 
-/// Coverage stays `u16`. Edge lanes are `u8` because every live `min_trans_cov`
-/// is at most 255: a lane that meets that threshold still meets it after
-/// saturating at 255, so the frozen mask is unchanged.
+/// Coverage stays `u16` and records ONLY read observations. Edge lanes are `u8`
+/// because every live `min_trans_cov` is at most 255: a lane that meets that
+/// threshold still meets it after saturating at 255, so the frozen mask is
+/// unchanged.
+///
+/// Prior-stage contigs (`M1D-02` / `FB-AUD-009.1`) set `prior_mask` bits
+/// directly without inflating `cov` by `+100` or `edge_counts` by `+1000`.
+/// Optional `prior_cov` is a fallback used ONLY when `cov == 0` (interior of
+/// long resolved prior unitigs whose reads were skipped by `filter_active_reads`).
 #[derive(Clone, Copy, Default)]
 struct KmerAcc {
     cov: u16,
+    prior_cov: u16,
     edge_counts: [u8; 8],
+    prior_mask: u8,
 }
 
 #[inline(always)]
@@ -262,6 +313,21 @@ fn apply_acc<K: KmerInt>(map: &mut FxHashMap<K, KmerAcc>, kmer: K, edge: u8, dc:
     acc.cov = acc.cov.saturating_add(dc);
     acc.edge_counts[edge as usize] =
         acc.edge_counts[edge as usize].saturating_add(de.min(u8::MAX as u16) as u8);
+}
+
+#[inline(always)]
+fn apply_prior<K: KmerInt>(
+    map: &mut FxHashMap<K, KmerAcc>,
+    kmer: K,
+    edge: u8,
+    prior_cov_hint: u16,
+) {
+    debug_assert!(edge < 8);
+    let acc = map.entry(kmer).or_default();
+    acc.prior_mask |= 1 << edge;
+    if prior_cov_hint > acc.prior_cov {
+        acc.prior_cov = prior_cov_hint;
+    }
 }
 
 #[inline(always)]
@@ -424,13 +490,13 @@ impl<K: KmerInt> WorkerAccum<K> {
     }
 
     #[inline(always)]
-    fn observe_weighted(&mut self, owners: &PrefixOwners<K>, kmer: K, edge: u8, dc: u16, de: u16) {
+    fn observe_prior(&mut self, owners: &PrefixOwners<K>, kmer: K, edge: u8, prior_cov_hint: u16) {
         let b = bucket_of(kmer, self.k);
         if b % self.workers != self.me {
             return;
         }
         let idx = b / self.workers;
-        apply_acc(&mut self.local_maps[idx], kmer, edge, dc, de);
+        apply_prior(&mut self.local_maps[idx], kmer, edge, prior_cov_hint);
         if self.local_maps[idx].len() & 4095 == 0 {
             owners.note_bucket_growth(b, &self.local_maps[idx]);
         }
@@ -541,6 +607,10 @@ where
 fn fold_acc<K: KmerInt>(map: &mut FxHashMap<K, KmerAcc>, kmer: K, src: KmerAcc) {
     let dst = map.entry(kmer).or_default();
     dst.cov = dst.cov.saturating_add(src.cov);
+    if src.prior_cov > dst.prior_cov {
+        dst.prior_cov = src.prior_cov;
+    }
+    dst.prior_mask |= src.prior_mask;
     for lane in 0..8 {
         dst.edge_counts[lane] = dst.edge_counts[lane].saturating_add(src.edge_counts[lane]);
     }
@@ -577,7 +647,7 @@ fn coalesce_bucket<K: KmerInt>(
 
 fn solid_node_from_acc(acc: &KmerAcc, min_trans_cov: u16) -> Option<SolidKmerNode> {
     debug_assert!(min_trans_cov <= u8::MAX as u16);
-    let mut mask = 0u8;
+    let mut mask = acc.prior_mask;
     for e in 0..8 {
         if acc.edge_counts[e] as u16 >= min_trans_cov {
             mask |= 1 << e;
@@ -586,10 +656,19 @@ fn solid_node_from_acc(acc: &KmerAcc, min_trans_cov: u16) -> Option<SolidKmerNod
     if mask == 0 {
         None
     } else {
+        let is_prior = acc.prior_mask != 0;
+        let cov = if acc.cov > 0 {
+            (acc.cov / 2).max(1)
+        } else if acc.prior_cov > 0 {
+            acc.prior_cov
+        } else {
+            1
+        };
         Some(SolidKmerNode {
-            cov: (acc.cov / 2).max(1),
+            cov,
             mask,
             visited: 0,
+            is_prior,
         })
     }
 }
@@ -678,12 +757,18 @@ fn freeze_owners<K: KmerInt>(
 fn ingest_owned_prior_contig<K: KmerInt>(
     worker: &mut WorkerAccum<K>,
     owners: &PrefixOwners<K>,
-    seq: &[u8],
+    contig: &PriorContig<'_>,
 ) {
+    let seq = contig.seq;
     let k = worker.k;
     if seq.len() < k + 1 {
         return;
     }
+    let prior_cov_hint: u16 = contig
+        .prior_cov
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .map(|c| c.round().clamp(1.0, u16::MAX as f32) as u16)
+        .unwrap_or(0);
     // M1B-01 (FB-AUD-003.2): rolling windows crossing non-ACGT bases are
     // skipped so ambiguous bases never alias to `A` inside solid transitions.
     let mut tracker = NonAcgtWindowTracker::new();
@@ -708,8 +793,10 @@ fn ingest_owned_prior_contig<K: KmerInt>(
         if tracker.window_start_valid(i) && tracker.window_start_valid(i + 1) {
             let pred = ASCII_TO_2BIT[seq[i] as usize];
             for (kmer, edge) in endpoint_edges(u_can, u_rc, v_can, v_rc, base, pred) {
-                // Prior-contig backbone: the historical weights, applied once.
-                worker.observe_weighted(owners, kmer, edge, 100, 1000);
+                // M1D-02 (FB-AUD-009.1): protect prior-contig backbone via
+                // explicit `prior_mask` bits rather than inflating read `cov`
+                // by `+100` or `edge_counts` by `+1000`.
+                worker.observe_prior(owners, kmer, edge, prior_cov_hint);
             }
         }
         u_fwd = v_fwd;
@@ -931,6 +1018,290 @@ fn log_build_rss(k: usize, point: &str, baseline: ProcRssSample) -> ProcRssSampl
     sample
 }
 
+const HIST_SAMPLE_SHARDS: usize = 16;
+const HIST_FLUSH_BUF_LEN: usize = 4096;
+
+#[inline(always)]
+fn sample_stride_for_bank(bank: &ReadBank) -> u64 {
+    ((bank.total_bases() as u64) / 250_000)
+        .max(1)
+        .next_power_of_two()
+        .clamp(1, 1024)
+}
+
+struct SampledKmerCounters<K: KmerInt> {
+    stride: u64,
+    mask: u64,
+    shards: [Mutex<FxHashMap<K, u16>>; HIST_SAMPLE_SHARDS],
+}
+
+impl<K: KmerInt> SampledKmerCounters<K> {
+    fn new(stride: u64) -> Self {
+        debug_assert!(stride.is_power_of_two());
+        Self {
+            stride,
+            mask: stride - 1,
+            shards: std::array::from_fn(|_| Mutex::new(FxHashMap::default())),
+        }
+    }
+
+    fn flush_keys(&self, keys: &mut Vec<K>) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut by_shard: [Vec<K>; HIST_SAMPLE_SHARDS] = std::array::from_fn(|_| Vec::new());
+        for key in keys.drain(..) {
+            // Use bits 16..19 for shard selection so shard distribution is
+            // independent of the low-bit sampling mask (`mask <= 1023`).
+            let h = crate::common::sketch::splitmix64(key.to_u64());
+            let s = ((h >> 16) as usize) & (HIST_SAMPLE_SHARDS - 1);
+            by_shard[s].push(key);
+        }
+        for (s, bucket) in by_shard.into_iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let mut map = self.shards[s].lock().unwrap();
+            for key in bucket {
+                let entry = map.entry(key).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+        }
+    }
+
+    fn into_histogram(self) -> ([u64; KMER_HIST_MAX + 1], u64) {
+        let mut hist = [0u64; KMER_HIST_MAX + 1];
+        let mut overflow = 0u64;
+        for shard in self.shards {
+            let map = shard.into_inner().unwrap();
+            for (_kmer, cnt) in map {
+                let c = cnt as usize;
+                if c == 0 {
+                    continue;
+                }
+                if c <= KMER_HIST_MAX {
+                    hist[c] += 1;
+                } else {
+                    overflow += 1;
+                }
+            }
+        }
+        (hist, overflow)
+    }
+}
+
+struct SampleFlushGuard<'a, K: KmerInt> {
+    counters: Option<&'a SampledKmerCounters<K>>,
+    buf: Vec<K>,
+}
+
+impl<'a, K: KmerInt> SampleFlushGuard<'a, K> {
+    fn new(counters: Option<&'a SampledKmerCounters<K>>) -> Self {
+        let cap = if counters.is_some() {
+            HIST_FLUSH_BUF_LEN
+        } else {
+            0
+        };
+        Self {
+            counters,
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline(always)]
+    fn observe(&mut self, kmer: K) {
+        let Some(counters) = self.counters else {
+            return;
+        };
+        if (crate::common::sketch::splitmix64(kmer.to_u64()) & counters.mask) == 0 {
+            self.buf.push(kmer);
+            if self.buf.len() >= HIST_FLUSH_BUF_LEN {
+                counters.flush_keys(&mut self.buf);
+            }
+        }
+    }
+}
+
+impl<K: KmerInt> Drop for SampleFlushGuard<'_, K> {
+    fn drop(&mut self) {
+        if let Some(counters) = self.counters {
+            counters.flush_keys(&mut self.buf);
+        }
+    }
+}
+
+/// Derives adaptive `min_trans_cov(k)` from an exact (or hash-subsampled) read
+/// k-mer coverage histogram (`hist[c]` = distinct canonical k-mers observed `c`
+/// times, `overflow` = distinct k-mers observed `> KMER_HIST_MAX` times).
+///
+/// Bounded to `[ADAPTIVE_MIN_TRANS_COV_FLOOR (2), ADAPTIVE_MIN_TRANS_COV_CEIL (12)]`:
+/// - At low sequencing depth (~30x, k-mer mode ~18–26), the smooth depth ceiling
+///   keeps `min_trans_cov = 2` so coverage valleys do not fragment the graph.
+/// - At moderate to high depth (50x–150x+), the cutoff tracks the first
+///   error-to-genome histogram valley clamped to `[mode/20, mode/13]` (and `<= 12`),
+///   filtering sequencing errors at 100x–150x while keeping `0.15x–0.25x` low-copy
+///   plasmids safely above the cutoff.
+pub fn derive_adaptive_min_trans_cov_from_hist(
+    hist: &[u64; KMER_HIST_MAX + 1],
+    overflow: u64,
+    sample_stride: u64,
+) -> AdaptiveThresholdEstimate {
+    let sampled_kmers: u64 = hist[1..].iter().sum::<u64>().saturating_add(overflow);
+    if sampled_kmers == 0 {
+        return AdaptiveThresholdEstimate {
+            min_trans_cov: ADAPTIVE_MIN_TRANS_COV_FLOOR,
+            genomic_mode: 0,
+            histogram_valley: 0,
+            sampled_kmers: 0,
+            sample_stride,
+        };
+    }
+
+    // 1. Walk down the initial sequencing-error descent from c = 1 so the
+    //    error spike cannot outvote the broader genomic peak.
+    let mut err_end = 2usize;
+    if hist[1] > hist[2] {
+        let mut c = 1usize;
+        while c < KMER_HIST_MAX {
+            let cur = hist[c];
+            let next1 = hist[c + 1];
+            let next2 = if c + 2 <= KMER_HIST_MAX {
+                hist[c + 2]
+            } else {
+                next1
+            };
+            if next1 < cur || (cur > 0 && next2 < cur && next1 <= cur.saturating_add(cur / 10)) {
+                c += 1;
+            } else {
+                break;
+            }
+        }
+        err_end = c.max(2);
+    }
+
+    // 2. Locate the primary genomic peak (mode) over `err_end..=KMER_HIST_MAX`
+    //    using a proportional ±10% mass window (tie-broken by raw bin height)
+    //    so wide high-depth Poisson peaks are never outvoted by narrow error
+    //    bins and uniform synthetic fixtures return their exact depth.
+    let mut prefix = [0u64; KMER_HIST_MAX + 2];
+    for c in 1..=KMER_HIST_MAX {
+        prefix[c + 1] = prefix[c].saturating_add(hist[c]);
+    }
+
+    let mut best_mode = 0usize;
+    let mut best_mass = 0u64;
+    let mut best_bin = 0u64;
+    for c in err_end..=KMER_HIST_MAX {
+        let w = (c / 10).max(1);
+        let lo = c.saturating_sub(w).max(err_end);
+        let hi = (c + w).min(KMER_HIST_MAX);
+        let mass = prefix[hi + 1].saturating_sub(prefix[lo]);
+        let bin = hist[c];
+        if mass > best_mass || (mass == best_mass && bin > best_bin) {
+            best_mass = mass;
+            best_bin = bin;
+            best_mode = c;
+        }
+    }
+
+    if overflow > best_mass {
+        best_mode = KMER_HIST_MAX;
+        best_mass = overflow;
+    }
+
+    if best_mass == 0 || best_mode < 4 {
+        return AdaptiveThresholdEstimate {
+            min_trans_cov: ADAPTIVE_MIN_TRANS_COV_FLOOR,
+            genomic_mode: best_mode as u16,
+            histogram_valley: 0,
+            sampled_kmers,
+            sample_stride,
+        };
+    }
+
+    let mode = best_mode as u16;
+    let depth_floor = (mode / 20).clamp(ADAPTIVE_MIN_TRANS_COV_FLOOR, 10);
+    let depth_ceil = (mode / 8).clamp(ADAPTIVE_MIN_TRANS_COV_FLOOR, ADAPTIVE_MIN_TRANS_COV_CEIL);
+
+    // 3. Find the first histogram valley below the genomic peak within a
+    //    low-copy-plasmid-safe search band (`2..=search_hi`).
+    let search_hi = (best_mode / 2).min((depth_ceil as usize) + 4).max(2);
+    let valley: u16 = if hist[1] > hist[2] {
+        let mut best_v = 2usize;
+        let mut best_v_cnt = hist[2];
+        for (c, &cnt) in hist.iter().enumerate().take(search_hi + 1).skip(3) {
+            if cnt < best_v_cnt {
+                best_v = c;
+                best_v_cnt = cnt;
+            } else if cnt > best_v_cnt.saturating_mul(2).saturating_add(4) {
+                break;
+            }
+        }
+        best_v as u16
+    } else {
+        ADAPTIVE_MIN_TRANS_COV_FLOOR
+    };
+
+    let min_trans_cov = valley.clamp(depth_floor, depth_ceil);
+    AdaptiveThresholdEstimate {
+        min_trans_cov,
+        genomic_mode: mode,
+        histogram_valley: valley,
+        sampled_kmers,
+        sample_stride,
+    }
+}
+
+/// Estimates adaptive `min_trans_cov(k)` directly from the read k-mer coverage
+/// histogram of `bank` (reads of length `>= k + 1` only, 100% deterministic
+/// across thread counts and read permutations).
+pub fn estimate_adaptive_min_trans_cov<K: KmerInt>(
+    bank: &ReadBank,
+    k: usize,
+) -> AdaptiveThresholdEstimate {
+    let stride = sample_stride_for_bank(bank);
+    let counters = SampledKmerCounters::<K>::new(stride);
+    let arenas = [&bank.merged_reads, &bank.pe_forward, &bank.pe_reverse];
+    for arena in arenas {
+        (0..arena.len() as u32).into_par_iter().for_each_init(
+            || {
+                (
+                    Vec::with_capacity(300),
+                    SampleFlushGuard::new(Some(&counters)),
+                )
+            },
+            |(buf, guard), id| {
+                if arena.get_len(id) as usize >= k + 1 {
+                    arena.extract_ascii_into(id, buf);
+                    let seq = &buf[..];
+                    let mut tracker = NonAcgtWindowTracker::new();
+                    tracker.observe_slice(0, &seq[..k]);
+                    let mut fwd = K::from_ascii(&seq[0..k]);
+                    let mut rev = fwd.rev_comp(k);
+                    let can = if rev < fwd { rev } else { fwd };
+                    if tracker.window_start_valid(0) {
+                        guard.observe(can);
+                    }
+                    for i in k..seq.len() {
+                        let base = ASCII_TO_2BIT[seq[i] as usize];
+                        let (next_fwd, next_rev) = K::roll_next(fwd, rev, base, k);
+                        fwd = next_fwd;
+                        rev = next_rev;
+                        let can = if rev < fwd { rev } else { fwd };
+                        tracker.observe_ascii(i, seq[i]);
+                        if tracker.window_start_valid(i - k + 1) {
+                            guard.observe(can);
+                        }
+                    }
+                }
+            },
+        );
+    }
+    let (hist, overflow) = counters.into_histogram();
+    derive_adaptive_min_trans_cov_from_hist(&hist, overflow, stride)
+}
+
+#[cfg(test)]
 fn accumulate_solid_shards<K: KmerInt>(
     bank: &ReadBank,
     contigs: &[Vec<u8>],
@@ -938,6 +1309,23 @@ fn accumulate_solid_shards<K: KmerInt>(
     target_solid_cov: Option<u8>,
     genome_size: Option<u64>,
 ) -> Vec<SortedSolidKmerShard<K>> {
+    let prior: Vec<PriorContig<'_>> = contigs
+        .iter()
+        .map(|c| PriorContig {
+            seq: c.as_slice(),
+            prior_cov: None,
+        })
+        .collect();
+    accumulate_solid_shards_internal::<K>(bank, &prior, k, target_solid_cov, genome_size).0
+}
+
+fn accumulate_solid_shards_internal<K: KmerInt>(
+    bank: &ReadBank,
+    contigs: &[PriorContig<'_>],
+    k: usize,
+    target_solid_cov: Option<u8>,
+    genome_size: Option<u64>,
+) -> (Vec<SortedSolidKmerShard<K>>, u16) {
     trim_allocator();
     let rss_base = sample_proc_rss();
     log_build_rss(k, "build_start", rss_base);
@@ -952,7 +1340,7 @@ fn accumulate_solid_shards<K: KmerInt>(
         bank.total_bases(),
         bank_bytes,
         contigs.len(),
-        contigs.iter().map(|c| c.len()).sum::<usize>()
+        contigs.iter().map(|c| c.seq.len()).sum::<usize>()
     );
     let (est_g, source) = if let Some(g) = genome_size {
         (g.max(50_000), "EXPLICIT_PASSED")
@@ -976,13 +1364,27 @@ fn accumulate_solid_shards<K: KmerInt>(
     );
 
     let arenas = [&bank.merged_reads, &bank.pe_forward, &bank.pe_reverse];
+    let hist_counters = if target_solid_cov.is_none() {
+        Some(SampledKmerCounters::<K>::new(sample_stride_for_bank(bank)))
+    } else {
+        None
+    };
 
-    // Pass 1: Populate CountMinSketch with all canonical k-mers using rolling updates in parallel
+    // Pass 1a: Populate CountMinSketch with all canonical read k-mers in
+    // parallel, piggybacking hash-subsampled exact k-mer counting (reads of
+    // length >= k + 1 only) when deriving adaptive `min_trans_cov(k)`.
     for arena in arenas {
         (0..arena.len() as u32).into_par_iter().for_each_init(
-            || Vec::with_capacity(300),
-            |buf, id| {
-                if arena.get_len(id) as usize >= k {
+            || {
+                (
+                    Vec::with_capacity(300),
+                    SampleFlushGuard::new(hist_counters.as_ref()),
+                )
+            },
+            |(buf, guard), id| {
+                let rlen = arena.get_len(id) as usize;
+                if rlen >= k {
+                    let sample_read = rlen >= k + 1;
                     arena.extract_ascii_into(id, buf);
                     let seq = &buf[..];
                     // M1B-01 (FB-AUD-003.2): k-mer windows crossing non-ACGT
@@ -995,6 +1397,9 @@ fn accumulate_solid_shards<K: KmerInt>(
                     let can = if rev < fwd { rev } else { fwd };
                     if tracker.window_start_valid(0) {
                         cms.add(can.to_u64());
+                        if sample_read {
+                            guard.observe(can);
+                        }
                     }
 
                     for i in k..seq.len() {
@@ -1006,6 +1411,9 @@ fn accumulate_solid_shards<K: KmerInt>(
                         tracker.observe_ascii(i, seq[i]);
                         if tracker.window_start_valid(i - k + 1) {
                             cms.add(can.to_u64());
+                            if sample_read {
+                                guard.observe(can);
+                            }
                         }
                     }
                 }
@@ -1013,8 +1421,41 @@ fn accumulate_solid_shards<K: KmerInt>(
         );
     }
 
-    // Also populate with prior contigs (with guaranteed solid weight)
-    for c in contigs {
+    // Derive adaptive `min_trans_cov(k)` strictly from read k-mers when no
+    // explicit caller/CLI override (`target_solid_cov = Some(t)`) is provided.
+    let (t_solid, min_trans_cov) = if let Some(t) = target_solid_cov {
+        (t.min(15), t as u16)
+    } else {
+        let counters = hist_counters.expect("hist_counters initialized when target_solid_cov=None");
+        let stride = counters.stride;
+        let (hist, overflow) = counters.into_histogram();
+        let est = derive_adaptive_min_trans_cov_from_hist(&hist, overflow, stride);
+        eprintln!(
+            "[DIAG_ADAPTIVE] k={} min_trans_cov={} mode={} valley={} sampled={} stride=1/{} hist1..12={:?}",
+            k, est.min_trans_cov, est.genomic_mode, est.histogram_valley, est.sampled_kmers, est.sample_stride, &hist[1..=12]
+        );
+        tracing::info!(
+            "[ADAPTIVE_THRESHOLD] k={}: min_trans_cov={} (mode={}, valley={}, sampled_kmers={}, stride=1/{})",
+            k,
+            est.min_trans_cov,
+            est.genomic_mode,
+            est.histogram_valley,
+            est.sampled_kmers,
+            est.sample_stride
+        );
+        let gate_u8 = (est.min_trans_cov as u8).min(15);
+        (gate_u8, est.min_trans_cov)
+    };
+    // CMS counters saturate at 15, so a higher gate cannot see a larger count.
+    let gate = (min_trans_cov as u8).min(15);
+
+    // Pass 1b: Mark prior-contig k-mers in CMS up to `gate` AFTER computing
+    // the read-only adaptive histogram, so reads overlapping low-depth prior
+    // contigs still pass `gate` and record their exact read coverage in Pass 2
+    // without distorting the read histogram or inflating `cov` by `+100`.
+    let cms_prior_reps = gate.max(t_solid).min(15);
+    for contig in contigs {
+        let c = contig.seq;
         if c.len() >= k {
             let mut tracker = NonAcgtWindowTracker::new();
             tracker.observe_slice(0, &c[..k]);
@@ -1022,7 +1463,7 @@ fn accumulate_solid_shards<K: KmerInt>(
             let mut rev = fwd.rev_comp(k);
             let can = if rev < fwd { rev } else { fwd };
             if tracker.window_start_valid(0) {
-                for _ in 0..10 {
+                for _ in 0..cms_prior_reps {
                     cms.add(can.to_u64());
                 }
             }
@@ -1034,7 +1475,7 @@ fn accumulate_solid_shards<K: KmerInt>(
                 let can = if rev < fwd { rev } else { fwd };
                 tracker.observe_ascii(i, c[i]);
                 if tracker.window_start_valid(i - k + 1) {
-                    for _ in 0..10 {
+                    for _ in 0..cms_prior_reps {
                         cms.add(can.to_u64());
                     }
                 }
@@ -1050,15 +1491,6 @@ fn accumulate_solid_shards<K: KmerInt>(
     );
     log_build_rss(k, "after_cms", rss_base);
 
-    // Adaptive solid threshold. Mask threshold stays on the historical rule.
-    let t_solid = target_solid_cov.unwrap_or(2);
-    let min_trans_cov = if let Some(t) = target_solid_cov {
-        t as u16
-    } else {
-        3
-    };
-    // CMS counters saturate at 15, so a higher gate cannot see a larger count.
-    let gate = (min_trans_cov as u8).min(15);
     let hint = bucket_capacity_hint(est_g);
 
     let t_accum = Instant::now();
@@ -1125,7 +1557,7 @@ fn accumulate_solid_shards<K: KmerInt>(
     // `vmrss_mb` here is post-trim instantaneous RSS. `vmhwm_mb` is still the
     // process peak and is not replaced by the trimmed value.
     log_build_rss(k, "after_freeze_post_trim", rss_base);
-    shards
+    (shards, min_trans_cov)
 }
 
 /// Total workspace cap (16 MiB) for bounded endpoint-witness recounting across
@@ -1990,7 +2422,7 @@ fn probe_directed_cycle<K: KmerInt>(
     shards: &mut [SortedSolidKmerShard<K>],
     start_kmer: K,
     k: usize,
-) -> Option<(Vec<u8>, f32)> {
+) -> Option<(Vec<u8>, f32, bool)> {
     let s0 = shard_idx(start_kmer);
     let n0 = *shards[s0].get(&start_kmer)?;
     let fwd_out = n0.mask & 0x0F;
@@ -2034,6 +2466,7 @@ fn probe_directed_cycle<K: KmerInt>(
     let mut curr = start_dir;
     let mut total_cov = 0u64;
     let mut cov_points = 0u64;
+    let mut has_prior = false;
 
     loop {
         let s_c = shard_idx(curr.kmer);
@@ -2095,6 +2528,10 @@ fn probe_directed_cycle<K: KmerInt>(
             return None;
         }
 
+        if n_c.is_prior && n_next.is_prior {
+            has_prior = true;
+        }
+
         path_seq.push(match next_b {
             0 => b'A',
             1 => b'C',
@@ -2114,7 +2551,7 @@ fn probe_directed_cycle<K: KmerInt>(
             {
                 let seq = canonicalize_circular_seq(&path_seq[..period_len]);
                 let cov = (total_cov as f32 / cov_points as f32).max(1.0);
-                return Some((seq, cov));
+                return Some((seq, cov, has_prior));
             }
             rollback(shards, probe_marks);
             return None;
@@ -2128,16 +2565,16 @@ fn probe_directed_cycle<K: KmerInt>(
 
 /// Extends linearly forward from `(start_dir, first_b)` after marking that
 /// initial transition and its twin, stopping at any boundary, missing node, or
-/// already-visited transition. Returns appended bases, summed coverage, and
+/// already-visited transition. Returns appended bases, summed coverage,
 /// k-mer count (excluding the initial `start_dir` k-mer unless `include_start`
-/// is set).
+/// is set), and whether any walked transition connected two prior-contig k-mers.
 fn walk_linear_extension<K: KmerInt>(
     shards: &mut [SortedSolidKmerShard<K>],
     k: usize,
     start_dir: DirKmer<K>,
     first_b: u8,
     include_start: bool,
-) -> (Vec<u8>, u64, u64) {
+) -> (Vec<u8>, u64, u64, bool) {
     let s_u = shard_idx(start_dir.kmer);
     let node_u = *shards[s_u].get(&start_dir.kmer).unwrap();
     let edge_bit_u = if !start_dir.is_rc {
@@ -2164,8 +2601,12 @@ fn walk_linear_extension<K: KmerInt>(
     let mut curr = DirKmer::new(next_can, next_is_rc);
 
     let twin_edge = if !curr.is_rc { rc_first + 4 } else { rc_first };
+    let mut has_prior = false;
     if let Some(n_curr) = shards[shard_idx(curr.kmer)].get_mut(&curr.kmer) {
         n_curr.visited |= 1 << twin_edge;
+        if node_u.is_prior && n_curr.is_prior {
+            has_prior = true;
+        }
     }
 
     let mut ext = Vec::new();
@@ -2221,6 +2662,9 @@ fn walk_linear_extension<K: KmerInt>(
             let twin_e = if !next_curr.is_rc { rc_p + 4 } else { rc_p };
             if let Some(n_next) = shards[shard_idx(next_curr.kmer)].get_mut(&next_curr.kmer) {
                 n_next.visited |= 1 << twin_e;
+                if n_c.is_prior && n_next.is_prior {
+                    has_prior = true;
+                }
             }
 
             ext.push(match next_b {
@@ -2238,7 +2682,7 @@ fn walk_linear_extension<K: KmerInt>(
         }
     }
 
-    (ext, total_cov, cov_points)
+    (ext, total_cov, cov_points, has_prior)
 }
 
 /// Recovers any representable linear paths remaining unvisited after failed
@@ -2275,7 +2719,7 @@ fn walk_residual_linear<K: KmerInt>(
                     if is_rc {
                         center = reverse_complement_ascii(&center);
                     }
-                    let (fwd_ext, mut total_cov, mut cov_points) =
+                    let (fwd_ext, mut total_cov, mut cov_points, mut has_prior) =
                         walk_linear_extension(shards, k, u, b, true);
 
                     // If the starting k-mer also has an unvisited incoming 1-in/1-out
@@ -2300,11 +2744,12 @@ fn walk_residual_linear<K: KmerInt>(
                         if rev_in.count_ones() == 1 && rev_out.count_ones() == 1 {
                             let back_b = rev_out.trailing_zeros() as u8;
                             if (rev_vis & (1 << back_b)) == 0 {
-                                let (back_ext, b_cov, b_pts) =
+                                let (back_ext, b_cov, b_pts, back_prior) =
                                     walk_linear_extension(shards, k, u.twin(), back_b, false);
                                 prefix = reverse_complement_ascii(&back_ext);
                                 total_cov += b_cov;
                                 cov_points += b_pts;
+                                has_prior |= back_prior;
                             }
                         }
                     }
@@ -2321,6 +2766,7 @@ fn walk_residual_linear<K: KmerInt>(
                         seq: canonicalize_linear_seq(path_seq),
                         cov: (total_cov as f32 / cov_points.max(1) as f32).max(1.0),
                         is_circular: false,
+                        is_prior_contig: has_prior,
                         closure_support: 0,
                     });
                 }
@@ -2736,6 +3182,7 @@ fn finalize_and_link_unitigs(
         let node_id = idx as u32;
         let seq_id = graph.arena.push_seq(&raw.seq);
         let mut node = UnitigNode::new(node_id, seq_id, raw.seq.len() as u32, raw.cov);
+        node.is_prior_contig = raw.is_prior_contig;
         if raw.is_circular {
             assert!(
                 raw.closure_support > 0 && raw.closure_support >= min_trans_cov as u32,
@@ -2913,9 +3360,35 @@ pub fn build_cdbg_with_contigs<K: KmerInt>(
 
 /// Builds a Compacted De Bruijn Graph (cDBG) from the `ReadBank`, optional prior contigs,
 /// and calibrated genome size.
+///
+/// When `target_solid_cov` is `None`, `min_trans_cov(k)` is derived adaptively
+/// from the read k-mer coverage histogram (`M1D-02` / `FB-AUD-009.1`). Passing
+/// `Some(t)` respects the explicit caller/CLI override verbatim.
 pub fn build_cdbg_with_contigs_ext<K: KmerInt>(
     bank: &ReadBank,
     contigs: &[Vec<u8>],
+    k: usize,
+    target_solid_cov: Option<u8>,
+    genome_size: Option<u64>,
+) -> CdbgGraph {
+    let prior: Vec<PriorContig<'_>> = contigs
+        .iter()
+        .map(|c| PriorContig {
+            seq: c.as_slice(),
+            prior_cov: None,
+        })
+        .collect();
+    build_cdbg_with_prior_contigs_ext::<K>(bank, &prior, k, target_solid_cov, genome_size)
+}
+
+/// Builds a Compacted De Bruijn Graph (cDBG) from the `ReadBank`, prior-stage
+/// contigs with optional inherited coverage fallback, and calibrated genome size.
+///
+/// Prior-contig transitions are protected via explicit `prior_mask` /
+/// `is_prior_contig` flags rather than synthetic `+100` coverage inflation.
+pub fn build_cdbg_with_prior_contigs_ext<K: KmerInt>(
+    bank: &ReadBank,
+    contigs: &[PriorContig<'_>],
     k: usize,
     target_solid_cov: Option<u8>,
     genome_size: Option<u64>,
@@ -2933,7 +3406,7 @@ pub fn build_cdbg_with_contigs_ext<K: KmerInt>(
 
 fn build_cdbg_with_recount_config<K: KmerInt>(
     bank: &ReadBank,
-    contigs: &[Vec<u8>],
+    contigs: &[PriorContig<'_>],
     k: usize,
     target_solid_cov: Option<u8>,
     genome_size: Option<u64>,
@@ -2941,12 +3414,8 @@ fn build_cdbg_with_recount_config<K: KmerInt>(
 ) -> (CdbgGraph, RecountStats) {
     let t_build = Instant::now();
     let rss_base = sample_proc_rss();
-    let min_trans_cov: u16 = if let Some(t) = target_solid_cov {
-        t as u16
-    } else {
-        3
-    };
-    let mut shards = accumulate_solid_shards::<K>(bank, contigs, k, target_solid_cov, genome_size);
+    let (mut shards, min_trans_cov) =
+        accumulate_solid_shards_internal::<K>(bank, contigs, k, target_solid_cov, genome_size);
     let t_walk = Instant::now();
 
     // Steps 4 and 5 collect candidates with deterministic walk ordinals. Node
@@ -2997,7 +3466,7 @@ fn build_cdbg_with_recount_config<K: KmerInt>(
                 if u.is_rc {
                     path_seq = reverse_complement_ascii(&path_seq);
                 }
-                let (ext, total_cov, cov_points) =
+                let (ext, total_cov, cov_points, has_prior) =
                     walk_linear_extension(&mut shards, k, u, b, true);
                 path_seq.extend_from_slice(&ext);
 
@@ -3009,6 +3478,7 @@ fn build_cdbg_with_recount_config<K: KmerInt>(
                     seq: final_seq,
                     cov,
                     is_circular: false,
+                    is_prior_contig: has_prior,
                     closure_support: 0,
                 });
             }
@@ -3020,13 +3490,14 @@ fn build_cdbg_with_recount_config<K: KmerInt>(
     for s in 0..NUM_SHARDS {
         let kmers_in_shard: Vec<K> = shards[s].kmers().to_vec();
         for kmer in kmers_in_shard {
-            if let Some((seq, cov)) = probe_directed_cycle(&mut shards, kmer, k) {
+            if let Some((seq, cov, has_prior)) = probe_directed_cycle(&mut shards, kmer, k) {
                 let ordinal = raw_unitigs.len();
                 raw_unitigs.push(RawUnitig {
                     ordinal,
                     seq,
                     cov,
                     is_circular: true,
+                    is_prior_contig: has_prior,
                     closure_support: 0,
                 });
             }
@@ -3300,6 +3771,7 @@ mod tests {
                 cov: i as u16,
                 mask: 0x11,
                 visited: 0,
+                is_prior: false,
             })
             .collect();
         let mut shard = SortedSolidKmerShard::from_sorted(keys.clone(), nodes, k);
@@ -3823,20 +4295,19 @@ mod tests {
     ) -> Vec<Vec<(K, u16, u8)>> {
         let mut cov: BTreeMap<K, u32> = BTreeMap::new();
         let mut lanes: BTreeMap<K, [u32; 8]> = BTreeMap::new();
-        let mut bump = |kmer: K, edge: u8, dc: u32, de: u32| {
-            *cov.entry(kmer).or_insert(0) += dc;
-            lanes.entry(kmer).or_default()[edge as usize] += de;
-        };
+        let mut prior_masks: BTreeMap<K, u8> = BTreeMap::new();
         for &(kmer, edge) in events {
-            bump(kmer, edge, 1, 1);
+            *cov.entry(kmer).or_insert(0) += 1;
+            lanes.entry(kmer).or_default()[edge as usize] += 1;
         }
         for &(kmer, edge) in priors {
-            bump(kmer, edge, 100, 1000);
+            cov.entry(kmer).or_insert(0);
+            *prior_masks.entry(kmer).or_insert(0) |= 1 << edge;
         }
         let mut shards = vec![Vec::new(); NUM_SHARDS];
         for (kmer, total_cov) in cov {
             let counts = lanes.remove(&kmer).unwrap_or([0; 8]);
-            let mut mask = 0u8;
+            let mut mask = prior_masks.remove(&kmer).unwrap_or(0);
             for e in 0..8 {
                 let saturated = std::cmp::min(counts[e], u16::MAX as u32) as u16;
                 if saturated >= min_trans {
@@ -3847,7 +4318,8 @@ mod tests {
                 continue;
             }
             let c_sat = std::cmp::min(total_cov, u16::MAX as u32) as u16;
-            shards[shard_idx(kmer)].push((kmer, (c_sat / 2).max(1), mask));
+            let final_cov = if c_sat > 0 { (c_sat / 2).max(1) } else { 1 };
+            shards[shard_idx(kmer)].push((kmer, final_cov, mask));
         }
         for shard in &mut shards {
             shard.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -3889,9 +4361,7 @@ mod tests {
         with_threads(threads, || {
             let owners = broadcast_aggregate_with(k, hint, block_len, |owners, worker| {
                 for &(kmer, edge) in priors {
-                    if bucket_of(kmer, k) % worker.workers == worker.me {
-                        worker.observe_weighted(owners, kmer, edge, 100, 1000);
-                    }
+                    worker.observe_prior(owners, kmer, edge, 0);
                 }
                 let mut seen = 0usize;
                 for (i, &(kmer, edge)) in events.iter().enumerate() {
@@ -3963,6 +4433,14 @@ mod tests {
                 }
             }
         }
+        let (t_solid, min_trans_cov) = if let Some(t) = target_solid_cov {
+            (t.min(15), t as u16)
+        } else {
+            let est = estimate_adaptive_min_trans_cov::<K>(bank, k);
+            let gate_u8 = (est.min_trans_cov as u8).min(15);
+            (gate_u8, est.min_trans_cov)
+        };
+        let cms_prior_reps = (min_trans_cov as u8).min(15).max(t_solid).min(15);
         for c in contigs {
             if c.len() < k {
                 continue;
@@ -3970,7 +4448,7 @@ mod tests {
             let mut fwd = K::from_ascii(&c[0..k]);
             let mut rev = fwd.rev_comp(k);
             let can = if rev < fwd { rev } else { fwd };
-            for _ in 0..10 {
+            for _ in 0..cms_prior_reps {
                 cms.add(can.to_u64());
             }
             for i in k..c.len() {
@@ -3979,18 +4457,12 @@ mod tests {
                 fwd = next_fwd;
                 rev = next_rev;
                 let can = if rev < fwd { rev } else { fwd };
-                for _ in 0..10 {
+                for _ in 0..cms_prior_reps {
                     cms.add(can.to_u64());
                 }
             }
         }
 
-        let t_solid = target_solid_cov.unwrap_or(2);
-        let min_trans_cov = if let Some(t) = target_solid_cov {
-            t as u16
-        } else {
-            3
-        };
         let mut acc: FxHashMap<K, KmerAcc> = FxHashMap::default();
         for c in contigs {
             if c.len() < k + 1 {
@@ -4012,11 +4484,11 @@ mod tests {
                     (v_fwd, false)
                 };
                 let edge_u = if !u_rc { base } else { base + 4 };
-                apply_acc(&mut acc, u_can, edge_u, 100, 1000);
+                apply_prior(&mut acc, u_can, edge_u, 0);
                 let pred = ASCII_TO_2BIT[c[i] as usize];
                 let rc_p = 3 - pred;
                 let edge_v = if !v_rc { rc_p + 4 } else { rc_p };
-                apply_acc(&mut acc, v_can, edge_v, 100, 1000);
+                apply_prior(&mut acc, v_can, edge_v, 0);
                 u_fwd = v_fwd;
                 u_rev = v_rev;
                 u_can = v_can;
@@ -4073,21 +4545,8 @@ mod tests {
             .map(|bag| {
                 let mut entries: Vec<(K, SolidKmerNode)> = Vec::with_capacity(bag.len());
                 for (kmer, rec) in bag {
-                    let mut mask = 0u8;
-                    for e in 0..8 {
-                        if rec.edge_counts[e] as u16 >= min_trans_cov {
-                            mask |= 1 << e;
-                        }
-                    }
-                    if mask != 0 {
-                        entries.push((
-                            kmer,
-                            SolidKmerNode {
-                                cov: (rec.cov / 2).max(1),
-                                mask,
-                                visited: 0,
-                            },
-                        ));
+                    if let Some(node) = solid_node_from_acc(&rec, min_trans_cov) {
+                        entries.push((kmer, node));
                     }
                 }
                 entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -4209,15 +4668,15 @@ mod tests {
         );
         assert_eq!(
             expect_one(&expected, exact),
-            ((7_168u32 + 100) as u16 / 2, 1 << exact_edge)
+            (7_168u16 / 2, 1 << exact_edge)
         );
         assert!(expected.iter().flatten().all(|&(key, _, _)| key != dropped));
         assert_eq!(
             expect_one(&expected, kept3),
             ((3u16 / 2).max(1), 1 << keep_edge)
         );
-        assert_eq!(expect_one(&expected, prior_only), (100 / 2, 1 << 0));
-        assert_eq!(expect_one(&expected, two_lane), ((100 + 2) / 2, 1 << 0));
+        assert_eq!(expect_one(&expected, prior_only), (1, 1 << 0));
+        assert_eq!(expect_one(&expected, two_lane), (1, 1 << 0));
 
         let mut reversed = events.clone();
         reversed.reverse();
@@ -4824,8 +5283,7 @@ mod tests {
     fn test_target_solid_cov_none_matches_unpruned_survivors() {
         let k = 21usize;
         let mut reads = Vec::new();
-        let mut present = Vec::new();
-        let mut absent = Vec::new();
+        let mut keyed_reads = Vec::new();
         for (mult, seed) in [(1u64, 0x1111u64), (2, 0x2222), (3, 0x3333), (4, 0x4444)] {
             let read = dna_seq(k + 1, seed);
             let fwd = <u64 as KmerInt>::from_ascii(&read[..k]);
@@ -4835,19 +5293,29 @@ mod tests {
             let (v_fwd, v_rev) = <u64 as KmerInt>::roll_next(fwd, rev, base, k);
             let v_can = if v_rev < v_fwd { v_rev } else { v_fwd };
             assert_ne!(can, v_can, "seed {seed:#x} collapsed both windows");
-            if mult >= 3 {
-                present.push(can);
-                present.push(v_can);
-            } else {
-                absent.push(can);
-                absent.push(v_can);
-            }
+            keyed_reads.push((mult, can, v_can));
             for _ in 0..mult {
                 reads.push(read.clone());
             }
         }
         let contig = dna_seq(k + 12, 0xC0FF);
         let bank = fill_bank(&reads, 1);
+        let adaptive_min = estimate_adaptive_min_trans_cov::<u64>(&bank, k).min_trans_cov as u64;
+        assert_eq!(
+            adaptive_min, ADAPTIVE_MIN_TRANS_COV_FLOOR as u64,
+            "tiny low-depth fixture should use the adaptive floor (2)"
+        );
+        let mut present = Vec::new();
+        let mut absent = Vec::new();
+        for (mult, can, v_can) in keyed_reads {
+            if mult >= adaptive_min {
+                present.push(can);
+                present.push(v_can);
+            } else {
+                absent.push(can);
+                absent.push(v_can);
+            }
+        }
         let reference =
             reference_solid_shards::<u64>(&bank, &[contig.clone()], k, None, Some(80_000));
         let expected = payload_vectors(&reference);
@@ -4864,12 +5332,15 @@ mod tests {
         }
         let flat: Vec<u64> = expected.iter().flatten().map(|row| row.0).collect();
         for key in present {
-            assert!(flat.contains(&key), "multiplicity >= 3 must survive");
+            assert!(
+                flat.contains(&key),
+                "multiplicity >= {adaptive_min} must survive"
+            );
         }
         for key in &absent {
             assert!(
                 !flat.contains(key),
-                "multiplicity < 3 must be absent from both paths"
+                "multiplicity < {adaptive_min} must be absent from both paths"
             );
         }
 
@@ -4997,6 +5468,7 @@ mod tests {
                 },
                 cov: 20.0,
                 is_circular: is_circ,
+                is_prior_contig: false,
                 closure_support: 0,
             })
             .collect();
@@ -5486,6 +5958,7 @@ mod tests {
             seq: b"ACGAC".to_vec(),
             cov: 10.0,
             is_circular: true,
+            is_prior_contig: false,
             closure_support: 0,
         }];
         let mut st = RecountStats::default();
@@ -5667,6 +6140,7 @@ mod tests {
                             cov: 10,
                             mask: 0xFF,
                             visited: 0,
+                            is_prior: false,
                         };
                         kmers.len()
                     ];
@@ -5754,6 +6228,7 @@ mod tests {
                     seq,
                     cov: 10.0,
                     is_circular: true,
+                    is_prior_contig: false,
                     closure_support: 0,
                 });
             }
@@ -5836,6 +6311,7 @@ mod tests {
                     seq: seq.clone(),
                     cov: 10.0,
                     is_circular: false,
+                    is_prior_contig: false,
                     closure_support: 0,
                 })
                 .collect();
@@ -5884,6 +6360,7 @@ mod tests {
                         seq: seq.clone(),
                         cov: 10.0,
                         is_circular: false,
+                        is_prior_contig: false,
                         closure_support: 0,
                     });
                 }
@@ -6046,12 +6523,12 @@ mod tests {
             let can = if rc < km { rc } else { km };
             buckets[shard_idx(can)].push(can);
         };
-        push_canon(u64::from_ascii(&c_seam[..k]));
-        push_canon(u64::from_ascii(&c_seam[1..k + 1]));
+        push_canon(<u64 as KmerInt>::from_ascii(&c_seam[..k]));
+        push_canon(<u64 as KmerInt>::from_ascii(&c_seam[1..k + 1]));
 
-        let prev_fwd = u64::from_ascii(&l_seq[..k]);
+        let prev_fwd = <u64 as KmerInt>::from_ascii(&l_seq[..k]);
         let prev_rev = prev_fwd.rev_comp(k);
-        let u_fwd = u64::from_ascii(&l_seq[1..k + 1]);
+        let u_fwd = <u64 as KmerInt>::from_ascii(&l_seq[1..k + 1]);
         let u_rev = u_fwd.rev_comp(k);
         push_canon(prev_fwd);
         push_canon(u_fwd);
@@ -6071,6 +6548,7 @@ mod tests {
                         cov: 10,
                         mask: 0xFF,
                         visited: 0,
+                        is_prior: false,
                     };
                     kmers.len()
                 ];
@@ -6102,6 +6580,7 @@ mod tests {
                 seq: c_seq.clone(),
                 cov: 10.0,
                 is_circular: true,
+                is_prior_contig: false,
                 closure_support: 0,
             }];
             let mut seam_stats = RecountStats::default();
@@ -6120,6 +6599,7 @@ mod tests {
                 seq: l_seq.clone(),
                 cov: 10.0,
                 is_circular: false,
+                is_prior_contig: false,
                 closure_support: 0,
             }];
             let mut lin_stats = RecountStats::default();
@@ -6137,5 +6617,236 @@ mod tests {
             assert_eq!(ev.get_slot(0, false, 1, 2), 0);
             assert_eq!(ev.get_slot(0, false, 0, 0), 0);
         });
+    }
+
+    #[test]
+    fn test_m1d02_adaptive_min_trans_cov_30x_vs_150x_and_low_copy_plasmid() {
+        // M1D-02 (FB-AUD-009.1): verify adaptive `min_trans_cov(k)` derived from
+        // the read k-mer coverage histogram:
+        //   (a) stays at the floor (2) at 30x depth so valleys do not collapse;
+        //   (b) scales upward with depth at 150x (filtering recurrent error k-mers)
+        //       while staying safely below a ~0.27x low-copy plasmid (~40x reads);
+        //   (c) is strictly deterministic across thread counts (`-t 1` vs `-t 4`).
+        let k = 31usize;
+        let read_len = 150usize;
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let chrom = dna_seq(10_000, 0xD002_0001);
+        let plasmid = dna_seq(2_000, 0xD002_0002);
+
+        let sim_circular_reads = |bank: &mut ReadBank, genome: &[u8], depth: usize, seed: u64| {
+            let n_reads = (genome.len() * depth) / read_len;
+            let mut rng = seed;
+            let mut read = Vec::with_capacity(read_len);
+            for i in 0..n_reads {
+                rng = splitmix64(rng.wrapping_add(i as u64).wrapping_add(1));
+                let start = (rng as usize) % genome.len();
+                read.clear();
+                for j in 0..read_len {
+                    let base = genome[(start + j) % genome.len()];
+                    if splitmix64(rng ^ ((j as u64).wrapping_mul(0x9E37_79B9))) % 100 == 0 {
+                        let idx = ASCII_TO_2BIT[base as usize] as usize;
+                        let alt = 1 + (splitmix64(rng.wrapping_add(j as u64 * 31)) % 3) as usize;
+                        read.push(alphabet[(idx + alt) % 4]);
+                    } else {
+                        read.push(base);
+                    }
+                }
+                bank.merged_reads.push_seq(&read);
+            }
+        };
+
+        let mut bank_30x = ReadBank::new();
+        sim_circular_reads(&mut bank_30x, &chrom, 30, 0x3030_0001);
+
+        let mut bank_150x = ReadBank::new();
+        sim_circular_reads(&mut bank_150x, &chrom, 150, 0x1500_0001);
+        // Low-copy plasmid (~0.27x of 150x chromosome depth).
+        sim_circular_reads(&mut bank_150x, &plasmid, 40, 0x1500_0002);
+
+        let est_30x = estimate_adaptive_min_trans_cov::<u64>(&bank_30x, k);
+        let est_150x_t1 = with_threads(1, || estimate_adaptive_min_trans_cov::<u64>(&bank_150x, k));
+        let est_150x_t4 = with_threads(4, || estimate_adaptive_min_trans_cov::<u64>(&bank_150x, k));
+        assert_eq!(
+            est_150x_t1, est_150x_t4,
+            "adaptive threshold estimate must be deterministic across thread counts"
+        );
+
+        assert_eq!(
+            est_30x.min_trans_cov, ADAPTIVE_MIN_TRANS_COV_FLOOR,
+            "30x fixture must use floor min_trans_cov=2 (got {:?})",
+            est_30x
+        );
+        assert!(
+            (10..=28).contains(&est_30x.genomic_mode),
+            "30x genomic k-mer mode out of expected band: {:?}",
+            est_30x
+        );
+        assert!(
+            est_150x_t1.min_trans_cov > est_30x.min_trans_cov,
+            "150x adaptive min_trans_cov ({}) must exceed 30x ({})",
+            est_150x_t1.min_trans_cov,
+            est_30x.min_trans_cov
+        );
+        assert!(
+            (4..=ADAPTIVE_MIN_TRANS_COV_CEIL).contains(&est_150x_t1.min_trans_cov),
+            "150x adaptive min_trans_cov must stay in [4, {}] (got {:?})",
+            ADAPTIVE_MIN_TRANS_COV_CEIL,
+            est_150x_t1
+        );
+        assert!(
+            (65..=125).contains(&est_150x_t1.genomic_mode),
+            "150x genomic k-mer mode out of expected band: {:?}",
+            est_150x_t1
+        );
+
+        // Verify full adaptive cDBG builds cleanly at 30x and 150x (preserving the
+        // low-copy plasmid) with `-t 1 == -t 4` bit-identity.
+        let g_30x = build_cdbg::<u64>(&bank_30x, k, None);
+        assert_valid_built_graph(&g_30x);
+        assert!(
+            g_30x.total_active_bases() >= 9_500,
+            "30x adaptive build must preserve the 10 kb chromosome without collapse (got {} bp)",
+            g_30x.total_active_bases()
+        );
+
+        let g_150x_t1 = with_threads(1, || build_cdbg::<u64>(&bank_150x, k, None));
+        let g_150x_t4 = with_threads(4, || build_cdbg::<u64>(&bank_150x, k, None));
+        assert_valid_built_graph(&g_150x_t1);
+        assert_eq!(
+            graph_snapshot(&g_150x_t1),
+            graph_snapshot(&g_150x_t4),
+            "adaptive cDBG build must be bit-identical across thread counts"
+        );
+
+        let graph_has_marker = |g: &CdbgGraph, marker: &[u8]| -> bool {
+            let rc = reverse_complement_ascii(marker);
+            g.nodes.iter().any(|n| {
+                if n.is_deleted {
+                    return false;
+                }
+                let seq = g.get_unitig_seq(n.id);
+                let mut doubled = seq.clone();
+                if n.is_circular {
+                    doubled.extend_from_slice(&seq);
+                }
+                doubled
+                    .windows(marker.len())
+                    .any(|w| w == marker || w == rc.as_slice())
+            })
+        };
+        let chrom_marker = &chrom[4_000..4_060];
+        let plasmid_marker = &plasmid[900..960];
+        assert!(
+            graph_has_marker(&g_150x_t1, chrom_marker),
+            "150x adaptive build must retain chromosome sequence"
+        );
+        assert!(
+            graph_has_marker(&g_150x_t1, plasmid_marker),
+            "150x adaptive build must retain low-copy plasmid sequence"
+        );
+    }
+
+    #[test]
+    fn test_m1d02_prior_contig_protection_without_cov_inflation() {
+        // M1D-02 (FB-AUD-009.1): prior contigs are protected via explicit
+        // `prior_mask` -> `is_prior` -> `is_prior_contig` flags without adding
+        // `+100` to read-derived `kmer_cov`. `prior_cov` is used strictly as a
+        // fallback when zero reads cover a prior-contig k-mer.
+        let k = 31usize;
+        let prior_with_reads = dna_seq(500, 0x9A01_0001);
+        let prior_interior_only = dna_seq(500, 0x9A01_0002);
+        let prior_no_hint = dna_seq(500, 0x9A01_0003);
+        let read_only = dna_seq(500, 0x9A01_0004);
+
+        let mut bank = ReadBank::new();
+        for _ in 0..12 {
+            bank.merged_reads.push_seq(&prior_with_reads);
+            bank.merged_reads.push_seq(&read_only);
+        }
+
+        let priors = [
+            PriorContig {
+                seq: prior_with_reads.as_slice(),
+                prior_cov: Some(20.0),
+            },
+            PriorContig {
+                seq: prior_interior_only.as_slice(),
+                prior_cov: Some(25.0),
+            },
+            PriorContig {
+                seq: prior_no_hint.as_slice(),
+                prior_cov: None,
+            },
+        ];
+
+        let g_t1 = with_threads(1, || {
+            build_cdbg_with_prior_contigs_ext::<u64>(&bank, &priors, k, Some(4), Some(50_000))
+        });
+        let g_t4 = with_threads(4, || {
+            build_cdbg_with_prior_contigs_ext::<u64>(&bank, &priors, k, Some(4), Some(50_000))
+        });
+        assert_valid_built_graph(&g_t1);
+        assert_eq!(
+            graph_snapshot(&g_t1),
+            graph_snapshot(&g_t4),
+            "prior-contig build must be deterministic across thread counts"
+        );
+        assert_eq!(
+            g_t1.nodes.len(),
+            4,
+            "all 3 prior contigs (including 0-read ones) and 1 read-only contig must survive"
+        );
+
+        let find_node = |raw_seq: &[u8]| -> &UnitigNode {
+            let canon = canonicalize_linear_seq(raw_seq.to_vec());
+            g_t1.nodes
+                .iter()
+                .find(|n| !n.is_deleted && g_t1.get_unitig_seq(n.id) == canon)
+                .expect("expected unitig missing from built graph")
+        };
+
+        let n_prior_reads = find_node(&prior_with_reads);
+        assert!(
+            n_prior_reads.is_prior_contig,
+            "read-covered prior contig must set is_prior_contig=true"
+        );
+        assert!(
+            (11.0..=12.5).contains(&n_prior_reads.kmer_cov),
+            "read-covered prior contig must report true ~12x read depth without +100 inflation (got {:.2})",
+            n_prior_reads.kmer_cov
+        );
+
+        let n_prior_interior = find_node(&prior_interior_only);
+        assert!(
+            n_prior_interior.is_prior_contig,
+            "0-read prior contig must set is_prior_contig=true"
+        );
+        assert!(
+            (24.5..=25.5).contains(&n_prior_interior.kmer_cov),
+            "0-read prior contig must fall back to authentic prior_cov=25.0 without +100 inflation (got {:.2})",
+            n_prior_interior.kmer_cov
+        );
+
+        let n_prior_no_hint = find_node(&prior_no_hint);
+        assert!(
+            n_prior_no_hint.is_prior_contig,
+            "0-read hintless prior contig must set is_prior_contig=true"
+        );
+        assert!(
+            (0.9..=1.1).contains(&n_prior_no_hint.kmer_cov),
+            "0-read hintless prior contig must default to 1.0 without +100 inflation (got {:.2})",
+            n_prior_no_hint.kmer_cov
+        );
+
+        let n_read_only = find_node(&read_only);
+        assert!(
+            !n_read_only.is_prior_contig,
+            "pure read-only contig must keep is_prior_contig=false"
+        );
+        assert!(
+            (11.0..=12.5).contains(&n_read_only.kmer_cov),
+            "read-only contig must report true ~12x read depth (got {:.2})",
+            n_read_only.kmer_cov
+        );
     }
 }

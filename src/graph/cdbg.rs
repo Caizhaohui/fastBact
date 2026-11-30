@@ -102,6 +102,10 @@ pub struct UnitigNode {
     pub edges_rev: SmallVec<[GraphEdge; 4]>, // Outgoing from 3' end of reverse strand
     pub is_deleted: bool,
     pub is_circular: bool,
+    /// True when this unitig carries transitions protected from a prior multi-k
+    /// stage (`M1D-02` / `FB-AUD-009.1`), replacing artificial `+100` coverage
+    /// inflation.
+    pub is_prior_contig: bool,
 }
 
 impl UnitigNode {
@@ -115,6 +119,7 @@ impl UnitigNode {
             edges_rev: SmallVec::new(),
             is_deleted: false,
             is_circular: false,
+            is_prior_contig: false,
         }
     }
 
