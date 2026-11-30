@@ -185,6 +185,10 @@ pub struct CdbgGraph {
     pub arena: BitSeqArena,
     pub nodes: Vec<UnitigNode>,
     resolver_state: ResolverLifecycleState,
+    /// Solid transition coverage threshold (`min_trans_cov(k)`) used when this
+    /// graph was built, propagated across multi-k upgrades so `k2 > k1` never
+    /// exceeds `prev_graph`'s threshold (`M1D-02` / `FB-AUD-009.1`).
+    min_trans_cov: Option<u16>,
 }
 
 impl CdbgGraph {
@@ -194,7 +198,18 @@ impl CdbgGraph {
             arena: BitSeqArena::new(),
             nodes: Vec::new(),
             resolver_state: ResolverLifecycleState::NeverRun,
+            min_trans_cov: None,
         }
+    }
+
+    #[inline(always)]
+    pub fn min_trans_cov(&self) -> Option<u16> {
+        self.min_trans_cov
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_min_trans_cov(&mut self, min_trans_cov: Option<u16>) {
+        self.min_trans_cov = min_trans_cov;
     }
 
     #[inline(always)]

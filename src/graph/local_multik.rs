@@ -251,6 +251,21 @@ fn check_multik_read_length_guard(bank: &ReadBank, k2: usize) -> Option<&'static
     None
 }
 
+/// Caps `min_trans_cov(k2)` to `<= prev_min_trans_cov` when `prev_graph`
+/// recorded its build threshold (`M1D-02` / `FB-AUD-009.1`).
+///
+/// Since `k2 > k1`, every read spans strictly fewer `k2`-mers than `k1`-mers
+/// (and carries higher per-k-mer error probability), so genuine chromosomal
+/// `k2`-mer depth is `<= k1`-mer depth. Capping prevents a high-copy plasmid
+/// peak at `k2` from ever escalating `min_trans_cov(k2)` above the `k1` stage.
+#[inline]
+fn cap_multik_min_trans_cov(raw_min_trans_cov: u16, prev_min_trans_cov: Option<u16>) -> u16 {
+    match prev_min_trans_cov {
+        Some(prev_min) if prev_min > 0 => raw_min_trans_cov.min(prev_min),
+        _ => raw_min_trans_cov,
+    }
+}
+
 /// Upgrades an existing cDBG graph from k1 to k2 with explicit genome size propagation.
 ///
 /// `simplify_params` is applied to the rebuilt graph. `None` keeps `simplify_graph`.
@@ -339,22 +354,30 @@ pub fn upgrade_multik_ext<K2: KmerInt>(
     // 2. Derive adaptive `min_trans_cov(k2)` from the full unbiased `bank`
     //    (before `filter_active_reads` strips single-copy chromosome interiors,
     //    which would otherwise skew the k-mer histogram toward high-copy
-    //    circular plasmids, multi-copy repeats, and tapered boundary windows).
+    //    circular plasmids, multi-copy repeats, and tapered boundary windows),
+    //    capped to `<= prev_graph.min_trans_cov()` since `k2`-mer depth <= `k1`.
     let adaptive_est = estimate_adaptive_min_trans_cov::<K2>(bank, k2);
-    let adaptive_min_cov = adaptive_est.min_trans_cov.min(u8::MAX as u16) as u8;
+    let prev_min_trans_cov = prev_graph.min_trans_cov();
+    let effective_min_trans_cov =
+        cap_multik_min_trans_cov(adaptive_est.min_trans_cov, prev_min_trans_cov);
+    let adaptive_min_cov = effective_min_trans_cov.min(u8::MAX as u16) as u8;
     eprintln!(
-        "[DIAG_MULTIK_ADAPTIVE] k2={} min_trans_cov={} mode={} valley={} sampled={} stride=1/{}",
+        "[DIAG_MULTIK_ADAPTIVE] k2={} min_trans_cov={} raw_min_trans_cov={} prev_min_trans_cov={:?} mode={} valley={} sampled={} stride=1/{}",
         k2,
+        effective_min_trans_cov,
         adaptive_est.min_trans_cov,
+        prev_min_trans_cov,
         adaptive_est.genomic_mode,
         adaptive_est.histogram_valley,
         adaptive_est.sampled_kmers,
         adaptive_est.sample_stride
     );
     tracing::info!(
-        "[ADAPTIVE_THRESHOLD] multik k={}: min_trans_cov={} (mode={}, valley={}, sampled_kmers={}, stride=1/{})",
+        "[ADAPTIVE_THRESHOLD] multik k={}: min_trans_cov={} (raw={}, prev={:?}, mode={}, valley={}, sampled_kmers={}, stride=1/{})",
         k2,
+        effective_min_trans_cov,
         adaptive_est.min_trans_cov,
+        prev_min_trans_cov,
         adaptive_est.genomic_mode,
         adaptive_est.histogram_valley,
         adaptive_est.sampled_kmers,
@@ -490,7 +513,9 @@ pub fn upgrade_multik_legacy<K2: KmerInt>(
         .collect();
 
     let adaptive_est = estimate_adaptive_min_trans_cov::<K2>(bank, k2);
-    let adaptive_min_cov = adaptive_est.min_trans_cov.min(u8::MAX as u16) as u8;
+    let effective_min_trans_cov =
+        cap_multik_min_trans_cov(adaptive_est.min_trans_cov, prev_graph.min_trans_cov());
+    let adaptive_min_cov = effective_min_trans_cov.min(u8::MAX as u16) as u8;
     let active_bank = filter_active_reads(bank, prev_graph);
 
     // Legacy formula from Var 1 / dac6a57: sum of prior contigs lengths
@@ -2218,6 +2243,119 @@ mod tests {
             (8.0..=30.0).contains(&resolved.kmer_cov),
             "multi-k upgraded contig must preserve realistic ~12-16x kmer_cov without +100 inflation (got {:.2})",
             resolved.kmer_cov
+        );
+    }
+
+    #[test]
+    fn test_m1d02_upgrade_multik_caps_k2_min_trans_cov_to_prev_graph() {
+        // M1D-02 (FB-AUD-009.1): `k2 > k1` transitions have depth `<= k1`, so
+        // `upgrade_multik_ext` and `upgrade_multik_legacy` must cap `k2`'s
+        // `min_trans_cov` to `<= prev_graph.min_trans_cov()`.
+        assert_eq!(cap_multik_min_trans_cov(5, Some(2)), 2);
+        assert_eq!(cap_multik_min_trans_cov(5, Some(4)), 4);
+        assert_eq!(cap_multik_min_trans_cov(2, Some(5)), 2);
+        assert_eq!(cap_multik_min_trans_cov(4, None), 4);
+        assert_eq!(cap_multik_min_trans_cov(4, Some(0)), 4);
+
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let gen = |mut state: u64, len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    state = splitmix64(state);
+                    alphabet[(state % 4) as usize]
+                })
+                .collect()
+        };
+
+        let l1 = gen(0x9002_0001, 2_500);
+        let rep = gen(0x9002_0002, 50);
+        let mid = gen(0x9002_0003, 600);
+        let r2 = gen(0x9002_0004, 2_500);
+        let mut chrom = Vec::with_capacity(l1.len() + rep.len() + mid.len() + rep.len() + r2.len());
+        chrom.extend_from_slice(&l1);
+        chrom.extend_from_slice(&rep);
+        chrom.extend_from_slice(&mid);
+        chrom.extend_from_slice(&rep);
+        chrom.extend_from_slice(&r2);
+
+        // Low-depth k1=31 bank (~20x -> min_trans_cov = 2).
+        let mut bank_k1 = ReadBank::new();
+        for _ in 0..2 {
+            for start in (0..=chrom.len() - 150).step_by(15) {
+                bank_k1.merged_reads.push_seq(&chrom[start..start + 150]);
+            }
+            bank_k1.merged_reads.push_seq(&chrom[chrom.len() - 150..]);
+        }
+
+        let mut base_graph = build_cdbg::<u64>(&bank_k1, 31, None);
+        simplify_graph(&mut base_graph);
+        assert_eq!(
+            base_graph.min_trans_cov(),
+            Some(2),
+            "k1=31 low-depth graph must record min_trans_cov = 2"
+        );
+
+        // Construct a k2=63 bank whose raw adaptive estimator returns >= 3
+        // (simulating a pathological high-copy plasmid dominating k2=63 reads)
+        // while keeping the low-depth chromosome reads in `bank_k2`.
+        let mut bank_k2 = bank_k1.clone();
+        let plasmid = gen(0x9002_9999, 8_000);
+        let read_len = 150usize;
+        let mut rng = 0xCAFE_BEEFu64;
+        let n_plasmid_reads = (plasmid.len() * 240) / read_len;
+        let mut read = Vec::with_capacity(read_len);
+        for i in 0..n_plasmid_reads {
+            rng = splitmix64(rng.wrapping_add(i as u64).wrapping_add(1));
+            let start = (rng as usize) % plasmid.len();
+            read.clear();
+            for j in 0..read_len {
+                let base = plasmid[(start + j) % plasmid.len()];
+                if splitmix64(rng ^ ((j as u64).wrapping_mul(0x9E37_79B9))) % 200 == 0 {
+                    let idx = match base {
+                        b'A' => 0usize,
+                        b'C' => 1,
+                        b'G' => 2,
+                        _ => 3,
+                    };
+                    let alt = 1 + (splitmix64(rng.wrapping_add(j as u64 * 31)) % 3) as usize;
+                    read.push(alphabet[(idx + alt) % 4]);
+                } else {
+                    read.push(base);
+                }
+            }
+            bank_k2.merged_reads.push_seq(&read);
+        }
+
+        let raw_k2_est = estimate_adaptive_min_trans_cov::<u128>(&bank_k2, 63);
+        assert!(
+            raw_k2_est.min_trans_cov > 2,
+            "test precondition: raw k2=63 estimate must exceed prev_graph min_trans_cov=2 (got {:?})",
+            raw_k2_est
+        );
+
+        let mut g_ext = base_graph.clone();
+        let res_ext = upgrade_multik_ext::<u128>(&mut g_ext, &bank_k2, 63, Some(50_000), None);
+        assert!(res_ext.executed, "upgrade_multik_ext must execute");
+        assert_eq!(
+            g_ext.min_trans_cov(),
+            Some(2),
+            "upgrade_multik_ext must cap k2 min_trans_cov to prev_graph's 2"
+        );
+        assert!(
+            g_ext
+                .nodes
+                .iter()
+                .any(|n| !n.is_deleted && !n.is_circular && n.seq_len >= 5_500),
+            "capped k2=63 upgrade must preserve and resolve the ~5.7 kb chromosome"
+        );
+
+        let mut g_leg = base_graph;
+        let res_leg = upgrade_multik_legacy::<u128>(&mut g_leg, &bank_k2, 63, None);
+        assert!(res_leg.executed, "upgrade_multik_legacy must execute");
+        assert_eq!(
+            g_leg.min_trans_cov(),
+            Some(2),
+            "upgrade_multik_legacy must cap k2 min_trans_cov to prev_graph's 2"
         );
     }
 }

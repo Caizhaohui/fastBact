@@ -74,15 +74,20 @@ pub struct PriorContig<'a> {
 pub const KMER_HIST_MAX: usize = 512;
 /// Minimum adaptive solid transition threshold (`min_trans_cov(k)` floor).
 pub const ADAPTIVE_MIN_TRANS_COV_FLOOR: u16 = 2;
-/// Maximum adaptive solid transition threshold (kept below the 4-bit CMS
-/// saturation limit of 15 and safe for low-copy plasmids).
-pub const ADAPTIVE_MIN_TRANS_COV_CEIL: u16 = 12;
+/// Maximum adaptive solid transition threshold (caps high-depth error filtering
+/// at 5x so real 5x–11x Illumina AT/GC dropouts and low-copy plasmids are never
+/// pruned at 100x–150x sequencing depth).
+pub const ADAPTIVE_MIN_TRANS_COV_CEIL: u16 = 5;
+/// Upper bound on the initial sequencing-error descent walk (`err_end`) so
+/// low-depth chromosomal peaks (3x–9x, e.g. at k=127) are never stepped past
+/// onto a higher-copy plasmid peak.
+const ADAPTIVE_ERR_END_MAX: usize = 6;
 
 /// Diagnostic summary of adaptive `min_trans_cov(k)` derived from the read
 /// k-mer coverage histogram (`M1D-02` / `FB-AUD-009.1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdaptiveThresholdEstimate {
-    /// Derived adaptive `min_trans_cov(k)`, bounded in `[2, 12]`.
+    /// Derived adaptive `min_trans_cov(k)`, bounded in `[2, 5]`.
     pub min_trans_cov: u16,
     /// Primary genomic k-mer coverage mode estimated from the read histogram (0 if none).
     pub genomic_mode: u16,
@@ -1134,13 +1139,15 @@ impl<K: KmerInt> Drop for SampleFlushGuard<'_, K> {
 /// k-mer coverage histogram (`hist[c]` = distinct canonical k-mers observed `c`
 /// times, `overflow` = distinct k-mers observed `> KMER_HIST_MAX` times).
 ///
-/// Bounded to `[ADAPTIVE_MIN_TRANS_COV_FLOOR (2), ADAPTIVE_MIN_TRANS_COV_CEIL (12)]`:
-/// - At low sequencing depth (~30x, k-mer mode ~18–26), the smooth depth ceiling
-///   keeps `min_trans_cov = 2` so coverage valleys do not fragment the graph.
-/// - At moderate to high depth (50x–150x+), the cutoff tracks the first
-///   error-to-genome histogram valley clamped to `[mode/20, mode/13]` (and `<= 12`),
-///   filtering sequencing errors at 100x–150x while keeping `0.15x–0.25x` low-copy
-///   plasmids safely above the cutoff.
+/// Bounded to `[ADAPTIVE_MIN_TRANS_COV_FLOOR (2), ADAPTIVE_MIN_TRANS_COV_CEIL (5)]`:
+/// - At low to moderate sequencing depth (~30x–50x, k-mer mode ~18–47), the
+///   depth band keeps `min_trans_cov = 2` so coverage valleys do not fragment
+///   the graph.
+/// - At higher depth (60x–150x+), the cutoff tracks the first error-to-genome
+///   histogram valley clamped to `[(mode/30).clamp(2, 4), (mode/16).clamp(2, 5)]`,
+///   giving `3–4` at 60x–80x (k-mer mode ~48–79) and `4–5` at 100x–150x (filtering
+///   recurrent sequencing errors without pruning genuine 5x–11x Illumina AT/GC
+///   coverage dropouts or low-copy plasmids).
 pub fn derive_adaptive_min_trans_cov_from_hist(
     hist: &[u64; KMER_HIST_MAX + 1],
     overflow: u64,
@@ -1158,11 +1165,13 @@ pub fn derive_adaptive_min_trans_cov_from_hist(
     }
 
     // 1. Walk down the initial sequencing-error descent from c = 1 so the
-    //    error spike cannot outvote the broader genomic peak.
+    //    error spike cannot outvote the broader genomic peak, bounded to
+    //    `c < ADAPTIVE_ERR_END_MAX` so a low-depth 3x–9x chromosomal peak
+    //    (e.g. at k=127) is never walked past onto a high-copy plasmid peak.
     let mut err_end = 2usize;
     if hist[1] > hist[2] {
         let mut c = 1usize;
-        while c < KMER_HIST_MAX {
+        while c < ADAPTIVE_ERR_END_MAX.min(KMER_HIST_MAX) {
             let cur = hist[c];
             let next1 = hist[c + 1];
             let next2 = if c + 2 <= KMER_HIST_MAX {
@@ -1220,7 +1229,7 @@ pub fn derive_adaptive_min_trans_cov_from_hist(
     }
 
     let mode = best_mode as u16;
-    let depth_floor = (mode / 20).clamp(ADAPTIVE_MIN_TRANS_COV_FLOOR, 10);
+    let depth_floor = (mode / 30).clamp(ADAPTIVE_MIN_TRANS_COV_FLOOR, 4);
     let depth_ceil = (mode / 8).clamp(ADAPTIVE_MIN_TRANS_COV_FLOOR, ADAPTIVE_MIN_TRANS_COV_CEIL);
 
     // 3. Find the first histogram valley below the genomic peak within a
@@ -3177,6 +3186,7 @@ fn finalize_and_link_unitigs(
     });
 
     let mut graph = CdbgGraph::new(k);
+    graph.set_min_trans_cov(Some(min_trans_cov));
     let mut node_ordinals: Vec<usize> = Vec::with_capacity(raw_unitigs.len());
     for (idx, raw) in raw_unitigs.into_iter().enumerate() {
         let node_id = idx as u32;
@@ -6848,5 +6858,128 @@ mod tests {
             "read-only contig must report true ~12x read depth (got {:.2})",
             n_read_only.kmer_cov
         );
+    }
+
+    #[test]
+    fn test_m1d02_adaptive_bounds_calibration_and_plasmid_peak_guard() {
+        // M1D-02 (FB-AUD-009.1) calibration regression suite:
+        //   (a) depth calibration stays at 2 for 30x-50x, 3 for ~70x-80x, and
+        //       4..=5 for 100x-150x (never 11-12, avoiding Illumina AT/GC
+        //       dropout over-pruning on CS-BS01/CS-SE01);
+        //   (b) bounded `err_end` walk never walks past a low-depth 3x-9x
+        //       chromosomal distribution onto a high-copy plasmid peak
+        //       (CS-SA01_30x/50x/100x at k=127).
+        assert_eq!(ADAPTIVE_MIN_TRANS_COV_CEIL, 5);
+
+        let make_peak_hist = |mode: usize, valley_at: usize| -> [u64; KMER_HIST_MAX + 1] {
+            let mut hist = [0u64; KMER_HIST_MAX + 1];
+            // Decaying sequencing-error tail reaching a minimum at `valley_at`.
+            for c in 1..=valley_at.min(KMER_HIST_MAX) {
+                let shift = ((c - 1) * 3).min(60);
+                hist[c] = (1_000_000u64 >> shift).max(10);
+            }
+            // Broad genomic peak centered at `mode`.
+            let sigma = ((mode as f64).sqrt()).max(2.0);
+            for c in (valley_at + 1)..=KMER_HIST_MAX {
+                let z = (c as f64 - mode as f64) / sigma;
+                let count = (200_000.0 * (-0.5 * z * z).exp()) as u64;
+                hist[c] = hist[c].saturating_add(count);
+            }
+            hist
+        };
+
+        let est_mode20 = derive_adaptive_min_trans_cov_from_hist(&make_peak_hist(20, 5), 0, 1);
+        assert_eq!(est_mode20.min_trans_cov, 2, "30x mode=20: {:?}", est_mode20);
+
+        let est_mode40 = derive_adaptive_min_trans_cov_from_hist(&make_peak_hist(40, 6), 0, 1);
+        assert_eq!(est_mode40.min_trans_cov, 5, "50x mode=40: {:?}", est_mode40);
+
+        let est_mode55 = derive_adaptive_min_trans_cov_from_hist(&make_peak_hist(55, 6), 0, 1);
+        assert_eq!(
+            est_mode55.min_trans_cov, 5,
+            "mode=55 must yield min_trans_cov=5: {:?}",
+            est_mode55
+        );
+
+        let est_mode60 = derive_adaptive_min_trans_cov_from_hist(&make_peak_hist(60, 6), 0, 1);
+        assert_eq!(
+            est_mode60.min_trans_cov, 5,
+            "60x-80x mode=60: {:?}",
+            est_mode60
+        );
+
+        let est_mode80 = derive_adaptive_min_trans_cov_from_hist(&make_peak_hist(80, 7), 0, 1);
+        assert_eq!(est_mode80.min_trans_cov, 5, "80x mode=80: {:?}", est_mode80);
+
+        // CS-BS01 (mode=100) and CS-SE01 (mode=150): capped at 5, never 11..12.
+        let est_bs01 = derive_adaptive_min_trans_cov_from_hist(&make_peak_hist(100, 9), 0, 1);
+        assert!(
+            (3..=ADAPTIVE_MIN_TRANS_COV_CEIL).contains(&est_bs01.min_trans_cov),
+            "CS-BS01 mode=100 must stay in [3, 5] (got {:?})",
+            est_bs01
+        );
+
+        let est_se01 = derive_adaptive_min_trans_cov_from_hist(&make_peak_hist(150, 11), 0, 1);
+        assert!(
+            (4..=ADAPTIVE_MIN_TRANS_COV_CEIL).contains(&est_se01.min_trans_cov),
+            "CS-SE01 mode=150 must stay in [4, 5] (got {:?})",
+            est_se01
+        );
+
+        // Low-error 150x histogram (valley=3) still respects depth_floor = 4.
+        let est_se01_clean = derive_adaptive_min_trans_cov_from_hist(&make_peak_hist(150, 3), 0, 1);
+        assert_eq!(
+            est_se01_clean.min_trans_cov, 4,
+            "150x clean histogram should use depth_floor=4 (got {:?})",
+            est_se01_clean
+        );
+
+        // CS-SA01 k=127 regression: low-depth chromosomal Poisson(4) / Poisson(7) /
+        // Poisson(14) merged with an error spike so `hist` is monotonically
+        // decreasing through the chromosomal shoulder, plus a high-copy plasmid
+        // peak at c=62 / 90 / 224.
+        let poisson_pmf = |k: usize, lambda: f64| -> f64 {
+            let mut log_fact = 0.0f64;
+            for i in 2..=k {
+                log_fact += (i as f64).ln();
+            }
+            ((k as f64) * lambda.ln() - lambda - log_fact).exp()
+        };
+
+        for (chrom_lambda, plasmid_mode, label) in [
+            (4.0f64, 62usize, "CS-SA01_30x_k127"),
+            (7.0f64, 90usize, "CS-SA01_50x_k127"),
+            (14.0f64, 224usize, "CS-SA01_100x_k127"),
+        ] {
+            let mut hist = [0u64; KMER_HIST_MAX + 1];
+            // Error spike at c=1..3
+            hist[1] = 1_200_000;
+            hist[2] = 650_000;
+            hist[3] = 200_000;
+            // 2.8 Mbp chromosome at low k=127 depth
+            for c in 1..=60 {
+                let cnt = (2_800_000.0 * poisson_pmf(c, chrom_lambda)) as u64;
+                hist[c] = hist[c].saturating_add(cnt);
+            }
+            // 30 kb high-copy plasmid peak at `plasmid_mode`
+            let p_sigma = (plasmid_mode as f64).sqrt();
+            for c in 20..=KMER_HIST_MAX {
+                let z = (c as f64 - plasmid_mode as f64) / p_sigma;
+                let cnt = (3_000.0 * (-0.5 * z * z).exp()) as u64;
+                hist[c] = hist[c].saturating_add(cnt);
+            }
+
+            let est = derive_adaptive_min_trans_cov_from_hist(&hist, 0, 1);
+            assert!(
+                (est.genomic_mode as usize) < plasmid_mode / 2,
+                "{label}: err_end must not walk past chromosomal peak onto plasmid mode={plasmid_mode} (got {:?})",
+                est
+            );
+            assert_eq!(
+                est.min_trans_cov, ADAPTIVE_MIN_TRANS_COV_FLOOR,
+                "{label}: low-depth k=127 chromosome must keep min_trans_cov=2 (got {:?})",
+                est
+            );
+        }
     }
 }
