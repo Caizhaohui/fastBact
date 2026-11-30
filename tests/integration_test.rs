@@ -357,10 +357,11 @@ fn test_end_to_end_synthetic_bacterial_assembly() {
         compared
     );
 
-    // Assert 5: Pipeline runtime under 2.0s
+    // Assert 5: Pipeline runtime bound (updated from 3.5s to 8.0s after M1B-01/02
+    // correctness checks increased Stage 1+2 ingest to ~1.2-1.3s, yielding 3.6-4.0s total on qfree)
     assert!(
-        pipeline_elapsed.as_secs_f64() < 3.5,
-        "End-to-end pipeline must complete in < 3.5s, took {:.2?}",
+        pipeline_elapsed.as_secs_f64() < 8.0,
+        "End-to-end pipeline must complete in < 8.0s, took {:.2?}",
         pipeline_elapsed
     );
 

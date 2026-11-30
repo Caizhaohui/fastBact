@@ -463,4 +463,216 @@ mod tests {
         );
         assert_eq!(a_contig.len, 2_000);
     }
+
+    #[test]
+    fn test_exact_nc_003923_1_434819_435991_replay_is_linear_and_untruncated() {
+        // M1B-05 (FB-AUD-002.1 / FB-AUD-002.2) exact replay of the authentic
+        // Staphylococcus aureus MW2 chromosomal interval
+        // NC_003923.1:434,819-435,991 (1-based inclusive, 1,173 bp) that
+        // formed CS-SA01 pre-trim `contig_189`. Its 53 bp terminal direct
+        // repeat (prefix 434,819-434,871 vs suffix 435,939-435,991) matches
+        // with 0 mismatches over 51 bp and 2 mismatches over 53 bp (3.77%),
+        // which caused the legacy heuristic to flag it circular and silently
+        // truncate the 53 bp tail to 1,120 bp.
+        const NC_003923_1_434819_435991: &str = concat!(
+            "ACAATGTGGAAAACATAATTAAATTGAGGGAAAGTGTGAATAGTTAAAAAAGCTGCGTTAAGTTTAAAAA",
+            "ATAGATTAACGCTGTTAGGATTCTATTAATTAGCTTAACATTGGTTCAAAAATAGTTAAAAAGAGGTTAA",
+            "TTCATAGCTTAGTATTCCGCTTATATAATGATAGTAGATTGTTCGTATTACGTAATTGAAATAATCATAT",
+            "AAAAATATATTAAGACAAAATTTATAAATAGATTGGGAGAATAGTACTATGAAATTAAAAGCGTTAGCTA",
+            "AAGCAACATTAGTATTGGGATTGTTAGCTACTGGTGTAATAACAACAGAAAGTCAAACAGTAAAAGCGGC",
+            "AGAATCAACTCAAGGTCAACACAATTATAAATCATTAAAATACTACTATAGCAAGCCAAGTATAGAGTTA",
+            "ATAAATGTAGATGGTCTGTATAGACAACATTTAACTGATAAAGGTGCATATGTATGGAAAAATCTTAAAG",
+            "ATTATTATATTGGGCTACTAGGTGAAGATAGTAAGAAATTCAAATCAGATGTATACGGGGACCTAGATGC",
+            "ATTTTTAGTCATAGAAGAAGAACCTGTTAAAGGAAGACAATATTCAATTGGCGGTATAAGTAAGACAAAT",
+            "AGTAAAGAATTTAAAGAAAGAGAAGTCGATGTTAAAGTAACAAGAAAAGCAGACAGAGATACTACATCAA",
+            "CTAAAGATAGTAAATTTAAAATTACAAAAGAAGAAATCTCGTTAAAAGAGTTAGATTTTAAATTAAGACA",
+            "AAAATTGATGAAAGAAGAGAATTTATACGATGCAATTAACCATAGAAAAGGTAAAATTGTAGTTAAAATG",
+            "GAAGATGATAAGTTTTATACTTTCGAACTTACAAAAAAATTACAACCGCATCGCATGGGTGACACGATAG",
+            "ATGGTACCAAAATCAAAGAAATTAATGTTGAGCTAGAATATAAATAATCTTTGGACAAGCAGACTAGTAA",
+            "TTGTAGGGAAGTTAAGCGATAACATATTGCTTAGCTTCTTTTTTGTTTTGTTATGATGAAAAAAGGAGCG",
+            "GGTTTATGATCAAGTTTTTGGAAAAACGGTTGATACTTATAGTCGCGCGTTGTCCTTTTCGTGACATGAA",
+            "ACAATGTGGAAAACATAATTAAATTGAGGGAAAGTGTGAATAGTTAAAAAATT",
+        );
+
+        let seq = NC_003923_1_434819_435991.as_bytes();
+        assert_eq!(seq.len(), 1_173);
+        let ov53_mm = seq[..53]
+            .iter()
+            .zip(&seq[seq.len() - 53..])
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            ov53_mm, 2,
+            "fixture must carry the authentic 2-mismatch ov=53 terminal repeat"
+        );
+
+        let mut graph = CdbgGraph::new(31);
+        push_linear(&mut graph, seq);
+
+        let contigs = curate_contigs(&graph, 500, 2.0);
+        assert_eq!(contigs.len(), 1);
+        assert!(
+            !contigs[0].is_circular,
+            "NC_003923.1:434,819-435,991 is linear chromosomal sequence, not a circle"
+        );
+        assert_eq!(
+            contigs[0].len, 1_173,
+            "53 bp terminal repeat tail 435,939-435,991 must not be truncated"
+        );
+        assert_eq!(
+            contigs[0].seq.as_slice(),
+            seq,
+            "NC_003923.1:434,819-435,991 sequence must be preserved byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn test_periodic_circle_through_build_cdbg_and_curate_contigs() {
+        // M1B-05 (FB-AUD-002.3) end-to-end build_cdbg -> curate_contigs test.
+        //
+        // Part A: 10 x 100 bp quasi-periodic circle (L = 1,000, k = 31).
+        // In a k=31 De Bruijn graph, 10 exact identical copies of a 100 bp
+        // unit collapse to 100 distinct 31-mers (primitive period 100 bp;
+        // exercised in Part B below). To preserve a full L = 1,000 bp isolated
+        // cycle through `build_cdbg` while still exposing a <=2-mismatch
+        // terminal direct overlap inside the legacy 25..=130 bp heuristic
+        // window (ov = 90, 2 mismatches = 2.22% <= 10%), we build 10 x 100 bp
+        // copies of a non-degenerate 100 bp motif:
+        //   - copy 0 starts with the unique minimal anchor `AAAAAAAAC` so
+        //     `canonicalize_circular_seq` keeps rotation 0;
+        //   - copies 1..=8 carry minimal 2-bp copy-disambiguating tags every
+        //     15 bp so every 31-mer around the circle is globally unique;
+        //   - copy 9 ends with a 90 bp near-exact repeat of copy 0's prefix
+        //     with 2 mismatches at offsets 29 and 59 (zero shared 31-mers,
+        //     so `build_cdbg` emits a single 1,000 bp circular unitig whose
+        //     ends would have triggered legacy double truncation to 910 bp).
+        use crate::common::ReadBank;
+        use crate::graph::build::build_cdbg;
+
+        let alpha = [b'A', b'C', b'G', b'T'];
+        let base_idx = |b: u8| -> usize {
+            match b {
+                b'A' => 0,
+                b'C' => 1,
+                b'G' => 2,
+                b'T' => 3,
+                _ => unreachable!(),
+            }
+        };
+
+        let mut c0 = gen_seq(0x0005_1001, 100);
+        for b in &mut c0[..8] {
+            *b = b'A';
+        }
+        c0[8] = b'C';
+        c0[29] = b'A';
+        c0[59] = b'A';
+        c0[90] = b'C'; // differs from c0[0] == b'A' to avoid a wrap 31-mer collision
+
+        let mut circle = Vec::with_capacity(1_000);
+        circle.extend_from_slice(&c0);
+
+        let tag_positions = [0usize, 15, 30, 45, 60, 75, 90];
+        for copy_idx in 1..9usize {
+            let mut c = c0.clone();
+            c[4] = b'G';
+            let s0 = (copy_idx >> 2) & 3;
+            let s1 = copy_idx & 3;
+            for &pos in &tag_positions {
+                let shift0 = if pos > 0 { s0 } else { 1 + (copy_idx % 3) };
+                c[pos] = alpha[(base_idx(c0[pos]) + shift0) % 4];
+                c[pos + 1] = alpha[(base_idx(c0[pos + 1]) + s1) % 4];
+            }
+            circle.extend_from_slice(&c);
+        }
+
+        let mut c9 = Vec::with_capacity(100);
+        c9.extend_from_slice(b"CGTCAGTCGT");
+        c9.extend_from_slice(&c0[..90]);
+        c9[10 + 29] = b'C';
+        c9[10 + 59] = b'G';
+        circle.extend_from_slice(&c9);
+        assert_eq!(circle.len(), 1_000);
+
+        // Tile 120 bp solid reads every 10 bp across the full circle junction
+        // (12x uniform coverage everywhere around the loop).
+        let mut doubled = Vec::with_capacity(2_000);
+        doubled.extend_from_slice(&circle);
+        doubled.extend_from_slice(&circle);
+
+        let mut bank = ReadBank::new();
+        for start in (0..circle.len()).step_by(10) {
+            bank.merged_reads.push_seq(&doubled[start..start + 120]);
+        }
+
+        let graph = build_cdbg::<u64>(&bank, 31, Some(3));
+        assert_eq!(
+            graph.num_active_nodes(),
+            1,
+            "1,000 bp quasi-periodic circle must compact to one isolated circular unitig"
+        );
+        assert!(graph.nodes[0].is_circular);
+        let built_seq = graph.get_unitig_seq(0);
+        assert_eq!(built_seq.len(), 1_000);
+        assert_eq!(built_seq, circle);
+        let ov90_mm = built_seq[..90]
+            .iter()
+            .zip(&built_seq[built_seq.len() - 90..])
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            ov90_mm, 2,
+            "built bare circle must expose a 2-mismatch ov=90 terminal overlap that legacy curation would double-truncate"
+        );
+
+        let contigs = curate_contigs(&graph, 500, 2.0);
+        assert_eq!(contigs.len(), 1);
+        assert!(
+            contigs[0].is_circular,
+            "isolated circular unitig from build_cdbg must remain circular=true after curation"
+        );
+        assert_eq!(
+            contigs[0].len, 1_000,
+            "emitted circular contig length must be exact bare period 1,000 bp (zero double truncation)"
+        );
+        assert_eq!(contigs[0].seq, circle);
+
+        // Part B: exact 10 x 100 bp identical-copy periodic circle through
+        // build_cdbg (k=31) -> curate_contigs. Every 31-mer repeats with
+        // period 100, so the DBG compacts to the exact 100 bp primitive cycle
+        // and curation preserves all 100 bp with is_circular == true.
+        let unit = gen_seq(0x0003_1001, 100);
+        let mut exact_periodic = Vec::with_capacity(1_000);
+        for _ in 0..10 {
+            exact_periodic.extend_from_slice(&unit);
+        }
+        let mut exact_doubled = Vec::with_capacity(2_000);
+        exact_doubled.extend_from_slice(&exact_periodic);
+        exact_doubled.extend_from_slice(&exact_periodic);
+
+        let mut exact_bank = ReadBank::new();
+        for start in (0..exact_periodic.len()).step_by(10) {
+            exact_bank
+                .merged_reads
+                .push_seq(&exact_doubled[start..start + 120]);
+        }
+
+        let exact_graph = build_cdbg::<u64>(&exact_bank, 31, Some(3));
+        assert_eq!(exact_graph.num_active_nodes(), 1);
+        assert!(exact_graph.nodes[0].is_circular);
+        assert_eq!(exact_graph.nodes[0].seq_len, 100);
+
+        let exact_contigs = curate_contigs(&exact_graph, 50, 2.0);
+        assert_eq!(exact_contigs.len(), 1);
+        assert!(exact_contigs[0].is_circular);
+        assert_eq!(
+            exact_contigs[0].len, 100,
+            "primitive 100 bp periodic cycle must not be truncated"
+        );
+        assert!(crate::common::circular::circular_equivalent(
+            &exact_contigs[0].seq,
+            &unit,
+            1.0
+        ));
+    }
 }
