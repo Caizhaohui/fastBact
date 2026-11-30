@@ -1198,6 +1198,138 @@ fn weak_connected_components_subset(graph: &CdbgGraph, subset: &[u32]) -> Vec<Ve
     components
 }
 
+struct RdeBfsScratch {
+    visit_stamp: Vec<u32>,
+    stamp: u32,
+    queue: VecDeque<u32>,
+}
+
+impl RdeBfsScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            visit_stamp: vec![0; n],
+            stamp: 0,
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn next_stamp(&mut self) {
+        if self.stamp == u32::MAX {
+            self.visit_stamp.fill(0);
+            self.stamp = 0;
+        }
+        self.stamp += 1;
+    }
+
+    fn is_visited(&self, id: u32) -> bool {
+        self.visit_stamp[id as usize] == self.stamp
+    }
+
+    /// Runs BFS from `start` over live symmetric edges (outgoing + `in_neighbors`).
+    ///
+    /// When `targets` is non-empty (sorted, duplicate-free, containing `start`,
+    /// `targets.len() >= 2`), returns `(true, _)` as soon as all nodes in `targets`
+    /// are reached (proving the component stayed connected). Otherwise explores the
+    /// full connected piece and returns `(false, piece)`.
+    fn bfs_piece(
+        &mut self,
+        graph: &CdbgGraph,
+        in_neighbors: &[Vec<u32>],
+        start: u32,
+        targets: &[u32],
+    ) -> (bool, Vec<u32>) {
+        let n = graph.nodes.len();
+        self.queue.clear();
+        self.visit_stamp[start as usize] = self.stamp;
+        self.queue.push_back(start);
+        let mut piece = Vec::new();
+        let mut reached = 1usize;
+
+        while let Some(u) = self.queue.pop_front() {
+            piece.push(u);
+            let node_u = &graph.nodes[u as usize];
+            let out_iter = node_u
+                .edges_fwd
+                .iter()
+                .chain(node_u.edges_rev.iter())
+                .map(|e| e.target.id());
+            let in_iter = in_neighbors[u as usize].iter().copied();
+            for v in out_iter.chain(in_iter) {
+                let vi = v as usize;
+                if vi >= n || graph.nodes[vi].is_deleted || self.visit_stamp[vi] == self.stamp {
+                    continue;
+                }
+                self.visit_stamp[vi] = self.stamp;
+                if !targets.is_empty() && targets.binary_search(&v).is_ok() {
+                    reached += 1;
+                    if reached == targets.len() {
+                        return (true, piece);
+                    }
+                }
+                self.queue.push_back(v);
+            }
+        }
+        (false, piece)
+    }
+}
+
+/// Builds sorted, duplicate-free incoming physical neighbor lists (`src != dst`)
+/// across all nodes in `graph`.
+fn build_in_neighbors(graph: &CdbgGraph) -> Vec<Vec<u32>> {
+    let n = graph.nodes.len();
+    let mut in_neighbors: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (src, node) in graph.nodes.iter().enumerate() {
+        let src_u32 = src as u32;
+        for e in node.edges_fwd.iter().chain(node.edges_rev.iter()) {
+            let tid = e.target.id() as usize;
+            if tid < n && tid != src {
+                let list = &mut in_neighbors[tid];
+                if list.last().copied() != Some(src_u32) {
+                    list.push(src_u32);
+                }
+            }
+        }
+    }
+    in_neighbors
+}
+
+fn delete_node_with_in_neighbors(graph: &mut CdbgGraph, id: u32, in_nbrs: &[u32]) -> usize {
+    let node = &mut graph.nodes[id as usize];
+    if node.is_deleted {
+        return 0;
+    }
+    let bp = node.seq_len as usize;
+    node.is_deleted = true;
+    node.edges_fwd.clear();
+    node.edges_rev.clear();
+    for &src in in_nbrs {
+        let other = &mut graph.nodes[src as usize];
+        other.edges_fwd.retain(|e| e.target.id() != id);
+        other.edges_rev.retain(|e| e.target.id() != id);
+    }
+    bp
+}
+
+/// For each node id, how many live neighbor sides contain only that node and
+/// would become empty if it were deleted.
+fn sides_emptied_by_deletion(graph: &CdbgGraph) -> Vec<u32> {
+    let mut counts = vec![0u32; graph.nodes.len()];
+    for (src, node) in graph.nodes.iter().enumerate() {
+        if node.is_deleted {
+            continue;
+        }
+        for side in [&node.edges_fwd, &node.edges_rev] {
+            let Some(tid) = exclusive_live_target(graph, side) else {
+                continue;
+            };
+            if tid as usize != src {
+                counts[tid as usize] += 1;
+            }
+        }
+    }
+    counts
+}
+
 /// Delete non-circular unitigs strictly below `relative_depth_fraction` times
 /// their **own connected component's** base-weighted median depth of the ten
 /// longest live non-circular unitigs, when the unitig is already a dead end or
@@ -1217,6 +1349,8 @@ pub fn filter_relative_dead_ends(graph: &mut CdbgGraph, params: &SimplifyParams)
         return (0, 0);
     }
 
+    let in_neighbors = build_in_neighbors(graph);
+    let mut emptying = sides_emptied_by_deletion(graph);
     let raw_comps = weak_connected_components_subset(graph, &live_ids);
     let mut node_to_comp = vec![usize::MAX; n];
     let mut components: Vec<RdeComponent> = Vec::with_capacity(raw_comps.len());
@@ -1233,6 +1367,8 @@ pub fn filter_relative_dead_ends(graph: &mut CdbgGraph, params: &SimplifyParams)
         });
     }
 
+    let mut bfs = RdeBfsScratch::new(n);
+    let mut live_neighbors: Vec<u32> = Vec::new();
     let mut removed = 0usize;
     let mut removed_bp = 0usize;
 
@@ -1256,40 +1392,55 @@ pub fn filter_relative_dead_ends(graph: &mut CdbgGraph, params: &SimplifyParams)
             }
             let already_dead_end =
                 live_side_empty(graph, &node.edges_fwd) || live_side_empty(graph, &node.edges_rev);
-            let change = dead_end_change_if_deleted(graph, id);
-            if !(already_dead_end || change <= 0) {
-                continue;
+            if !already_dead_end {
+                // Fast snapshot/degree prefilter before live empty-side recheck:
+                // `emptying[id]` is a sound lower bound on live neighbor sides
+                // whose sole live target is `id`. With 0 empty sides on `id`,
+                // `emptying[id] > 0` guarantees `dead_end_change > 0`.
+                if emptying[id as usize] > 0 {
+                    continue;
+                }
+                if dead_end_change_from_in_neighbors(graph, id, &in_neighbors[id as usize]) > 0 {
+                    continue;
+                }
             }
         }
 
-        // Count distinct live physical neighbors in this component BEFORE
-        // deletion to detect whether removing `id` could split the component.
-        let mut live_neighbors: BTreeSet<u32> = BTreeSet::new();
+        // Collect distinct live physical neighbors of `id` BEFORE deletion to
+        // detect whether removing `id` could split `comp_idx`.
+        live_neighbors.clear();
         {
             let node = &graph.nodes[id as usize];
             for e in node.edges_fwd.iter().chain(node.edges_rev.iter()) {
                 let tid = e.target.id();
                 if tid != id && (tid as usize) < n && !graph.nodes[tid as usize].is_deleted {
-                    live_neighbors.insert(tid);
+                    live_neighbors.push(tid);
                 }
             }
-            for &other_id in &components[comp_idx].members {
-                if other_id == id || graph.nodes[other_id as usize].is_deleted {
-                    continue;
+            for &src in &in_neighbors[id as usize] {
+                if src != id && !graph.nodes[src as usize].is_deleted {
+                    live_neighbors.push(src);
                 }
-                let other = &graph.nodes[other_id as usize];
-                if other
-                    .edges_fwd
-                    .iter()
-                    .chain(other.edges_rev.iter())
-                    .any(|e| e.target.id() == id)
-                {
-                    live_neighbors.insert(other_id);
+            }
+            live_neighbors.sort_unstable();
+            live_neighbors.dedup();
+        }
+
+        // Maintain `emptying` as a sound lower bound when `id` is deleted:
+        // only `id`'s own sides can stop contributing to another node's count.
+        {
+            let node = &graph.nodes[id as usize];
+            for side in [&node.edges_fwd, &node.edges_rev] {
+                let Some(tid) = exclusive_live_target(graph, side) else {
+                    continue;
+                };
+                if tid != id {
+                    emptying[tid as usize] = emptying[tid as usize].saturating_sub(1);
                 }
             }
         }
 
-        let bp = delete_node(graph, id);
+        let bp = delete_node_with_in_neighbors(graph, id, &in_neighbors[id as usize]);
         if bp == 0 {
             continue;
         }
@@ -1298,31 +1449,30 @@ pub fn filter_relative_dead_ends(graph: &mut CdbgGraph, params: &SimplifyParams)
         node_to_comp[id as usize] = usize::MAX;
 
         // Invalidate affected component immediately before considering the next
-        // deletion (`NOTE-04`).
+        // deletion (`NOTE-04`). For non-splitting deletions outside top-10 while
+        // the component remains at >= 10 eligible nodes, update size in O(1)
+        // without scanning or copying `members`.
         let was_in_top10 = top10_ids.contains(&id);
-        let remaining: Vec<u32> = components[comp_idx]
-            .members
-            .iter()
-            .copied()
-            .filter(|&m| m != id && !graph.nodes[m as usize].is_deleted)
-            .collect();
-
-        if live_neighbors.len() >= 2 {
-            let pieces = weak_connected_components_subset(graph, &remaining);
-            if pieces.is_empty() {
-                components[comp_idx].members.clear();
-                components[comp_idx].non_circular_count = 0;
-                components[comp_idx].reference = None;
-            } else if pieces.len() > 1 {
-                let mut iter = pieces.into_iter();
-                let first = iter.next().unwrap();
-                let (cnt0, ref0) = compute_component_reference(graph, &first);
+        let stayed_connected = if live_neighbors.len() <= 1 {
+            true
+        } else {
+            bfs.next_stamp();
+            let (connected, mut first_piece) =
+                bfs.bfs_piece(graph, &in_neighbors, live_neighbors[0], &live_neighbors);
+            if !connected {
+                first_piece.sort_unstable();
+                let (cnt0, ref0) = compute_component_reference(graph, &first_piece);
                 components[comp_idx] = RdeComponent {
-                    members: first,
+                    members: first_piece,
                     non_circular_count: cnt0,
                     reference: ref0,
                 };
-                for piece in iter {
+                for &nb in &live_neighbors[1..] {
+                    if bfs.is_visited(nb) {
+                        continue;
+                    }
+                    let (_, mut piece) = bfs.bfs_piece(graph, &in_neighbors, nb, &[]);
+                    piece.sort_unstable();
                     let new_idx = components.len();
                     for &m in &piece {
                         node_to_comp[m as usize] = new_idx;
@@ -1334,28 +1484,21 @@ pub fn filter_relative_dead_ends(graph: &mut CdbgGraph, params: &SimplifyParams)
                         reference,
                     });
                 }
-            } else {
-                // Stayed connected.
-                components[comp_idx].members = remaining;
-                components[comp_idx].non_circular_count =
-                    components[comp_idx].non_circular_count.saturating_sub(1);
-                if was_in_top10 || components[comp_idx].non_circular_count < 10 {
-                    let (cnt, reference) =
-                        compute_component_reference(graph, &components[comp_idx].members);
-                    components[comp_idx].non_circular_count = cnt;
-                    components[comp_idx].reference = reference;
-                }
             }
-        } else {
-            // Removing a degree <= 1 node cannot split the component.
-            components[comp_idx].members = remaining;
-            components[comp_idx].non_circular_count =
-                components[comp_idx].non_circular_count.saturating_sub(1);
-            if was_in_top10 || components[comp_idx].non_circular_count < 10 {
-                let (cnt, reference) =
-                    compute_component_reference(graph, &components[comp_idx].members);
-                components[comp_idx].non_circular_count = cnt;
-                components[comp_idx].reference = reference;
+            connected
+        };
+
+        if stayed_connected {
+            let comp = &mut components[comp_idx];
+            comp.non_circular_count = comp.non_circular_count.saturating_sub(1);
+            if comp.non_circular_count < 10 {
+                comp.reference = None;
+            } else if was_in_top10 {
+                comp.members
+                    .retain(|&m| !graph.nodes[m as usize].is_deleted);
+                let (cnt, reference) = compute_component_reference(graph, &comp.members);
+                comp.non_circular_count = cnt;
+                comp.reference = reference;
             }
         }
     }
@@ -1380,10 +1523,35 @@ fn exclusive_live_target(graph: &CdbgGraph, side: &[GraphEdge]) -> Option<u32> {
     live_target
 }
 
+/// Change in the number of empty sides if `id` is deleted, inspecting only
+/// nodes in `in_nbrs` (a superset of all live nodes with edges targeting `id`).
+fn dead_end_change_from_in_neighbors(graph: &CdbgGraph, id: u32, in_nbrs: &[u32]) -> i32 {
+    let node = &graph.nodes[id as usize];
+    let empty_sides = i32::from(live_side_empty(graph, &node.edges_fwd))
+        + i32::from(live_side_empty(graph, &node.edges_rev));
+    let mut created = 0i32;
+    for &src in in_nbrs {
+        if src == id {
+            continue;
+        }
+        let other = &graph.nodes[src as usize];
+        if other.is_deleted {
+            continue;
+        }
+        for side in [&other.edges_fwd, &other.edges_rev] {
+            if exclusive_live_target(graph, side) == Some(id) {
+                created += 1;
+            }
+        }
+    }
+    created - empty_sides
+}
+
 /// Change in the number of empty sides if `id` is deleted.
 ///
 /// Negative when the node already contributes more dead ends than its removal
 /// would create. A unique bridge between two otherwise-connected flanks is `+2`.
+#[cfg(test)]
 fn dead_end_change_if_deleted(graph: &CdbgGraph, id: u32) -> i32 {
     let node = &graph.nodes[id as usize];
     let empty_sides = i32::from(live_side_empty(graph, &node.edges_fwd))
@@ -3411,5 +3579,70 @@ mod tests {
         assert!(!opp.nodes[minor as usize].is_deleted);
         assert!(!opp.nodes[major as usize].is_deleted);
         assert!(!opp.nodes[ext_in as usize].is_deleted);
+    }
+
+    #[test]
+    fn test_m1c04_rde_incremental_leaf_and_prefilter_semantics() {
+        let p = params();
+
+        // (1) Consecutive non-top-10 leaf deletions (fast path, no rescan) followed
+        //     by top-10 invalidation and dropping below 10 (stopping later leaves).
+        let mut g = CdbgGraph::new(31);
+        let early: Vec<u32> = (0..4).map(|_| add_len(&mut g, 200, 10.0)).collect();
+        let top_tip_1 = add_len(&mut g, 495, 5.0);
+        let top_tip_2 = add_len(&mut g, 490, 5.0);
+        let hub = add_len(&mut g, 1000, 100.0);
+        for _ in 1..7 {
+            let n = add_len(&mut g, 1000, 100.0);
+            link(&mut g, n, hub);
+        }
+        let repl = add_len(&mut g, 480, 100.0);
+        link(&mut g, repl, hub);
+        for &leaf in &early {
+            link(&mut g, hub, leaf);
+        }
+        link(&mut g, hub, top_tip_1);
+        link(&mut g, hub, top_tip_2);
+        let late_survivor = add_len(&mut g, 200, 10.0);
+        link(&mut g, hub, late_survivor);
+
+        let (removed, bp) = filter_relative_dead_ends(&mut g, &p);
+        assert_eq!((removed, bp), (6, 4 * 200 + 495 + 490));
+        assert!(early.iter().all(|&id| g.nodes[id as usize].is_deleted));
+        assert!(g.nodes[top_tip_1 as usize].is_deleted);
+        assert!(g.nodes[top_tip_2 as usize].is_deleted);
+        assert!(!g.nodes[late_survivor as usize].is_deleted);
+
+        // (2) Snapshot prefilter lower-bound update: deleting an earlier tip whose
+        //     sole target is a shallow parallel arm decrements its prefilter count
+        //     so the parallel arm is still removed in the same pass, while a unique
+        //     shallow bridge (prefilter count 2) survives.
+        let mut pf = CdbgGraph::new(31);
+        let u_tip = add_len(&mut pf, 200, 10.0);
+        let left = add_len(&mut pf, 2000, 100.0);
+        let mid = add_len(&mut pf, 300, 10.0);
+        let deep_arm = add_len(&mut pf, 2000, 100.0);
+        let right = add_len(&mut pf, 2000, 100.0);
+        let bridge = add_len(&mut pf, 300, 10.0);
+        let tail = add_len(&mut pf, 2000, 100.0);
+        for _ in 0..6 {
+            let filler = add_len(&mut pf, 2000, 100.0);
+            link(&mut pf, filler, left);
+        }
+        link(&mut pf, u_tip, mid);
+        link(&mut pf, left, mid);
+        link(&mut pf, left, deep_arm);
+        link(&mut pf, mid, right);
+        link(&mut pf, deep_arm, right);
+        link(&mut pf, right, bridge);
+        link(&mut pf, bridge, tail);
+
+        let (removed, bp) = filter_relative_dead_ends(&mut pf, &p);
+        assert_eq!((removed, bp), (2, 500));
+        assert!(pf.nodes[u_tip as usize].is_deleted);
+        assert!(pf.nodes[mid as usize].is_deleted);
+        assert!(!pf.nodes[bridge as usize].is_deleted);
+        assert_survivors_lack(&pf, u_tip);
+        assert_survivors_lack(&pf, mid);
     }
 }

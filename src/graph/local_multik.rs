@@ -89,6 +89,34 @@ fn verified_circular_seam_support(node: &UnitigNode) -> Result<u32, String> {
     Ok(ef.support)
 }
 
+/// Validates that no live `prev_graph` node holds an outgoing arc into the
+/// rescue candidate from either strand (M1C-02 / `REV-01`).
+///
+/// `verified_circular_seam_support` only inspects the candidate's own edge
+/// lists; an external incoming arc (`other+ -> cand+`, one-way or
+/// reciprocal) lives in the OTHER node's lists. Transferring such a
+/// candidate would silently drop that arc in the destination graph, so a
+/// non-isolated cycle must be rejected before any mutation.
+fn verified_no_external_incoming_arcs(
+    prev_graph: &CdbgGraph,
+    candidate_id: u32,
+) -> Result<(), String> {
+    for node in &prev_graph.nodes {
+        if node.is_deleted || node.id == candidate_id {
+            continue;
+        }
+        for edge in node.edges_fwd.iter().chain(node.edges_rev.iter()) {
+            if edge.target.id() == candidate_id {
+                return Err(format!(
+                    "circular node {} has an external incoming arc from live node {} (overlap {}M, support {})",
+                    candidate_id, node.id, edge.overlap_k, edge.support
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Rescue gate + transfer for circular replicons across a multi-k rebuild.
 ///
 /// M1B-04 (`FB-AUD-001.2`): a prev-graph circular replicon counts as
@@ -99,7 +127,9 @@ fn verified_circular_seam_support(node: &UnitigNode) -> Result<u32, String> {
 ///
 /// M1C-02 (`REV-01`): every missing live circular `old_node` is validated
 /// BEFORE mutating `new_graph` to ensure its only incident arcs are symmetric
-/// `0M` same-strand self-loops with equal positive measured support `s`. The
+/// `0M` same-strand self-loops with equal positive measured support `s`, and
+/// that no other live node holds an incoming arc into it (an isolated cycle;
+/// an external incoming arc would be silently dropped by the transfer). The
 /// rescued replicon inherits `(overlap_k = 0, support = s)` on both `u+ -> u+`
 /// and `u- -> u-` without synthesizing `10` or deriving an overlap from `k2`.
 fn rescue_circular_replicons(prev_graph: &CdbgGraph, new_graph: &mut CdbgGraph, _k2: usize) {
@@ -126,6 +156,12 @@ fn rescue_circular_replicons(prev_graph: &CdbgGraph, new_graph: &mut CdbgGraph, 
             let support = verified_circular_seam_support(old_node).unwrap_or_else(|msg| {
                 panic!("M1C-02 circular rescue invariant failure: {msg}");
             });
+            // M1C-02 (`REV-01`): the candidate must additionally be an
+            // isolated cycle — zero incoming arcs from other live nodes —
+            // and this too must hold BEFORE `new_graph` is mutated.
+            if let Err(msg) = verified_no_external_incoming_arcs(prev_graph, old_node.id) {
+                panic!("M1C-02 circular rescue invariant failure: {msg}");
+            }
             present.push(old_seq.clone());
             to_transfer.push((old_seq, old_node.kmer_cov, support));
         }
@@ -1535,11 +1571,34 @@ mod tests {
                 upgrade_multik::<u128>(&mut g, &bank, 63);
             }
 
-            let rescued = g
+            // Strengthened (M1C-02 / REV-01, Repair R1-Part A): an early
+            // return in `upgrade_multik_ext` leaves `g` as the untouched
+            // k1=31 clone of `base`, where the former `.find(...)` located
+            // the ORIGINAL plasmid node and let every assertion below pass
+            // vacuously. Verify the destination is the genuine k2=63
+            // rebuild instead.
+            assert_eq!(
+                g.k, 63,
+                "destination must be the rebuilt k2=63 graph, not the k1=31 source"
+            );
+
+            // Identify the TRANSFERRED node: `rescue_circular_replicons`
+            // appends it as the last destination node, and the trailing
+            // simplify pass never appends nodes, so the rescued replicon
+            // must be the sole live circular node AND the final node —
+            // never `old_p1` itself and never a rebuild-native circle.
+            let live_circular: Vec<u32> = g
                 .nodes
                 .iter()
-                .find(|n| !n.is_deleted && n.is_circular)
-                .expect("rescued circular plasmid must survive upgrade");
+                .filter(|n| !n.is_deleted && n.is_circular)
+                .map(|n| n.id)
+                .collect();
+            assert_eq!(
+                live_circular,
+                vec![(g.nodes.len() - 1) as u32],
+                "the sole live circular replicon must be the final (transferred) destination node"
+            );
+            let rescued = g.nodes.last().expect("destination graph must be non-empty");
             assert_eq!(g.get_unitig_seq(rescued.id), old_seq);
             assert_eq!(rescued.kmer_cov.to_bits(), old_cov.to_bits());
             assert_eq!(
@@ -1626,6 +1685,50 @@ mod tests {
             "asymmetric seam support must fail invariant"
         );
         assert_eq!(dst.nodes.len(), before_nodes);
+
+        // Case 3 (M1C-02 / REV-01, Repair R1-Part A): two VALID symmetric
+        // `(0M, s)` self-loops PLUS one extra one-way incoming arc from
+        // another live node. `verified_circular_seam_support` alone accepts
+        // this candidate (its own lists hold only the self-loops); the
+        // external arc lives in the other node's outgoing list and would be
+        // silently dropped by the transfer. The candidate must be rejected
+        // as a non-isolated cycle WITHOUT mutating the destination graph.
+        let mut prev_extra_in = CdbgGraph::new(31);
+        let cand = push_node(&mut prev_extra_in, &p);
+        prev_extra_in.nodes[cand as usize].is_circular = true;
+        prev_extra_in.nodes[cand as usize]
+            .edges_fwd
+            .push(GraphEdge::with_support(
+                DirUnitigId::new(cand, false),
+                0,
+                12,
+            ));
+        prev_extra_in.nodes[cand as usize]
+            .edges_rev
+            .push(GraphEdge::with_support(DirUnitigId::new(cand, true), 0, 12));
+        let other = push_node(&mut prev_extra_in, &gen(0xD001_0002, 120));
+        // One-way extra incoming arc `other+ -> cand+` (no reciprocal).
+        prev_extra_in.nodes[other as usize]
+            .edges_fwd
+            .push(GraphEdge::with_support(
+                DirUnitigId::new(cand, false),
+                30,
+                9,
+            ));
+        let mut dst3 = CdbgGraph::new(79);
+        let before_nodes3 = dst3.nodes.len();
+        let caught3 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rescue_circular_replicons(&prev_extra_in, &mut dst3, 79);
+        }));
+        assert!(
+            caught3.is_err(),
+            "extra one-way incoming arc from a live node must fail the isolated-cycle invariant"
+        );
+        assert_eq!(
+            dst3.nodes.len(),
+            before_nodes3,
+            "destination graph must remain unmutated"
+        );
     }
 
     #[test]

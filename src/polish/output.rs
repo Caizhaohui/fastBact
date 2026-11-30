@@ -244,9 +244,14 @@ fn write_gfa<W: Write>(
         })?;
         let kmer_positions = ((actual_len as i128) - (graph.k as i128) + 1).max(1);
         let kc_f64 = (c.cov as f64) * (kmer_positions as f64);
-        if !kc_f64.is_finite() || kc_f64 < 0.0 || kc_f64.round() > (i64::MAX as f64) {
+        // M1C-05 (Finding 3): `i64::MAX as f64` rounds UP to 2^63, so a
+        // rounded KC of exactly 2^63 passed the former `> i64::MAX as f64`
+        // guard and then silently saturated to `i64::MAX` under `as i64`.
+        // Reject every rounded value >= 2^63 — the smallest f64 at or above
+        // the i64 range — so the boundary is an explicit Error.
+        if !kc_f64.is_finite() || kc_f64 < 0.0 || kc_f64.round() >= (1u64 << 63) as f64 {
             bail!(
-                "GFA export failed: contig '{}' KC value {} is not representable as GFA i",
+                "GFA export failed: contig '{}' KC value {} is not representable as GFA i64",
                 c.name,
                 kc_f64
             );
@@ -966,7 +971,20 @@ pub(crate) mod tests {
                         bail!("validator: LN:i:{ln} != seq.len() {} on {name}", seq.len());
                     }
                     let kmer_pos = ((seq.len() as i128) - (graph.k as i128) + 1).max(1);
-                    let exp_kc = ((exp.cov as f64) * (kmer_pos as f64)).round() as i64;
+                    let exp_kc_f64 = (exp.cov as f64) * (kmer_pos as f64);
+                    // M1C-05 (Finding 3) parity with the writer: a rounded
+                    // expected KC >= 2^63 is not representable as i64 (`as i64`
+                    // would silently saturate it to `i64::MAX`), so reject the
+                    // record instead of comparing against the saturated value.
+                    if !exp_kc_f64.is_finite()
+                        || exp_kc_f64 < 0.0
+                        || exp_kc_f64.round() >= (1u64 << 63) as f64
+                    {
+                        bail!(
+                            "validator: contig '{name}' expected KC {exp_kc_f64} is not representable as GFA i64"
+                        );
+                    }
+                    let exp_kc = exp_kc_f64.round() as i64;
                     if kc != exp_kc {
                         bail!("validator: KC:i:{kc} != expected {exp_kc} on {name}");
                     }
@@ -1271,6 +1289,68 @@ pub(crate) mod tests {
             .retain(|e| e.overlap_k != 3);
         let mut out_err = Vec::new();
         assert!(write_gfa(&bad_g, &contigs, &mut out_err).is_err());
+    }
+
+    #[test]
+    fn test_m1c05_kc_rounded_to_2p63_is_error_not_silent_saturation() {
+        // M1C-05 (Finding 3): `i64::MAX as f64` rounds UP to 2^63
+        // (`9223372036854775808.0_f64`), so a rounded KC of exactly 2^63
+        // passed the former `> i64::MAX as f64` guard, and `as i64` then
+        // silently saturated it to `i64::MAX`, emitting
+        // `KC:i:9223372036854775807`. A finite depth of 2^63 over exactly
+        // one k-mer position (L == k == 31) reproduces that boundary; the
+        // writer must reject it with an Error instead.
+        let seq = gen_seq(0x5C0A_B163, 31);
+        let mut g = CdbgGraph::new(31);
+        let u = push_linear(&mut g, &seq);
+        // 2^63 is a power of two: exactly representable in f32 and f64.
+        let huge: f32 = 9_223_372_036_854_775_808.0;
+        g.nodes[u as usize].kmer_cov = huge;
+        let contigs = vec![AssembledContig {
+            id: 1,
+            node_id: u,
+            name: "contig_1".to_string(),
+            seq: seq.clone(),
+            len: seq.len(),
+            cov: huge,
+            is_circular: false,
+        }];
+
+        // Exactly one k-mer position, and the product rounds to exactly 2^63.
+        let kmer_positions = ((seq.len() as i128) - (g.k as i128) + 1).max(1);
+        assert_eq!(kmer_positions, 1);
+        let kc_f64 = (huge as f64) * (kmer_positions as f64);
+        assert_eq!(kc_f64, 9_223_372_036_854_775_808.0_f64);
+
+        let mut buf = Vec::new();
+        let err = write_gfa(&g, &contigs, &mut buf).expect_err(
+            "rounded KC of exactly 2^63 must be an Error, not silent i64::MAX saturation",
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("KC value") && msg.contains("not representable"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&buf).contains("KC:i:"),
+            "no S record may be emitted after rejection: {}",
+            String::from_utf8_lossy(&buf)
+        );
+
+        // Independent validator parity: a forged S record carrying the old
+        // silently saturated `KC:i:9223372036854775807` must be rejected,
+        // because the expected KC (2^63) is itself not representable as i64.
+        let seq_str = std::str::from_utf8(&seq).unwrap();
+        let forged = format!(
+            "H\tVN:Z:1.0\nS\tcontig_1\t{seq_str}\tLN:i:31\tKC:i:9223372036854775807\tdp:f:9223372036854775808\n"
+        );
+        let verr = validate_gfa_round_trip(&g, &contigs, forged.as_bytes())
+            .expect_err("validator must reject a record whose expected KC is 2^63");
+        let vmsg = format!("{verr:#}");
+        assert!(
+            vmsg.contains("not representable"),
+            "unexpected validator error: {vmsg}"
+        );
     }
 
     #[test]

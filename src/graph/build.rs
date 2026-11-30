@@ -1143,6 +1143,12 @@ const RECOUNT_ROW_BYTES: usize = 16 * std::mem::size_of::<u32>();
 const RECOUNT_MAX_BATCH_ORDS: usize = 16_384;
 /// Direct-mapped cache slots for scratch file reads (4,096 × 72 B ≈ 288 KiB).
 const RECOUNT_SCRATCH_CACHE_SLOTS: usize = 4_096;
+/// Maximum per-worker read extraction buffer during parallel read-bank scans.
+/// Reads longer than the per-worker cap are scanned sequentially with a single
+/// read buffer after the parallel worker buffers are dropped.
+const RECOUNT_MAX_PARALLEL_READ_LEN: usize = 4_096;
+/// Hard ceiling on total concurrent parallel worker read buffers (1 MiB).
+const RECOUNT_MAX_PARALLEL_WORKER_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 struct RecountConfig {
@@ -1166,9 +1172,44 @@ impl Default for RecountConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RecountStats {
     batches: usize,
+    seam_batches: usize,
+    linear_batches: usize,
     total_unique_keys: usize,
     scratch_bytes: u64,
     used_scratch_file: bool,
+    peak_workspace_bytes: usize,
+}
+
+impl RecountStats {
+    #[inline(always)]
+    fn record_workspace_bytes(&mut self, bytes: usize) {
+        if bytes > self.peak_workspace_bytes {
+            self.peak_workspace_bytes = bytes;
+        }
+    }
+}
+
+fn format_recount_telemetry(
+    k: usize,
+    units: usize,
+    stats: RecountStats,
+    recount_wall_ms: f64,
+) -> String {
+    format!(
+        "[BUILD_RECOUNT] k={} units={} recount_batches={} seam_batches={} linear_batches={} unique_keys={} scratch={} recount_scratch_bytes={} peak_workspace_bytes={} edge_bytes={} node_bytes={} recount_wall_ms={:.1}",
+        k,
+        units,
+        stats.batches,
+        stats.seam_batches,
+        stats.linear_batches,
+        stats.total_unique_keys,
+        stats.used_scratch_file,
+        stats.scratch_bytes,
+        stats.peak_workspace_bytes,
+        std::mem::size_of::<GraphEdge>(),
+        std::mem::size_of::<UnitigNode>(),
+        recount_wall_ms
+    )
 }
 
 /// Complete canonical read-witness key for exact endpoint recounting.
@@ -1277,24 +1318,111 @@ fn has_solid_transition<K: KmerInt>(
     (nv.mask & (1 << v_bit)) != 0
 }
 
-fn max_requests_per_batch<K: KmerInt>(cfg: RecountConfig, inline_reserved: usize) -> usize {
+#[inline(always)]
+#[allow(clippy::ptr_arg)]
+fn vec_allocated_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+/// Pushes `item` into `v` while guaranteeing `v.capacity() <= max_len` so
+/// geometric `Vec` growth can never overshoot the bounded recount workspace.
+#[inline]
+fn push_bounded<T>(v: &mut Vec<T>, item: T, max_len: usize) {
+    debug_assert!(v.len() < max_len);
+    if v.len() == v.capacity() {
+        let remaining = max_len.saturating_sub(v.len());
+        let grow = v.capacity().max(64).min(remaining).max(1);
+        v.reserve_exact(grow);
+    }
+    v.push(item);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScanBufPlan {
+    workers: usize,
+    worker_buf_cap: usize,
+    max_read_len: usize,
+    peak_budget_bytes: usize,
+}
+
+fn bank_max_scannable_read_len(bank: &ReadBank, k: usize) -> usize {
+    let min_len = k + 1;
+    [&bank.merged_reads, &bank.pe_forward, &bank.pe_reverse]
+        .into_iter()
+        .flat_map(|arena| arena.lengths.iter().copied())
+        .map(|len| len as usize)
+        .filter(|&len| len >= min_len)
+        .max()
+        .unwrap_or(0)
+}
+
+fn recount_scan_buf_plan(bank: &ReadBank, k: usize, workspace_cap_bytes: usize) -> ScanBufPlan {
     let workers = rayon::current_num_threads().max(1);
-    let fixed_overhead = RECOUNT_PREFIX16_BYTES
-        + RECOUNT_IO_BUF_BYTES
-        + workers.saturating_mul(4096)
-        + inline_reserved
-        + RECOUNT_MAX_BATCH_ORDS.saturating_mul(RECOUNT_ROW_BYTES);
-    let per_request = std::mem::size_of::<WitnessRequest<K>>()
-        + std::mem::size_of::<WitnessKey<K>>()
-        + std::mem::size_of::<(u32, u8)>()
-        + std::mem::size_of::<u32>()
-        + std::mem::size_of::<AtomicU64>();
-    let available = cfg.workspace_cap_bytes.saturating_sub(fixed_overhead);
-    let cap = (available / per_request.max(1)).max(16);
-    match cfg.max_batch_requests {
+    let max_read_len = bank_max_scannable_read_len(bank, k);
+    if max_read_len == 0 {
+        return ScanBufPlan {
+            workers,
+            worker_buf_cap: 0,
+            max_read_len: 0,
+            peak_budget_bytes: 0,
+        };
+    }
+    let parallel_total_cap = (workspace_cap_bytes / 8).min(RECOUNT_MAX_PARALLEL_WORKER_BYTES);
+    let per_worker_limit = (parallel_total_cap / workers).min(RECOUNT_MAX_PARALLEL_READ_LEN);
+    let worker_buf_cap = max_read_len.min(per_worker_limit);
+    let parallel_bytes = workers.saturating_mul(worker_buf_cap);
+    let oversized_bytes = if max_read_len > worker_buf_cap {
+        max_read_len
+    } else {
+        0
+    };
+    ScanBufPlan {
+        workers,
+        worker_buf_cap,
+        max_read_len,
+        peak_budget_bytes: parallel_bytes.max(oversized_bytes),
+    }
+}
+
+/// Computes the exact maximum witness requests per batch so peak simultaneous
+/// allocated capacities across both Phase 1 (dedup: caller buffers + `requests`
+/// + `unique_keys` + `req_starts` + `req_targets`) and Phase 2 (read scan:
+/// caller buffers + `unique_keys` + `req_starts` + `req_targets` + `prefix16`
+/// + `counters` + concurrent worker / sequential oversized read buffers) stay
+/// strictly within `cfg.workspace_cap_bytes`.
+fn max_requests_per_batch<K: KmerInt>(
+    cfg: RecountConfig,
+    caller_fixed_bytes: usize,
+    caller_per_req_bytes: usize,
+    scan_plan: ScanBufPlan,
+) -> (usize, bool) {
+    let phase1_fixed = caller_fixed_bytes.saturating_add(std::mem::size_of::<u32>());
+    let phase1_per_req = caller_per_req_bytes
+        .saturating_add(std::mem::size_of::<WitnessRequest<K>>())
+        .saturating_add(std::mem::size_of::<WitnessKey<K>>())
+        .saturating_add(std::mem::size_of::<u32>())
+        .saturating_add(std::mem::size_of::<(u32, u8)>());
+
+    let phase2_fixed = caller_fixed_bytes
+        .saturating_add(RECOUNT_PREFIX16_BYTES)
+        .saturating_add(scan_plan.peak_budget_bytes)
+        .saturating_add(std::mem::size_of::<u32>());
+    let phase2_per_req = caller_per_req_bytes
+        .saturating_add(std::mem::size_of::<WitnessKey<K>>())
+        .saturating_add(std::mem::size_of::<u32>())
+        .saturating_add(std::mem::size_of::<(u32, u8)>())
+        .saturating_add(std::mem::size_of::<AtomicU64>());
+
+    let cap1 = cfg.workspace_cap_bytes.saturating_sub(phase1_fixed) / phase1_per_req.max(1);
+    let cap2 = cfg.workspace_cap_bytes.saturating_sub(phase2_fixed) / phase2_per_req.max(1);
+    let raw_cap = cap1.min(cap2);
+    let fits_cap = raw_cap >= 1;
+    let cap = raw_cap.max(1);
+    let final_cap = match cfg.max_batch_requests {
         Some(limit) => limit.max(1).min(cap),
         None => cap,
-    }
+    };
+    (final_cap, fits_cap)
 }
 
 enum EvidenceWriter {
@@ -1338,6 +1466,13 @@ impl EvidenceWriter {
 
     fn is_scratch(&self) -> bool {
         matches!(self, Self::Scratch { .. })
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Inline { rows } => vec_allocated_bytes(rows),
+            Self::Scratch { writer, .. } => writer.capacity(),
+        }
     }
 
     fn push_rows(&mut self, batch_rows: &[[u32; 16]]) {
@@ -1464,30 +1599,94 @@ impl EvidenceStore {
     fn get_slot(&mut self, ordinal: usize, is_rc: bool, class: u8, base: u8) -> u32 {
         self.get_row(ordinal)[slot_index(is_rc, class, base)]
     }
+
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Inline(rows) => vec_allocated_bytes(rows),
+            Self::Scratch { cache, .. } => vec_allocated_bytes(cache),
+        }
+    }
+}
+
+struct WorkerBufGuard<'a> {
+    buf: Vec<u8>,
+    live_bytes: &'a AtomicUsize,
+    peak_bytes: &'a AtomicUsize,
+}
+
+impl<'a> WorkerBufGuard<'a> {
+    fn new(cap: usize, live_bytes: &'a AtomicUsize, peak_bytes: &'a AtomicUsize) -> Self {
+        let buf = Vec::with_capacity(cap);
+        let bytes = buf.capacity();
+        let now = live_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        peak_bytes.fetch_max(now, Ordering::Relaxed);
+        Self {
+            buf,
+            live_bytes,
+            peak_bytes,
+        }
+    }
+
+    #[inline(always)]
+    fn sync_capacity(&mut self, prev_cap: usize) {
+        let new_cap = self.buf.capacity();
+        if new_cap > prev_cap {
+            let delta = new_cap - prev_cap;
+            let now = self.live_bytes.fetch_add(delta, Ordering::Relaxed) + delta;
+            self.peak_bytes.fetch_max(now, Ordering::Relaxed);
+        } else if prev_cap > new_cap {
+            self.live_bytes
+                .fetch_sub(prev_cap - new_cap, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for WorkerBufGuard<'_> {
+    fn drop(&mut self) {
+        self.live_bytes
+            .fetch_sub(self.buf.capacity(), Ordering::Relaxed);
+    }
 }
 
 /// Counts one bounded batch of canonical witness requests over `bank`
 /// (`merged_reads`, `pe_forward`, `pe_reverse`) and calls `on_count(local_ord, slot, count)`
-/// for every request in the batch. Returns the number of unique keys counted.
+/// for every request in the batch. Returns `(unique_keys, peak_simultaneous_bytes)`
+/// where `peak_simultaneous_bytes` includes `caller_live_bytes` and exact allocated
+/// `Vec` capacities across every phase of the batch.
 fn count_witness_batch<K: KmerInt, F: FnMut(u32, u8, u32)>(
     bank: &ReadBank,
     k: usize,
     mut requests: Vec<WitnessRequest<K>>,
+    caller_live_bytes: usize,
+    scan_plan: ScanBufPlan,
     mut on_count: F,
-) -> usize {
+) -> (usize, usize) {
     if requests.is_empty() {
-        return 0;
+        return (0, caller_live_bytes);
     }
 
-    requests.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    let mut peak_bytes = caller_live_bytes.saturating_add(vec_allocated_bytes(&requests));
 
-    let mut unique_keys: Vec<WitnessKey<K>> = Vec::with_capacity(requests.len());
-    let mut req_starts: Vec<u32> = Vec::with_capacity(requests.len() + 1);
+    requests.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    requests.shrink_to_fit();
+    peak_bytes = peak_bytes.max(caller_live_bytes.saturating_add(vec_allocated_bytes(&requests)));
+
+    // Count distinct keys before allocating so `unique_keys` and `req_starts`
+    // hold exact capacity with zero spare overshoot.
+    let mut n_unique = 0usize;
+    for i in 0..requests.len() {
+        if i == 0 || requests[i].key != requests[i - 1].key {
+            n_unique += 1;
+        }
+    }
+
+    let mut unique_keys: Vec<WitnessKey<K>> = Vec::with_capacity(n_unique);
+    let mut req_starts: Vec<u32> = Vec::with_capacity(n_unique + 1);
     let mut req_targets: Vec<(u32, u8)> = Vec::with_capacity(requests.len());
     let mut has_class0 = false;
     let mut has_class1 = false;
 
-    for req in requests {
+    for req in &requests {
         if unique_keys.last() != Some(&req.key) {
             unique_keys.push(req.key);
             req_starts.push(req_targets.len() as u32);
@@ -1501,6 +1700,14 @@ fn count_witness_batch<K: KmerInt, F: FnMut(u32, u8, u32)>(
     }
     req_starts.push(req_targets.len() as u32);
 
+    let phase1_bytes = caller_live_bytes
+        .saturating_add(vec_allocated_bytes(&requests))
+        .saturating_add(vec_allocated_bytes(&unique_keys))
+        .saturating_add(vec_allocated_bytes(&req_starts))
+        .saturating_add(vec_allocated_bytes(&req_targets));
+    peak_bytes = peak_bytes.max(phase1_bytes);
+    drop(requests);
+
     let n_keys = unique_keys.len();
     assert!(
         n_keys <= u32::MAX as usize,
@@ -1510,101 +1717,160 @@ fn count_witness_batch<K: KmerInt, F: FnMut(u32, u8, u32)>(
     // Exact 256 KiB prefix16 directory (65,536 `u32` bucket starts).
     let mut prefix16 = vec![0u32; RECOUNT_PREFIX16_LEN];
     let mut next = 0usize;
-    for p in 0..RECOUNT_PREFIX16_LEN {
+    for (p, slot) in prefix16.iter_mut().enumerate() {
         while next < n_keys && (unique_keys[next].kmer.prefix16(k) as usize) < p {
             next += 1;
         }
-        prefix16[p] = next as u32;
+        *slot = next as u32;
     }
 
-    let counters: Vec<AtomicU64> = (0..n_keys).map(|_| AtomicU64::new(0)).collect();
+    let mut counters: Vec<AtomicU64> = Vec::with_capacity(n_keys);
+    counters.resize_with(n_keys, || AtomicU64::new(0));
 
-    let arenas = [&bank.merged_reads, &bank.pe_forward, &bank.pe_reverse];
-    let mut chunks: Vec<(usize, u32, u32)> = Vec::new();
-    for (arena_idx, arena) in arenas.iter().enumerate() {
-        let total = arena.len() as u32;
-        let mut start = 0u32;
-        while start < total {
-            let end = start.saturating_add(READ_CHUNK).min(total);
-            chunks.push((arena_idx, start, end));
-            start = end;
+    let phase2_tables_bytes = caller_live_bytes
+        .saturating_add(vec_allocated_bytes(&unique_keys))
+        .saturating_add(vec_allocated_bytes(&req_starts))
+        .saturating_add(vec_allocated_bytes(&req_targets))
+        .saturating_add(vec_allocated_bytes(&prefix16))
+        .saturating_add(vec_allocated_bytes(&counters));
+
+    let scan_seq = |seq: &[u8]| {
+        if seq.len() < k + 1 {
+            return;
         }
-    }
+        let mut tracker = NonAcgtWindowTracker::new();
+        tracker.observe_slice(0, &seq[..k]);
+        let mut u_fwd = K::from_ascii(&seq[0..k]);
+        let mut u_rev = u_fwd.rev_comp(k);
 
-    chunks.par_iter().for_each_init(
-        || Vec::with_capacity(512),
-        |buf, &(arena_idx, start, end)| {
-            let arena = arenas[arena_idx];
-            for id in start..end {
-                if (arena.get_len(id) as usize) < k + 1 {
-                    continue;
-                }
-                arena.extract_ascii_into(id, buf);
-                let seq = &buf[..];
-                let mut tracker = NonAcgtWindowTracker::new();
-                tracker.observe_slice(0, &seq[..k]);
-                let mut u_fwd = K::from_ascii(&seq[0..k]);
-                let mut u_rev = u_fwd.rev_comp(k);
+        for i in 0..=(seq.len() - k - 1) {
+            let b_next = ASCII_TO_2BIT[seq[i + k] as usize];
+            let (v_fwd, v_rev) = K::roll_next(u_fwd, u_rev, b_next, k);
+            tracker.observe_ascii(i + k, seq[i + k]);
 
-                for i in 0..=(seq.len() - k - 1) {
-                    let b_next = ASCII_TO_2BIT[seq[i + k] as usize];
-                    let (v_fwd, v_rev) = K::roll_next(u_fwd, u_rev, b_next, k);
-                    tracker.observe_ascii(i + k, seq[i + k]);
-
-                    let u_valid = tracker.window_start_valid(i);
-                    let v_valid = tracker.window_start_valid(i + 1);
-                    if u_valid && v_valid {
-                        if has_class0 {
-                            let first_b = ASCII_TO_2BIT[seq[i] as usize];
-                            let wk = WitnessKey::canonical_k1(u_fwd, b_next, v_rev, 3 - first_b);
-                            let p = wk.kmer.prefix16(k) as usize;
-                            let lo = prefix16[p] as usize;
-                            let hi = if p + 1 < RECOUNT_PREFIX16_LEN {
-                                prefix16[p + 1] as usize
-                            } else {
-                                n_keys
-                            };
-                            if lo < hi {
-                                if let Ok(rel) = unique_keys[lo..hi].binary_search(&wk) {
-                                    let prev = counters[lo + rel].fetch_add(1, Ordering::Relaxed);
-                                    if prev == u64::MAX {
-                                        panic!(
-                                            "M1C-01 invariant failure: witness counter overflowed u64"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-
-                        if has_class1 && i >= 1 && tracker.window_start_valid(i - 1) {
-                            let prev_b = ASCII_TO_2BIT[seq[i - 1] as usize];
-                            let wk = WitnessKey::canonical_k2(u_fwd, u_rev, prev_b, b_next);
-                            let p = wk.kmer.prefix16(k) as usize;
-                            let lo = prefix16[p] as usize;
-                            let hi = if p + 1 < RECOUNT_PREFIX16_LEN {
-                                prefix16[p + 1] as usize
-                            } else {
-                                n_keys
-                            };
-                            if lo < hi {
-                                if let Ok(rel) = unique_keys[lo..hi].binary_search(&wk) {
-                                    let prev = counters[lo + rel].fetch_add(1, Ordering::Relaxed);
-                                    if prev == u64::MAX {
-                                        panic!(
-                                            "M1C-01 invariant failure: witness counter overflowed u64"
-                                        );
-                                    }
-                                }
+            let u_valid = tracker.window_start_valid(i);
+            let v_valid = tracker.window_start_valid(i + 1);
+            if u_valid && v_valid {
+                if has_class0 {
+                    let first_b = ASCII_TO_2BIT[seq[i] as usize];
+                    let wk = WitnessKey::canonical_k1(u_fwd, b_next, v_rev, 3 - first_b);
+                    let p = wk.kmer.prefix16(k) as usize;
+                    let lo = prefix16[p] as usize;
+                    let hi = if p + 1 < RECOUNT_PREFIX16_LEN {
+                        prefix16[p + 1] as usize
+                    } else {
+                        n_keys
+                    };
+                    if lo < hi {
+                        if let Ok(rel) = unique_keys[lo..hi].binary_search(&wk) {
+                            let prev = counters[lo + rel].fetch_add(1, Ordering::Relaxed);
+                            if prev == u64::MAX {
+                                panic!("M1C-01 invariant failure: witness counter overflowed u64");
                             }
                         }
                     }
+                }
 
-                    u_fwd = v_fwd;
-                    u_rev = v_rev;
+                if has_class1 && i >= 1 && tracker.window_start_valid(i - 1) {
+                    let prev_b = ASCII_TO_2BIT[seq[i - 1] as usize];
+                    let wk = WitnessKey::canonical_k2(u_fwd, u_rev, prev_b, b_next);
+                    let p = wk.kmer.prefix16(k) as usize;
+                    let lo = prefix16[p] as usize;
+                    let hi = if p + 1 < RECOUNT_PREFIX16_LEN {
+                        prefix16[p + 1] as usize
+                    } else {
+                        n_keys
+                    };
+                    if lo < hi {
+                        if let Ok(rel) = unique_keys[lo..hi].binary_search(&wk) {
+                            let prev = counters[lo + rel].fetch_add(1, Ordering::Relaxed);
+                            if prev == u64::MAX {
+                                panic!("M1C-01 invariant failure: witness counter overflowed u64");
+                            }
+                        }
+                    }
                 }
             }
-        },
-    );
+
+            u_fwd = v_fwd;
+            u_rev = v_rev;
+        }
+    };
+
+    // Zero-allocation read-bank chunk schedule across all 3 arenas (`Range<usize>`
+    // instead of a materialized `Vec<(usize, u32, u32)>`).
+    let arenas = [&bank.merged_reads, &bank.pe_forward, &bank.pe_reverse];
+    let chunk_sz = READ_CHUNK as usize;
+    let c0 = arenas[0].len().div_ceil(chunk_sz);
+    let c1 = arenas[1].len().div_ceil(chunk_sz);
+    let c2 = arenas[2].len().div_ceil(chunk_sz);
+    let total_chunks = c0 + c1 + c2;
+
+    let live_worker_bytes = AtomicUsize::new(0);
+    let peak_worker_bytes = AtomicUsize::new(0);
+    let has_oversized = AtomicBool::new(false);
+    let worker_buf_cap = scan_plan.worker_buf_cap;
+
+    if total_chunks > 0 && worker_buf_cap > 0 {
+        (0..total_chunks).into_par_iter().for_each_init(
+            || WorkerBufGuard::new(worker_buf_cap, &live_worker_bytes, &peak_worker_bytes),
+            |guard, global_chunk| {
+                let (arena_idx, local_chunk) = if global_chunk < c0 {
+                    (0usize, global_chunk)
+                } else if global_chunk < c0 + c1 {
+                    (1usize, global_chunk - c0)
+                } else {
+                    (2usize, global_chunk - c0 - c1)
+                };
+                let arena = arenas[arena_idx];
+                let total = arena.len();
+                let start = (local_chunk * chunk_sz) as u32;
+                let end = ((local_chunk + 1) * chunk_sz).min(total) as u32;
+                for id in start..end {
+                    let read_len = arena.get_len(id) as usize;
+                    if read_len < k + 1 {
+                        continue;
+                    }
+                    if read_len > worker_buf_cap {
+                        has_oversized.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                    let prev_cap = guard.buf.capacity();
+                    arena.extract_ascii_into(id, &mut guard.buf);
+                    guard.sync_capacity(prev_cap);
+                    scan_seq(&guard.buf);
+                }
+            },
+        );
+    } else if total_chunks > 0 && scan_plan.max_read_len > k {
+        has_oversized.store(true, Ordering::Relaxed);
+    }
+
+    let parallel_buf_peak = peak_worker_bytes.load(Ordering::Relaxed);
+    peak_bytes = peak_bytes.max(phase2_tables_bytes.saturating_add(parallel_buf_peak));
+
+    // Oversized reads (> `worker_buf_cap`) run sequentially AFTER all parallel
+    // worker buffers have been dropped, using one exact-capacity buffer.
+    if has_oversized.load(Ordering::Relaxed) {
+        let mut oversized_buf = Vec::with_capacity(scan_plan.max_read_len);
+        let mut oversized_peak = oversized_buf.capacity();
+        for arena in arenas {
+            let total = arena.len() as u32;
+            for id in 0..total {
+                let read_len = arena.get_len(id) as usize;
+                if read_len < k + 1 || read_len <= worker_buf_cap {
+                    continue;
+                }
+                arena.extract_ascii_into(id, &mut oversized_buf);
+                oversized_peak = oversized_peak.max(oversized_buf.capacity());
+                scan_seq(&oversized_buf);
+            }
+        }
+        peak_bytes = peak_bytes.max(phase2_tables_bytes.saturating_add(oversized_peak));
+    }
+
+    drop(prefix16);
+    drop(unique_keys);
 
     for key_idx in 0..n_keys {
         let count = checked_witness_count_to_u32(counters[key_idx].load(Ordering::Relaxed));
@@ -1615,7 +1881,7 @@ fn count_witness_batch<K: KmerInt, F: FnMut(u32, u8, u32)>(
         }
     }
 
-    n_keys
+    (n_keys, peak_bytes)
 }
 
 /// Attempts a directed cycle proof starting from `(start_kmer, +)`.
@@ -2027,16 +2293,18 @@ fn qualify_circular_seams<K: KmerInt>(
     cfg: RecountConfig,
     stats: &mut RecountStats,
 ) {
-    let circle_indices: Vec<usize> = raw_unitigs
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, u)| if u.is_circular { Some(idx) } else { None })
-        .collect();
-    if circle_indices.is_empty() {
+    if !raw_unitigs.iter().any(|u| u.is_circular) {
         return;
     }
 
-    let max_reqs = max_requests_per_batch::<K>(cfg, 0);
+    // Stream directly over `raw_unitigs` without materializing an all-circle
+    // `Vec<usize>`. Each pending seam holds one `usize` ordinal plus one `u32`
+    // count slot while `count_witness_batch` runs.
+    let scan_plan = recount_scan_buf_plan(bank, k, cfg.workspace_cap_bytes);
+    let seam_per_req_bytes = std::mem::size_of::<usize>() + std::mem::size_of::<u32>();
+    let (max_reqs, enforce_cap) =
+        max_requests_per_batch::<K>(cfg, 0, seam_per_req_bytes, scan_plan);
+
     let mut pending_indices: Vec<usize> = Vec::new();
     let mut batch_reqs: Vec<WitnessRequest<K>> = Vec::new();
 
@@ -2048,13 +2316,33 @@ fn qualify_circular_seams<K: KmerInt>(
             return;
         }
         let mut counts = vec![0u32; pending_indices.len()];
+        let caller_live =
+            vec_allocated_bytes(pending_indices).saturating_add(vec_allocated_bytes(&counts));
         if !batch_reqs.is_empty() {
             let reqs = std::mem::take(batch_reqs);
-            let uniq = count_witness_batch(bank, k, reqs, |local_idx, _slot, cnt| {
-                counts[local_idx as usize] = cnt;
-            });
+            let (uniq, batch_peak) = count_witness_batch(
+                bank,
+                k,
+                reqs,
+                caller_live,
+                scan_plan,
+                |local_idx, _slot, cnt| {
+                    counts[local_idx as usize] = cnt;
+                },
+            );
+            if enforce_cap {
+                assert!(
+                    batch_peak <= cfg.workspace_cap_bytes,
+                    "M1C-01 invariant failure: seam recount workspace {batch_peak} B exceeded cap {} B",
+                    cfg.workspace_cap_bytes
+                );
+            }
             stats.batches += 1;
+            stats.seam_batches += 1;
             stats.total_unique_keys += uniq;
+            stats.record_workspace_bytes(batch_peak);
+        } else {
+            stats.record_workspace_bytes(caller_live);
         }
         for (local_idx, &raw_idx) in pending_indices.iter().enumerate() {
             let count = counts[local_idx];
@@ -2070,18 +2358,28 @@ fn qualify_circular_seams<K: KmerInt>(
         pending_indices.clear();
     };
 
-    for raw_idx in circle_indices {
+    for raw_idx in 0..raw_unitigs.len() {
+        if !raw_unitigs[raw_idx].is_circular {
+            continue;
+        }
         if let Some(key) = circular_seam_witness(shards, k, &raw_unitigs[raw_idx].seq) {
             if batch_reqs.len() >= max_reqs {
                 flush_seam_batch(&mut batch_reqs, &mut pending_indices, raw_unitigs, stats);
             }
             let local_idx = pending_indices.len() as u32;
-            pending_indices.push(raw_idx);
-            batch_reqs.push(WitnessRequest {
-                key,
-                local_ord: local_idx,
-                slot: 0,
-            });
+            push_bounded(&mut pending_indices, raw_idx, max_reqs);
+            push_bounded(
+                &mut batch_reqs,
+                WitnessRequest {
+                    key,
+                    local_ord: local_idx,
+                    slot: 0,
+                },
+                max_reqs,
+            );
+            let accum_live = vec_allocated_bytes(&pending_indices)
+                .saturating_add(vec_allocated_bytes(&batch_reqs));
+            stats.record_workspace_bytes(accum_live);
         } else {
             let open_seq = open_failed_circle_seq(&raw_unitigs[raw_idx].seq, k);
             raw_unitigs[raw_idx].seq = open_seq;
@@ -2104,8 +2402,13 @@ fn emit_linear_endpoint_requests<K: KmerInt>(
     if seq.len() < k {
         return;
     }
-    let rc_seq = reverse_complement_ascii(seq);
-    for (is_rc, oriented) in [(false, seq), (true, rc_seq.as_slice())] {
+    // Only the trailing `min(seq.len(), k + 1)` bases of each orientation are
+    // read, so compute the RC tail from the prefix of `seq` instead of copying
+    // an entire multi-megabase unitig.
+    let tail_len = (k + 1).min(seq.len());
+    let fwd_tail = &seq[seq.len() - tail_len..];
+    let rc_tail = reverse_complement_ascii(&seq[..tail_len]);
+    for (is_rc, oriented) in [(false, fwd_tail), (true, rc_tail.as_slice())] {
         let len = oriented.len();
         let tail_k = &oriented[len - k..len];
         let Some(u_fwd) = K::from_ascii_checked(tail_k) else {
@@ -2127,7 +2430,7 @@ fn emit_linear_endpoint_requests<K: KmerInt>(
         }
 
         // Class 1: o = k, (k + 2)-mer witness `a || J || b`.
-        if len >= k + 1 {
+        if len > k {
             let a = ASCII_TO_2BIT[oriented[len - k - 1] as usize];
             let last_of_j = ASCII_TO_2BIT[oriented[len - 1] as usize];
             let Some(prev_fwd) = K::from_ascii_checked(&oriented[len - k - 1..len - 1]) else {
@@ -2165,32 +2468,65 @@ fn recount_linear_endpoints<K: KmerInt>(
     let total_rows = raw_unitigs.len();
     let mut writer = EvidenceWriter::new(total_rows, cfg);
     stats.used_scratch_file = writer.is_scratch();
-    let inline_reserved = if writer.is_scratch() {
-        0
-    } else {
-        total_rows.saturating_mul(RECOUNT_ROW_BYTES)
-    };
-    let max_reqs = max_requests_per_batch::<K>(cfg, inline_reserved);
+
+    let mut scratch_unitig_reqs: Vec<WitnessRequest<K>> = Vec::with_capacity(16);
+    let max_batch_ords = total_rows.min(RECOUNT_MAX_BATCH_ORDS);
+    let batch_rows_budget = max_batch_ords.saturating_mul(RECOUNT_ROW_BYTES);
+    let caller_fixed_bytes = writer
+        .allocated_bytes()
+        .saturating_add(vec_allocated_bytes(&scratch_unitig_reqs))
+        .saturating_add(batch_rows_budget);
+    let scan_plan = recount_scan_buf_plan(bank, k, cfg.workspace_cap_bytes);
+    let (max_reqs, enforce_cap) =
+        max_requests_per_batch::<K>(cfg, caller_fixed_bytes, 0, scan_plan);
+
+    stats.record_workspace_bytes(
+        writer
+            .allocated_bytes()
+            .saturating_add(vec_allocated_bytes(&scratch_unitig_reqs)),
+    );
 
     let mut batch_reqs: Vec<WitnessRequest<K>> = Vec::new();
     let mut batch_ord_count = 0usize;
-    let mut scratch_unitig_reqs: Vec<WitnessRequest<K>> = Vec::with_capacity(16);
 
     let flush_batch = |batch_reqs: &mut Vec<WitnessRequest<K>>,
                        batch_ord_count: &mut usize,
                        writer: &mut EvidenceWriter,
+                       scratch_req_bytes: usize,
                        stats: &mut RecountStats| {
         if *batch_ord_count == 0 {
             return;
         }
         let mut rows = vec![[0u32; 16]; *batch_ord_count];
+        let caller_live = writer
+            .allocated_bytes()
+            .saturating_add(scratch_req_bytes)
+            .saturating_add(vec_allocated_bytes(&rows));
         if !batch_reqs.is_empty() {
             let reqs = std::mem::take(batch_reqs);
-            let uniq = count_witness_batch(bank, k, reqs, |local_ord, slot, cnt| {
-                rows[local_ord as usize][slot as usize] = cnt;
-            });
+            let (uniq, batch_peak) = count_witness_batch(
+                bank,
+                k,
+                reqs,
+                caller_live,
+                scan_plan,
+                |local_ord, slot, cnt| {
+                    rows[local_ord as usize][slot as usize] = cnt;
+                },
+            );
+            if enforce_cap {
+                assert!(
+                    batch_peak <= cfg.workspace_cap_bytes,
+                    "M1C-01 invariant failure: linear recount workspace {batch_peak} B exceeded cap {} B",
+                    cfg.workspace_cap_bytes
+                );
+            }
             stats.batches += 1;
+            stats.linear_batches += 1;
             stats.total_unique_keys += uniq;
+            stats.record_workspace_bytes(batch_peak);
+        } else {
+            stats.record_workspace_bytes(caller_live);
         }
         writer.push_rows(&rows);
         *batch_ord_count = 0;
@@ -2201,45 +2537,94 @@ fn recount_linear_endpoints<K: KmerInt>(
         if !raw.is_circular {
             emit_linear_endpoint_requests(shards, k, &raw.seq, 0, &mut scratch_unitig_reqs);
         }
+        let scratch_req_bytes = vec_allocated_bytes(&scratch_unitig_reqs);
 
         // Handle ultra-tiny test batch caps (e.g. max_reqs < 16) by allowing a
         // single unitig's requests to spill across sub-batches if needed while
         // keeping the normal production path (max_reqs >= 16) at exact unitig
         // boundaries.
         if scratch_unitig_reqs.len() > max_reqs {
-            flush_batch(&mut batch_reqs, &mut batch_ord_count, &mut writer, stats);
+            flush_batch(
+                &mut batch_reqs,
+                &mut batch_ord_count,
+                &mut writer,
+                scratch_req_bytes,
+                stats,
+            );
             let mut row = [0u32; 16];
+            let caller_live = writer.allocated_bytes().saturating_add(scratch_req_bytes);
             for chunk in scratch_unitig_reqs.chunks(max_reqs) {
-                let uniq = count_witness_batch(bank, k, chunk.to_vec(), |_ord, slot, cnt| {
-                    row[slot as usize] = cnt;
-                });
+                let (uniq, batch_peak) = count_witness_batch(
+                    bank,
+                    k,
+                    chunk.to_vec(),
+                    caller_live,
+                    scan_plan,
+                    |_ord, slot, cnt| {
+                        row[slot as usize] = cnt;
+                    },
+                );
+                if enforce_cap {
+                    assert!(
+                        batch_peak <= cfg.workspace_cap_bytes,
+                        "M1C-01 invariant failure: sub-batch linear recount workspace {batch_peak} B exceeded cap {} B",
+                        cfg.workspace_cap_bytes
+                    );
+                }
                 stats.batches += 1;
+                stats.linear_batches += 1;
                 stats.total_unique_keys += uniq;
+                stats.record_workspace_bytes(batch_peak);
             }
             writer.push_rows(&[row]);
             continue;
         }
 
-        if batch_ord_count >= RECOUNT_MAX_BATCH_ORDS
+        if batch_ord_count >= max_batch_ords
             || (!batch_reqs.is_empty() && batch_reqs.len() + scratch_unitig_reqs.len() > max_reqs)
         {
-            flush_batch(&mut batch_reqs, &mut batch_ord_count, &mut writer, stats);
+            flush_batch(
+                &mut batch_reqs,
+                &mut batch_ord_count,
+                &mut writer,
+                scratch_req_bytes,
+                stats,
+            );
         }
 
         let local_ord = batch_ord_count as u32;
         for req in &scratch_unitig_reqs {
-            batch_reqs.push(WitnessRequest {
-                key: req.key,
-                local_ord,
-                slot: req.slot,
-            });
+            push_bounded(
+                &mut batch_reqs,
+                WitnessRequest {
+                    key: req.key,
+                    local_ord,
+                    slot: req.slot,
+                },
+                max_reqs,
+            );
         }
         batch_ord_count += 1;
+        let accum_live = writer
+            .allocated_bytes()
+            .saturating_add(scratch_req_bytes)
+            .saturating_add(vec_allocated_bytes(&batch_reqs));
+        stats.record_workspace_bytes(accum_live);
     }
 
-    flush_batch(&mut batch_reqs, &mut batch_ord_count, &mut writer, stats);
+    let scratch_req_bytes = vec_allocated_bytes(&scratch_unitig_reqs);
+    flush_batch(
+        &mut batch_reqs,
+        &mut batch_ord_count,
+        &mut writer,
+        scratch_req_bytes,
+        stats,
+    );
+    drop(batch_reqs);
+    drop(scratch_unitig_reqs);
     let (store, scratch_bytes) = writer.finish(total_rows);
     stats.scratch_bytes = scratch_bytes;
+    stats.record_workspace_bytes(store.allocated_bytes());
     store
 }
 
@@ -2596,18 +2981,10 @@ fn build_cdbg_with_recount_config<K: KmerInt>(
         recount_cfg,
         &mut recount_stats,
     );
-    let recount_ms = t_recount.elapsed().as_secs_f64() * 1000.0;
-    tracing::debug!(
-        "[BUILD_RECOUNT] k={} units={} batches={} unique_keys={} scratch={} scratch_bytes={} edge_bytes={} node_bytes={} ms={:.1}",
-        k,
-        raw_unitigs.len(),
-        recount_stats.batches,
-        recount_stats.total_unique_keys,
-        recount_stats.used_scratch_file,
-        recount_stats.scratch_bytes,
-        std::mem::size_of::<GraphEdge>(),
-        std::mem::size_of::<UnitigNode>(),
-        recount_ms
+    let recount_wall_ms = t_recount.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "{}",
+        format_recount_telemetry(k, raw_unitigs.len(), recount_stats, recount_wall_ms)
     );
 
     drop(shards);
@@ -5147,5 +5524,336 @@ mod tests {
         assert_eq!(g_l2_open.get_unitig_seq(0), b"ACAC");
         assert!(g_l2_open.nodes[0].edges_fwd.is_empty());
         assert!(g_l2_open.nodes[0].edges_rev.is_empty());
+    }
+
+    #[test]
+    fn test_m1c01_production_sized_recount_batch_at_16mib_cap() {
+        // Finding 1 (`M1C-01` / `NOTE-02`): exercise production-sized recount
+        // batches at the exact 16 MiB cap (`RecountConfig::default()`) with
+        // wide `K = [u64; 4]` (40B scanner keys, 48B witness requests),
+        // multi-threaded worker buffers + oversized reads (> 4 KiB), both
+        // seam and linear (inline + scratch) passes, and telemetry formatting.
+        assert_eq!(RECOUNT_WORKSPACE_CAP_BYTES, 16 * 1024 * 1024);
+        assert_eq!(std::mem::size_of::<WitnessKey<[u64; 4]>>(), 40);
+        assert_eq!(std::mem::size_of::<WitnessRequest<[u64; 4]>>(), 48);
+        assert_eq!(std::mem::size_of::<(u32, u8)>(), 8);
+        assert_eq!(std::mem::size_of::<AtomicU64>(), 8);
+
+        let k = 79usize;
+        let bases = [b'A', b'C', b'G', b'T'];
+        // Strongly C-skewed 60-bp core prevents any accidental RC or spacer collision.
+        let core60 = b"CCCGCCCACCCGTCCCGCCCACCCGTCCCGCCCACCCGTCCCGCCCACCCGTCCCGCCCA";
+        assert_eq!(core60.len(), 60);
+
+        let encode_base4 = |mut v: usize, digits: usize, out: &mut Vec<u8>| {
+            for _ in 0..digits {
+                out.push(bases[v & 0b11]);
+                v >>= 2;
+            }
+        };
+
+        let make_circle_seq = |idx: usize| -> Vec<u8> {
+            let mut seq = Vec::with_capacity(k);
+            encode_base4(idx, 18, &mut seq);
+            seq.extend_from_slice(core60);
+            seq.push(b'C');
+            debug_assert_eq!(seq.len(), k);
+            seq
+        };
+
+        let make_linear_seq = |idx: usize| -> Vec<u8> {
+            let mut seq = Vec::with_capacity(k + 1);
+            encode_base4(idx, 10, &mut seq);
+            seq.extend_from_slice(core60);
+            encode_base4(idx, 10, &mut seq);
+            debug_assert_eq!(seq.len(), k + 1);
+            seq
+        };
+
+        let build_shards_from_buckets = |mut buckets: Vec<Vec<[u64; 4]>>| {
+            buckets
+                .drain(..)
+                .map(|mut kmers| {
+                    kmers.sort_unstable();
+                    kmers.dedup();
+                    let nodes = vec![
+                        SolidKmerNode {
+                            cov: 10,
+                            mask: 0xFF,
+                            visited: 0,
+                        };
+                        kmers.len()
+                    ];
+                    SortedSolidKmerShard::from_sorted(kmers, nodes, k)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Construct a ReadBank with short reads and a 24 KiB oversized read
+        // (> RECOUNT_MAX_PARALLEL_READ_LEN) to verify bounded worker buffers
+        // plus exact sequential oversized fallback.
+        let mut bank = ReadBank::new();
+
+        let c0_seq = make_circle_seq(0);
+        let mut c0_seam = Vec::with_capacity(k + 1);
+        c0_seam.push(c0_seq[k - 1]);
+        c0_seam.extend_from_slice(&c0_seq);
+        for _ in 0..7 {
+            bank.pe_reverse.push_seq(&c0_seam);
+        }
+
+        let c1_seq = make_circle_seq(1);
+        let mut c1_seam = Vec::with_capacity(k + 1);
+        c1_seam.push(c1_seq[k - 1]);
+        c1_seam.extend_from_slice(&c1_seq);
+
+        let l0_seq = make_linear_seq(0);
+        let mut l0_witness = l0_seq.clone();
+        l0_witness.push(b'A'); // base 0: triggers both class-0 and class-1 on fwd
+        for _ in 0..9 {
+            bank.merged_reads.push_seq(&l0_witness);
+        }
+
+        let l1_seq = make_linear_seq(1);
+        let mut l1_witness = l1_seq.clone();
+        l1_witness.push(b'C'); // base 1: triggers both class-0 and class-1 on fwd
+
+        let mut oversized_read = vec![b'T'; 24 * 1024];
+        let mut pos = 128usize;
+        for _ in 0..5 {
+            oversized_read[pos..pos + c1_seam.len()].copy_from_slice(&c1_seam);
+            pos += c1_seam.len() + 64;
+        }
+        for _ in 0..6 {
+            oversized_read[pos..pos + l1_witness.len()].copy_from_slice(&l1_witness);
+            pos += l1_witness.len() + 64;
+        }
+        bank.pe_forward.push_seq(&oversized_read);
+
+        with_threads(4, || {
+            let cfg = RecountConfig::default();
+            let scan_plan = recount_scan_buf_plan(&bank, k, cfg.workspace_cap_bytes);
+            assert!(
+                scan_plan.max_read_len == 24 * 1024
+                    && scan_plan.worker_buf_cap <= RECOUNT_MAX_PARALLEL_READ_LEN,
+                "oversized read must trigger bounded parallel worker cap + single-buffer fallback"
+            );
+
+            // (1) Production-sized circular seam pass at the exact 16 MiB cap:
+            //     `seam_max_reqs + 1024` distinct circles force >= 2 batches
+            //     with batch 1 right at the 16 MiB ceiling.
+            let seam_per_req = std::mem::size_of::<usize>() + std::mem::size_of::<u32>();
+            let (seam_max_reqs, seam_fits) =
+                max_requests_per_batch::<[u64; 4]>(cfg, 0, seam_per_req, scan_plan);
+            assert!(seam_fits);
+            assert!(seam_max_reqs >= 100_000);
+
+            let n_circles = seam_max_reqs + 1_024;
+            let mut seam_buckets: Vec<Vec<[u64; 4]>> =
+                (0..NUM_SHARDS).map(|_| Vec::new()).collect();
+            let mut circ_unitigs: Vec<RawUnitig> = Vec::with_capacity(n_circles);
+            let mut seam_win = vec![0u8; k + 1];
+            for idx in 0..n_circles {
+                let seq = make_circle_seq(idx);
+                seam_win[0] = seq[k - 1];
+                seam_win[1..].copy_from_slice(&seq);
+                let u_fwd = <[u64; 4]>::from_ascii(&seam_win[..k]);
+                let u_rev = u_fwd.rev_comp(k);
+                let u_can = if u_rev < u_fwd { u_rev } else { u_fwd };
+                let last_b = ASCII_TO_2BIT[seam_win[k] as usize];
+                let (v_fwd, v_rev) = <[u64; 4]>::roll_next(u_fwd, u_rev, last_b, k);
+                let v_can = if v_rev < v_fwd { v_rev } else { v_fwd };
+                seam_buckets[shard_idx(u_can)].push(u_can);
+                seam_buckets[shard_idx(v_can)].push(v_can);
+                circ_unitigs.push(RawUnitig {
+                    ordinal: idx,
+                    seq,
+                    cov: 10.0,
+                    is_circular: true,
+                    closure_support: 0,
+                });
+            }
+            let seam_shards = build_shards_from_buckets(seam_buckets);
+
+            let mut seam_stats = RecountStats::default();
+            qualify_circular_seams(
+                &seam_shards,
+                &bank,
+                k,
+                3,
+                &mut circ_unitigs,
+                cfg,
+                &mut seam_stats,
+            );
+            assert!(
+                seam_stats.seam_batches >= 2,
+                "expected >= 2 seam batches at 16 MiB cap, got {}",
+                seam_stats.seam_batches
+            );
+            assert_eq!(seam_stats.batches, seam_stats.seam_batches);
+            assert!(
+                seam_stats.peak_workspace_bytes <= RECOUNT_WORKSPACE_CAP_BYTES,
+                "seam peak {} B exceeded 16 MiB cap",
+                seam_stats.peak_workspace_bytes
+            );
+            assert!(
+                seam_stats.peak_workspace_bytes > 15 * 1024 * 1024,
+                "seam batch should exercise near-cap 16 MiB workspace, got {} B",
+                seam_stats.peak_workspace_bytes
+            );
+            assert!(circ_unitigs[0].is_circular && circ_unitigs[0].closure_support == 7);
+            assert!(circ_unitigs[1].is_circular && circ_unitigs[1].closure_support == 5);
+            assert!(
+                !circ_unitigs[2].is_circular
+                    && circ_unitigs[2].closure_support == 0
+                    && circ_unitigs[2].seq.len() == k + k - 1
+            );
+            drop(circ_unitigs);
+            drop(seam_shards);
+
+            // (2) Production-sized linear recount at the exact 16 MiB cap in
+            //     BOTH Inline mode (11,000 distinct unitigs -> 176,000 distinct
+            //     requests) and Scratch mode (33,000 unitigs > 2 MiB inline cap).
+            let n_distinct_linear = 11_000usize;
+            let mut lin_buckets: Vec<Vec<[u64; 4]>> = (0..NUM_SHARDS).map(|_| Vec::new()).collect();
+            let mut distinct_seqs: Vec<Vec<u8>> = Vec::with_capacity(n_distinct_linear);
+            for idx in 0..n_distinct_linear {
+                let seq = make_linear_seq(idx);
+                let prev_fwd = <[u64; 4]>::from_ascii(&seq[..k]);
+                let prev_rev = prev_fwd.rev_comp(k);
+                let prev_can = if prev_rev < prev_fwd {
+                    prev_rev
+                } else {
+                    prev_fwd
+                };
+                let u_fwd = <[u64; 4]>::from_ascii(&seq[1..k + 1]);
+                let u_rev = u_fwd.rev_comp(k);
+                let u_can = if u_rev < u_fwd { u_rev } else { u_fwd };
+                lin_buckets[shard_idx(prev_can)].push(prev_can);
+                lin_buckets[shard_idx(u_can)].push(u_can);
+                for b in 0..4u8 {
+                    let (vf, vr) = <[u64; 4]>::roll_next(u_fwd, u_rev, b, k);
+                    let vc = if vr < vf { vr } else { vf };
+                    lin_buckets[shard_idx(vc)].push(vc);
+                    let (rf, rr) = <[u64; 4]>::roll_next(prev_rev, prev_fwd, b, k);
+                    let rc = if rr < rf { rr } else { rf };
+                    lin_buckets[shard_idx(rc)].push(rc);
+                }
+                distinct_seqs.push(seq);
+            }
+            let lin_shards = build_shards_from_buckets(lin_buckets);
+
+            // (2a) Inline mode at 16 MiB cap.
+            let lin_inline: Vec<RawUnitig> = distinct_seqs
+                .iter()
+                .enumerate()
+                .map(|(ordinal, seq)| RawUnitig {
+                    ordinal,
+                    seq: seq.clone(),
+                    cov: 10.0,
+                    is_circular: false,
+                    closure_support: 0,
+                })
+                .collect();
+            let mut inline_stats = RecountStats::default();
+            let mut ev_inline = recount_linear_endpoints(
+                &lin_shards,
+                &bank,
+                k,
+                &lin_inline,
+                cfg,
+                &mut inline_stats,
+            );
+            assert!(!inline_stats.used_scratch_file);
+            assert_eq!(inline_stats.scratch_bytes, 0);
+            assert!(
+                inline_stats.linear_batches >= 2,
+                "176k unique requests must span >= 2 batches at 16 MiB cap, got {}",
+                inline_stats.linear_batches
+            );
+            assert!(
+                inline_stats.peak_workspace_bytes <= RECOUNT_WORKSPACE_CAP_BYTES,
+                "inline peak {} B exceeded 16 MiB cap",
+                inline_stats.peak_workspace_bytes
+            );
+            assert!(
+                inline_stats.peak_workspace_bytes > 15 * 1024 * 1024,
+                "inline batch should exercise near-cap 16 MiB workspace, got {} B",
+                inline_stats.peak_workspace_bytes
+            );
+            assert_eq!(ev_inline.get_slot(0, false, 0, 0), 9);
+            assert_eq!(ev_inline.get_slot(0, false, 1, 0), 9);
+            assert_eq!(ev_inline.get_slot(0, false, 0, 1), 0);
+            assert_eq!(ev_inline.get_slot(1, false, 0, 1), 6);
+            assert_eq!(ev_inline.get_slot(1, false, 1, 1), 6);
+            assert_eq!(ev_inline.get_slot(1, false, 0, 0), 0);
+            drop(ev_inline);
+            drop(lin_inline);
+
+            // (2b) Scratch-file spill mode at 16 MiB cap (33,000 * 64 B > 2 MiB).
+            let total_scratch_rows = n_distinct_linear * 3;
+            let mut lin_scratch: Vec<RawUnitig> = Vec::with_capacity(total_scratch_rows);
+            for rep in 0..3 {
+                for (i, seq) in distinct_seqs.iter().enumerate() {
+                    lin_scratch.push(RawUnitig {
+                        ordinal: rep * n_distinct_linear + i,
+                        seq: seq.clone(),
+                        cov: 10.0,
+                        is_circular: false,
+                        closure_support: 0,
+                    });
+                }
+            }
+            let mut scratch_stats = RecountStats::default();
+            let mut ev_scratch = recount_linear_endpoints(
+                &lin_shards,
+                &bank,
+                k,
+                &lin_scratch,
+                cfg,
+                &mut scratch_stats,
+            );
+            assert!(scratch_stats.used_scratch_file);
+            assert_eq!(
+                scratch_stats.scratch_bytes,
+                (total_scratch_rows * RECOUNT_ROW_BYTES) as u64
+            );
+            assert!(
+                scratch_stats.linear_batches >= 4,
+                "528k requests must span >= 4 batches at 16 MiB cap, got {}",
+                scratch_stats.linear_batches
+            );
+            assert!(
+                scratch_stats.peak_workspace_bytes <= RECOUNT_WORKSPACE_CAP_BYTES,
+                "scratch peak {} B exceeded 16 MiB cap",
+                scratch_stats.peak_workspace_bytes
+            );
+            assert!(
+                scratch_stats.peak_workspace_bytes > 15 * 1024 * 1024,
+                "scratch batch should exercise near-cap 16 MiB workspace, got {} B",
+                scratch_stats.peak_workspace_bytes
+            );
+            assert_eq!(ev_scratch.get_slot(0, false, 0, 0), 9);
+            assert_eq!(ev_scratch.get_slot(1, false, 1, 1), 6);
+            assert_eq!(ev_scratch.get_slot(2 * n_distinct_linear, false, 0, 0), 9);
+            assert_eq!(
+                ev_scratch.get_slot(2 * n_distinct_linear + 1, false, 1, 1),
+                6
+            );
+
+            // (3) Recount telemetry formatting contract.
+            let telemetry = format_recount_telemetry(k, total_scratch_rows, scratch_stats, 42.5);
+            assert!(telemetry.contains("[BUILD_RECOUNT]"));
+            assert!(telemetry.contains(&format!("recount_batches={}", scratch_stats.batches)));
+            assert!(telemetry.contains(&format!(
+                "recount_scratch_bytes={}",
+                scratch_stats.scratch_bytes
+            )));
+            assert!(telemetry.contains("recount_wall_ms=42.5"));
+            assert!(telemetry.contains(&format!(
+                "peak_workspace_bytes={}",
+                scratch_stats.peak_workspace_bytes
+            )));
+        });
     }
 }
