@@ -8,8 +8,9 @@
 //!   equivalence (M1B-03, `FB-AUD-001.1`), never by length proximity.
 //! - Writes `contigs.fa` and GFA v1.0 `assembly_graph.gfa`.
 
-use crate::graph::cdbg::{CdbgGraph, UnitigNode};
-use anyhow::{Context, Result};
+use crate::graph::cdbg::{CdbgGraph, DirUnitigId, UnitigNode};
+use anyhow::{bail, Context, Result};
+use std::collections::BTreeSet;
 use std::fs::{create_dir_all, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -159,6 +160,190 @@ pub fn curate_contigs(graph: &CdbgGraph, min_len: usize, min_cov: f32) -> Vec<As
     kept_contigs
 }
 
+/// Writes GFA v1.0 projection of the live named subgraph induced by `contigs`
+/// (M1C-05 / `FB-AUD-011.1`).
+///
+/// Emits `S` records in `contigs` order with `LN:i:L`, `KC:i:round(cov * max(1, L - k + 1))`,
+/// and exact round-trip `dp:f:cov`. Enumerates both `edges_fwd` and `edges_rev`,
+/// validates reciprocal overlap and support equality in memory, and emits each
+/// canonical representative `min((x, y, o), (~y, ~x, o))` once in deterministic
+/// numeric-handle order covering all four orientation combinations (`++`, `+-`,
+/// `-+`, `--`), self-reciprocal arcs, `0M` bare circular loops, and distinct
+/// legal overlaps to the same target.
+fn write_gfa<W: Write>(
+    graph: &CdbgGraph,
+    contigs: &[AssembledContig],
+    writer: &mut W,
+) -> Result<()> {
+    writeln!(writer, "H\tVN:Z:1.0")?;
+
+    let mut node_to_contig: hashbrown::HashMap<u32, (&str, usize)> =
+        hashbrown::HashMap::with_capacity(contigs.len());
+    let mut seen_names: hashbrown::HashSet<&str> = hashbrown::HashSet::with_capacity(contigs.len());
+
+    for c in contigs {
+        if !seen_names.insert(c.name.as_str()) {
+            bail!("GFA export failed: duplicate contig name '{}'", c.name);
+        }
+        let nid = c.node_id as usize;
+        if nid >= graph.nodes.len() {
+            bail!(
+                "GFA export failed: contig '{}' references out-of-range node_id {}",
+                c.name,
+                c.node_id
+            );
+        }
+        let node = &graph.nodes[nid];
+        if node.is_deleted {
+            bail!(
+                "GFA export failed: contig '{}' references deleted node_id {}",
+                c.name,
+                c.node_id
+            );
+        }
+        let actual_len = c.seq.len();
+        if actual_len != c.len {
+            bail!(
+                "GFA export failed: contig '{}' length mismatch (seq.len()={} != len={})",
+                c.name,
+                actual_len,
+                c.len
+            );
+        }
+        if !c.cov.is_finite() || c.cov < 0.0 {
+            bail!(
+                "GFA export failed: contig '{}' has invalid coverage {}",
+                c.name,
+                c.cov
+            );
+        }
+        if !node.kmer_cov.is_finite() || node.kmer_cov < 0.0 || c.cov != node.kmer_cov {
+            bail!(
+                "GFA export failed: contig '{}' coverage {} disagrees with graph node {} coverage {}",
+                c.name,
+                c.cov,
+                c.node_id,
+                node.kmer_cov
+            );
+        }
+        if node_to_contig
+            .insert(c.node_id, (c.name.as_str(), actual_len))
+            .is_some()
+        {
+            bail!(
+                "GFA export failed: duplicate node_id {} in curated contigs",
+                c.node_id
+            );
+        }
+
+        let seq_str = std::str::from_utf8(&c.seq).with_context(|| {
+            format!(
+                "GFA export failed: contig '{}' sequence is not valid UTF-8",
+                c.name
+            )
+        })?;
+        let kmer_positions = ((actual_len as i128) - (graph.k as i128) + 1).max(1);
+        let kc_f64 = (c.cov as f64) * (kmer_positions as f64);
+        if !kc_f64.is_finite() || kc_f64 < 0.0 || kc_f64.round() > (i64::MAX as f64) {
+            bail!(
+                "GFA export failed: contig '{}' KC value {} is not representable as GFA i",
+                c.name,
+                kc_f64
+            );
+        }
+        let kc: i64 = kc_f64.round() as i64;
+        let dp: f32 = if c.cov == 0.0 { 0.0 } else { c.cov };
+
+        writeln!(
+            writer,
+            "S\t{}\t{}\tLN:i:{}\tKC:i:{}\tdp:f:{}",
+            c.name, seq_str, actual_len, kc, dp
+        )?;
+    }
+
+    // Enumerate both oriented edge lists of every live named node and collect
+    // canonical representatives `min((x, y, o), (~y, ~x, o))` in sorted order.
+    let mut canonical_links: BTreeSet<(DirUnitigId, DirUnitigId, u8)> = BTreeSet::new();
+    for id in 0..graph.nodes.len() as u32 {
+        let node = &graph.nodes[id as usize];
+        if node.is_deleted {
+            continue;
+        }
+        let Some(&(_, src_len)) = node_to_contig.get(&id) else {
+            continue;
+        };
+
+        for src_is_rc in [false, true] {
+            let x = DirUnitigId::new(id, src_is_rc);
+            for edge in node.edges(src_is_rc) {
+                let y = edge.target;
+                let tid = y.id();
+                if (tid as usize) >= graph.nodes.len() || graph.nodes[tid as usize].is_deleted {
+                    continue;
+                }
+                let Some(&(_, dst_len)) = node_to_contig.get(&tid) else {
+                    continue;
+                };
+
+                let ov = edge.overlap_k as usize;
+                if ov > src_len || ov > dst_len {
+                    bail!(
+                        "GFA export failed: overlap {} exceeds segment length for {:?} ({}) -> {:?} ({})",
+                        ov,
+                        x,
+                        src_len,
+                        y,
+                        dst_len
+                    );
+                }
+
+                // Validate reciprocal overlap and support equality in memory.
+                let recip =
+                    graph.nodes[tid as usize].find_edge(y.twin().is_rc(), x.twin(), edge.overlap_k);
+                match recip {
+                    Some(r) if r.support == edge.support => {}
+                    Some(r) => {
+                        bail!(
+                            "GFA export failed: reciprocal support mismatch for {:?} -> {:?} (ov={}, fwd_sup={}, rev_sup={})",
+                            x,
+                            y,
+                            edge.overlap_k,
+                            edge.support,
+                            r.support
+                        );
+                    }
+                    None => {
+                        bail!(
+                            "GFA export failed: missing reciprocal arc for {:?} -> {:?} (ov={})",
+                            x,
+                            y,
+                            edge.overlap_k
+                        );
+                    }
+                }
+
+                let fwd_id = (x, y, edge.overlap_k);
+                let rev_id = (y.twin(), x.twin(), edge.overlap_k);
+                canonical_links.insert(fwd_id.min(rev_id));
+            }
+        }
+    }
+
+    for (from, to, ov) in canonical_links {
+        let from_name = node_to_contig[&from.id()].0;
+        let from_sign = if from.is_rc() { "-" } else { "+" };
+        let to_name = node_to_contig[&to.id()].0;
+        let to_sign = if to.is_rc() { "-" } else { "+" };
+        writeln!(
+            writer,
+            "L\t{}\t{}\t{}\t{}\t{}M",
+            from_name, from_sign, to_name, to_sign, ov
+        )?;
+    }
+
+    Ok(())
+}
+
 /// Writes final contigs to `<outdir>/contigs.fa` and `<outdir>/assembly_graph.gfa`.
 pub fn write_outputs<P: AsRef<Path>>(
     graph: &CdbgGraph,
@@ -193,58 +378,14 @@ pub fn write_outputs<P: AsRef<Path>>(
     let gfa_file = File::create(&gfa_path)
         .with_context(|| format!("Failed to create GFA output {:?}", gfa_path))?;
     let mut gfa_writer = BufWriter::new(gfa_file);
-
-    writeln!(gfa_writer, "H\tVN:Z:1.0")?;
-    for c in contigs {
-        writeln!(
-            gfa_writer,
-            "S\t{}\t{}\tLN:i:{}\tKC:i:{}",
-            c.name,
-            String::from_utf8_lossy(&c.seq),
-            c.len,
-            c.cov as u32
-        )?;
-    }
-
-    // Map active contig nodes to their contig names
-    let mut node_to_name = hashbrown::HashMap::new();
-    for c in contigs {
-        node_to_name.insert(c.node_id, c.name.clone());
-    }
-
-    // Write links from graph
-    for id in 0..graph.nodes.len() as u32 {
-        let node = &graph.nodes[id as usize];
-        if node.is_deleted {
-            continue;
-        }
-        let Some(source_name) = node_to_name.get(&id) else {
-            continue;
-        };
-
-        for edge in &node.edges_fwd {
-            let target_id = edge.target.id();
-            if (target_id as usize) < graph.nodes.len()
-                && !graph.nodes[target_id as usize].is_deleted
-            {
-                if let Some(target_name) = node_to_name.get(&target_id) {
-                    let target_strand = if edge.target.is_rc() { "-" } else { "+" };
-                    writeln!(
-                        gfa_writer,
-                        "L\t{}\t+\t{}\t{}\t{}M",
-                        source_name, target_name, target_strand, edge.overlap_k
-                    )?;
-                }
-            }
-        }
-    }
+    write_gfa(graph, contigs, &mut gfa_writer)?;
     gfa_writer.flush()?;
 
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::common::sketch::splitmix64;
     use crate::graph::cdbg::{DirUnitigId, GraphEdge};
@@ -278,17 +419,16 @@ mod tests {
         id
     }
 
-    /// Pushes an isolated-cycle node (`is_circular = true`, self-loop edge
-    /// only), mirroring the graph builder's bare-cycle emission.
+    /// Pushes an isolated-cycle node (`is_circular = true`, symmetric `0M`
+    /// same-strand self-loops), mirroring the M1C-02 bare-cycle invariant.
     fn push_circular(graph: &mut CdbgGraph, seq: &[u8]) -> u32 {
         let id = push_linear(graph, seq);
-        let overlap = graph.k.saturating_sub(1).min(255) as u8;
         let node = &mut graph.nodes[id as usize];
         node.is_circular = true;
-        node.add_edge(
-            false,
-            GraphEdge::new(DirUnitigId::new(id, false), overlap, 10),
-        );
+        node.edges_fwd
+            .push(GraphEdge::with_support(DirUnitigId::new(id, false), 0, 17));
+        node.edges_rev
+            .push(GraphEdge::with_support(DirUnitigId::new(id, true), 0, 17));
         id
     }
 
@@ -674,5 +814,527 @@ mod tests {
             &unit,
             1.0
         ));
+    }
+
+    // ------------------------------------------------------------------
+    // M1C-05 (FB-AUD-011.1): Independent GFA v1 round-trip validator,
+    // Fixture #5, independent corruption negatives, and FASTA isolation.
+    // ------------------------------------------------------------------
+
+    /// Independent GFA v1 parser and round-trip validator (`M1C_ARCH_SPEC.md` §6).
+    ///
+    /// Independently enumerates both oriented lists of `graph` over the live
+    /// named `contigs` slice, checks in-memory reciprocal overlap and support
+    /// equality, parses `H`, `S` (bytes, `LN:i:`, `KC:i:`, `dp:f:`), and `L`
+    /// records from `gfa_bytes`, verifies oriented suffix/prefix overlap bytes
+    /// (including `0M`), expands each `L` record to its reciprocal traversals,
+    /// and requires exact set equality on `(src_name, sign, dst_name, sign, o)`.
+    pub(crate) fn validate_gfa_round_trip(
+        graph: &CdbgGraph,
+        contigs: &[AssembledContig],
+        gfa_bytes: &[u8],
+    ) -> Result<()> {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut expected_segs: BTreeMap<String, &AssembledContig> = BTreeMap::new();
+        let mut node_to_name: BTreeMap<u32, String> = BTreeMap::new();
+        for c in contigs {
+            if expected_segs.insert(c.name.clone(), c).is_some() {
+                bail!("validator: duplicate contig name in input '{}'", c.name);
+            }
+            if node_to_name.insert(c.node_id, c.name.clone()).is_some() {
+                bail!("validator: duplicate node_id in input {}", c.node_id);
+            }
+            let node = graph
+                .nodes
+                .get(c.node_id as usize)
+                .ok_or_else(|| anyhow::anyhow!("validator: node_id {} out of range", c.node_id))?;
+            if node.is_deleted {
+                bail!(
+                    "validator: curated contig '{}' references deleted node {}",
+                    c.name,
+                    c.node_id
+                );
+            }
+        }
+
+        // Independently enumerate expected directed arc set from both lists and
+        // check in-memory reciprocal overlap and support equality.
+        let mut expected_arcs: BTreeSet<(String, char, String, char, usize)> = BTreeSet::new();
+        for (&id, src_name) in &node_to_name {
+            let node = &graph.nodes[id as usize];
+            for (src_rc, edges) in [(false, &node.edges_fwd), (true, &node.edges_rev)] {
+                let x = DirUnitigId::new(id, src_rc);
+                let src_sign = if src_rc { '-' } else { '+' };
+                for e in edges {
+                    let y = e.target;
+                    let tid = y.id();
+                    if (tid as usize) >= graph.nodes.len() || graph.nodes[tid as usize].is_deleted {
+                        continue;
+                    }
+                    let Some(dst_name) = node_to_name.get(&tid) else {
+                        continue;
+                    };
+                    let recip = graph.nodes[tid as usize]
+                        .find_edge(y.twin().is_rc(), x.twin(), e.overlap_k)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "validator: missing in-memory reciprocal for {:?} -> {:?} (ov={})",
+                                x,
+                                y,
+                                e.overlap_k
+                            )
+                        })?;
+                    if recip.support != e.support {
+                        bail!(
+                            "validator: in-memory reciprocal support mismatch ({} != {})",
+                            e.support,
+                            recip.support
+                        );
+                    }
+                    let dst_sign = if y.is_rc() { '-' } else { '+' };
+                    expected_arcs.insert((
+                        src_name.clone(),
+                        src_sign,
+                        dst_name.clone(),
+                        dst_sign,
+                        e.overlap_k as usize,
+                    ));
+                }
+            }
+        }
+
+        let text = std::str::from_utf8(gfa_bytes).context("validator: GFA is not UTF-8")?;
+        let mut saw_header = false;
+        let mut parsed_segs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut parsed_classes: BTreeSet<(String, char, String, char, usize)> = BTreeSet::new();
+        let mut expanded_arcs: BTreeSet<(String, char, String, char, usize)> = BTreeSet::new();
+        let mut raw_links: Vec<(String, char, String, char, usize)> = Vec::new();
+
+        for (line_no, line) in text.lines().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields[0] {
+                "H" => {
+                    if saw_header {
+                        bail!("validator: duplicate header at line {}", line_no + 1);
+                    }
+                    if !fields[1..].contains(&"VN:Z:1.0") {
+                        bail!("validator: missing VN:Z:1.0 header tag");
+                    }
+                    saw_header = true;
+                }
+                "S" => {
+                    if fields.len() < 3 {
+                        bail!("validator: malformed S line {}", line_no + 1);
+                    }
+                    let name = fields[1].to_string();
+                    let seq = fields[2].as_bytes().to_vec();
+                    let exp = expected_segs
+                        .get(&name)
+                        .ok_or_else(|| anyhow::anyhow!("validator: unknown segment '{}'", name))?;
+                    if parsed_segs.insert(name.clone(), seq.clone()).is_some() {
+                        bail!("validator: duplicate segment name '{}'", name);
+                    }
+                    if seq != exp.seq {
+                        bail!("validator: segment '{}' sequence bytes mismatch", name);
+                    }
+                    let mut ln_tag: Option<usize> = None;
+                    let mut kc_tag: Option<i64> = None;
+                    let mut dp_tag: Option<f32> = None;
+                    for &tag in &fields[3..] {
+                        if let Some(rest) = tag.strip_prefix("LN:i:") {
+                            ln_tag = Some(rest.parse::<usize>().context("bad LN:i")?);
+                        } else if let Some(rest) = tag.strip_prefix("KC:i:") {
+                            kc_tag = Some(rest.parse::<i64>().context("bad KC:i")?);
+                        } else if let Some(rest) = tag.strip_prefix("dp:f:") {
+                            let val = rest.parse::<f32>().context("bad dp:f")?;
+                            if !val.is_finite() || val < 0.0 {
+                                bail!("validator: nonfinite or negative dp:f {}", rest);
+                            }
+                            dp_tag = Some(val);
+                        } else {
+                            bail!("validator: unexpected S tag '{}'", tag);
+                        }
+                    }
+                    let ln = ln_tag.ok_or_else(|| anyhow::anyhow!("missing LN:i on {name}"))?;
+                    let kc = kc_tag.ok_or_else(|| anyhow::anyhow!("missing KC:i on {name}"))?;
+                    let dp = dp_tag.ok_or_else(|| anyhow::anyhow!("missing dp:f on {name}"))?;
+                    if ln != seq.len() {
+                        bail!("validator: LN:i:{ln} != seq.len() {} on {name}", seq.len());
+                    }
+                    let kmer_pos = ((seq.len() as i128) - (graph.k as i128) + 1).max(1);
+                    let exp_kc = ((exp.cov as f64) * (kmer_pos as f64)).round() as i64;
+                    if kc != exp_kc {
+                        bail!("validator: KC:i:{kc} != expected {exp_kc} on {name}");
+                    }
+                    let exp_dp = if exp.cov == 0.0 { 0.0f32 } else { exp.cov };
+                    if dp.to_bits() != exp_dp.to_bits() {
+                        bail!("validator: dp:f:{dp} != expected {exp_dp} on {name}");
+                    }
+                }
+                "L" => {
+                    if fields.len() != 6 {
+                        bail!("validator: malformed L line {}", line_no + 1);
+                    }
+                    let from = fields[1].to_string();
+                    let from_sign = match fields[2] {
+                        "+" => '+',
+                        "-" => '-',
+                        other => bail!("validator: invalid from sign '{}'", other),
+                    };
+                    let to = fields[3].to_string();
+                    let to_sign = match fields[4] {
+                        "+" => '+',
+                        "-" => '-',
+                        other => bail!("validator: invalid to sign '{}'", other),
+                    };
+                    let cigar = fields[5];
+                    let ov_str = cigar
+                        .strip_suffix('M')
+                        .ok_or_else(|| anyhow::anyhow!("validator: malformed CIGAR '{cigar}'"))?;
+                    let ov: usize = ov_str
+                        .parse()
+                        .with_context(|| format!("validator: invalid CIGAR overlap '{cigar}'"))?;
+                    raw_links.push((from, from_sign, to, to_sign, ov));
+                }
+                other => bail!("validator: unknown GFA record type '{}'", other),
+            }
+        }
+
+        if !saw_header {
+            bail!("validator: missing GFA header");
+        }
+        if parsed_segs.len() != expected_segs.len() {
+            bail!(
+                "validator: segment count mismatch ({} != {})",
+                parsed_segs.len(),
+                expected_segs.len()
+            );
+        }
+
+        let flip_sign = |s: char| if s == '+' { '-' } else { '+' };
+        let orient = |seq: &[u8], sign: char| -> Vec<u8> {
+            if sign == '-' {
+                crate::common::bitseq::reverse_complement_ascii(seq)
+            } else {
+                seq.to_vec()
+            }
+        };
+
+        for (from, f_sign, to, t_sign, ov) in raw_links {
+            let from_seq = parsed_segs
+                .get(&from)
+                .ok_or_else(|| anyhow::anyhow!("validator: link references unknown '{from}'"))?;
+            let to_seq = parsed_segs
+                .get(&to)
+                .ok_or_else(|| anyhow::anyhow!("validator: link references unknown '{to}'"))?;
+            if ov > from_seq.len() || ov > to_seq.len() {
+                bail!("validator: overlap {ov} exceeds segment length ({from} -> {to})");
+            }
+            let s_from = orient(from_seq, f_sign);
+            let s_to = orient(to_seq, t_sign);
+            if s_from[s_from.len() - ov..] != s_to[..ov] {
+                bail!("validator: overlap byte mismatch on {from}{f_sign} -> {to}{t_sign} ({ov}M)");
+            }
+
+            let fwd = (from.clone(), f_sign, to.clone(), t_sign, ov);
+            let rev = (to, flip_sign(t_sign), from, flip_sign(f_sign), ov);
+            let class = fwd.clone().min(rev.clone());
+            if !parsed_classes.insert(class) {
+                bail!("validator: duplicate reciprocal link class for {:?}", fwd);
+            }
+            expanded_arcs.insert(fwd);
+            expanded_arcs.insert(rev);
+        }
+
+        if expanded_arcs != expected_arcs {
+            bail!(
+                "validator: expanded arc set mismatch (parsed={}, expected={})",
+                expanded_arcs.len(),
+                expected_arcs.len()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_m1c05_fixture5_canonical_gfa_projection_and_corruptions() {
+        // (1) Parameterize oriented `AAAC -> ACGG` over all 4 sign combinations
+        //     (`++`, `+-`, `-+`, `--`) by controlling stored orientation.
+        let rc = crate::common::bitseq::reverse_complement_ascii;
+        for (flip_u, flip_v) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut g = CdbgGraph::new(3);
+            let su = if flip_u {
+                rc(b"AAAC")
+            } else {
+                b"AAAC".to_vec()
+            };
+            let sv = if flip_v {
+                rc(b"ACGG")
+            } else {
+                b"ACGG".to_vec()
+            };
+            let u = push_linear(&mut g, &su);
+            let v = push_linear(&mut g, &sv);
+            g.nodes[u as usize].kmer_cov = 2.75;
+            g.nodes[v as usize].kmer_cov = 10.5;
+            let hu = DirUnitigId::new(u, flip_u);
+            let hv = DirUnitigId::new(v, flip_v);
+            g.nodes[u as usize]
+                .edges_mut(hu.is_rc())
+                .push(GraphEdge::with_support(hv, 2, 13));
+            g.nodes[v as usize]
+                .edges_mut(hv.twin().is_rc())
+                .push(GraphEdge::with_support(hu.twin(), 2, 13));
+
+            let contigs = vec![
+                AssembledContig {
+                    id: 1,
+                    node_id: u,
+                    name: "contig_1".to_string(),
+                    seq: su.clone(),
+                    len: su.len(),
+                    cov: 2.75,
+                    is_circular: false,
+                },
+                AssembledContig {
+                    id: 2,
+                    node_id: v,
+                    name: "contig_2".to_string(),
+                    seq: sv.clone(),
+                    len: sv.len(),
+                    cov: 10.5,
+                    is_circular: false,
+                },
+            ];
+
+            let mut buf = Vec::new();
+            write_gfa(&g, &contigs, &mut buf).unwrap();
+            let text = String::from_utf8(buf.clone()).unwrap();
+            assert!(
+                text.contains("S\tcontig_1\t") && text.contains("\tLN:i:4\tKC:i:6\tdp:f:2.75"),
+                "expected KC:i:6 and dp:f:2.75 at k=3, L=4, cov=2.75; got:\n{text}"
+            );
+            let l_lines: Vec<&str> = text.lines().filter(|l| l.starts_with("L\t")).collect();
+            assert_eq!(
+                l_lines.len(),
+                1,
+                "one reciprocal pair must yield exactly one L line (flip_u={flip_u}, flip_v={flip_v}): {l_lines:?}"
+            );
+            validate_gfa_round_trip(&g, &contigs, &buf).unwrap();
+        }
+
+        // (2) Rich topology: dual overlaps (o=k-1 & o=k), self-reciprocal arc,
+        //     bare 0M circular loop pair, curated-out neighbor, and deleted node.
+        let mut g = CdbgGraph::new(3);
+        let a = push_linear(&mut g, b"TAAC");
+        let b = push_linear(&mut g, b"AACGG");
+        let hp = push_linear(&mut g, b"AACG"); // hairpin hp+ -> hp- over CG (2M)
+        let circ = push_circular(&mut g, b"ACGT");
+        let curated_out = push_linear(&mut g, b"GGTT");
+        let deleted = push_linear(&mut g, b"GGCC");
+        g.nodes[a as usize].kmer_cov = 2.75;
+        g.nodes[b as usize].kmer_cov = 8.0;
+        g.nodes[hp as usize].kmer_cov = 5.0;
+        g.nodes[circ as usize].kmer_cov = 12.0;
+
+        // Dual overlaps a+ -> b+ (2M? Wait: TAAC suffix(2)=AC != AA; use TAAC -> ACGG?
+        // For dual overlaps o=2 and o=3 at k=3: TAAC (suffix 2 = AC, suffix 3 = AAC) ->
+        // need target prefix(2) = AC AND prefix(3) = AAC? Impossible since prefix(2) of AAC is AA!
+        // Dual overlaps occur when a target's prefix(2) == prefix(3)[0..2] == suffix(2) == suffix(3)[1..3],
+        // i.e., homopolymer suffix/prefix like `TAAA` -> `AAAG` (suffix 2 = AA, suffix 3 = AAA)!
+        g.nodes[a as usize].seq_id = g.arena.push_seq(b"TAAA");
+        g.nodes[b as usize].seq_id = g.arena.push_seq(b"AAAG");
+        g.nodes[b as usize].seq_len = 4;
+        // o = 2 (AA) and o = 3 (AAA) between a+ and b+!
+        for (ov, sup) in [(2u8, 11u32), (3u8, 19u32)] {
+            g.nodes[a as usize].edges_fwd.push(GraphEdge::with_support(
+                DirUnitigId::new(b, false),
+                ov,
+                sup,
+            ));
+            g.nodes[b as usize].edges_rev.push(GraphEdge::with_support(
+                DirUnitigId::new(a, true),
+                ov,
+                sup,
+            ));
+        }
+        // Self-reciprocal hairpin hp+ -> hp- over CG (2M).
+        g.nodes[hp as usize].edges_fwd.push(GraphEdge::with_support(
+            DirUnitigId::new(hp, true),
+            2,
+            7,
+        ));
+        // Link from b+ to curated_out (over AG? make curated_out start with AG)
+        g.nodes[curated_out as usize].seq_id = g.arena.push_seq(b"AGTT");
+        g.nodes[b as usize].edges_fwd.push(GraphEdge::with_support(
+            DirUnitigId::new(curated_out, false),
+            2,
+            9,
+        ));
+        g.nodes[curated_out as usize]
+            .edges_rev
+            .push(GraphEdge::with_support(DirUnitigId::new(b, true), 2, 9));
+        // Deleted node.
+        g.nodes[deleted as usize].is_deleted = true;
+
+        let contigs = vec![
+            AssembledContig {
+                id: 1,
+                node_id: a,
+                name: "contig_1".to_string(),
+                seq: b"TAAA".to_vec(),
+                len: 4,
+                cov: 2.75,
+                is_circular: false,
+            },
+            AssembledContig {
+                id: 2,
+                node_id: b,
+                name: "contig_2".to_string(),
+                seq: b"AAAG".to_vec(),
+                len: 4,
+                cov: 8.0,
+                is_circular: false,
+            },
+            AssembledContig {
+                id: 3,
+                node_id: hp,
+                name: "contig_3".to_string(),
+                seq: b"AACG".to_vec(),
+                len: 4,
+                cov: 5.0,
+                is_circular: false,
+            },
+            AssembledContig {
+                id: 4,
+                node_id: circ,
+                name: "contig_4".to_string(),
+                seq: b"ACGT".to_vec(),
+                len: 4,
+                cov: 12.0,
+                is_circular: true,
+            },
+        ];
+
+        let mut gfa = Vec::new();
+        write_gfa(&g, &contigs, &mut gfa).unwrap();
+        validate_gfa_round_trip(&g, &contigs, &gfa).unwrap();
+        let gfa_str = String::from_utf8(gfa.clone()).unwrap();
+        // Expect 4 L lines: dual overlaps (2M, 3M) on contig_1->contig_2, hairpin (2M) on contig_3, 0M on contig_4.
+        let l_lines: Vec<&str> = gfa_str.lines().filter(|l| l.starts_with("L\t")).collect();
+        assert_eq!(
+            l_lines.len(),
+            4,
+            "expected 4 canonical L lines, got:\n{gfa_str}"
+        );
+        assert!(l_lines
+            .iter()
+            .any(|l| *l == "L\tcontig_4\t+\tcontig_4\t+\t0M"));
+
+        // (3) Independent corruptions must ALL fail validation!
+        // (a) Corrupt a sign:
+        let bad_sign = gfa_str.replacen(
+            "L\tcontig_1\t+\tcontig_2\t+\t2M",
+            "L\tcontig_1\t+\tcontig_2\t-\t2M",
+            1,
+        );
+        assert!(validate_gfa_round_trip(&g, &contigs, bad_sign.as_bytes()).is_err());
+
+        // (b) Duplicate a reciprocal class:
+        let dup_class = format!("{gfa_str}L\tcontig_2\t-\tcontig_1\t-\t2M\n");
+        assert!(validate_gfa_round_trip(&g, &contigs, dup_class.as_bytes()).is_err());
+
+        // (c) Corrupt an overlap byte (change contig_1 sequence so overlap fails):
+        let bad_ov = gfa_str.replacen(
+            "L\tcontig_1\t+\tcontig_2\t+\t2M",
+            "L\tcontig_1\t+\tcontig_2\t+\t1M",
+            1,
+        );
+        assert!(validate_gfa_round_trip(&g, &contigs, bad_ov.as_bytes()).is_err());
+
+        // (d) Corrupt KC:i:
+        let bad_kc = gfa_str.replacen("KC:i:6", "KC:i:7", 1);
+        assert!(validate_gfa_round_trip(&g, &contigs, bad_kc.as_bytes()).is_err());
+
+        // (e) Corrupt dp:f:
+        let bad_dp = gfa_str.replacen("dp:f:2.75", "dp:f:2.76", 1);
+        assert!(validate_gfa_round_trip(&g, &contigs, bad_dp.as_bytes()).is_err());
+
+        // (4) Writer rejects malformed one-way edge in memory.
+        let mut bad_g = g.clone();
+        bad_g.nodes[b as usize]
+            .edges_rev
+            .retain(|e| e.overlap_k != 3);
+        let mut out_err = Vec::new();
+        assert!(write_gfa(&bad_g, &contigs, &mut out_err).is_err());
+    }
+
+    #[test]
+    fn test_m1c05_writer_fasta_isolation_and_end_to_end_pipeline() {
+        use crate::common::ReadBank;
+        use crate::graph::build::build_cdbg;
+        use crate::graph::simplify::{simplify_graph_with, SimplifyParams};
+        use sha2::{Digest, Sha256};
+
+        // End-to-end: build -> simplify -> curate -> write_outputs -> independent GFA validation.
+        let k = 31;
+        let rep = gen_seq(0x1111_AAAA, 120);
+        let f1 = gen_seq(0x2222_BBBB, 800);
+        let f2 = gen_seq(0x3333_CCCC, 800);
+        let mut chrom = Vec::new();
+        chrom.extend_from_slice(&rep);
+        chrom.extend_from_slice(&f1);
+        chrom.extend_from_slice(&rep);
+        chrom.extend_from_slice(&f2);
+        let mut doubled = chrom.clone();
+        doubled.extend_from_slice(&chrom);
+
+        let plasmid = gen_seq(0x4444_DDDD, 900);
+        let mut p_doubled = plasmid.clone();
+        p_doubled.extend_from_slice(&plasmid);
+
+        let mut bank = ReadBank::new();
+        for start in (0..chrom.len()).step_by(5) {
+            bank.merged_reads.push_seq(&doubled[start..start + 100]);
+        }
+        for start in (0..plasmid.len()).step_by(5) {
+            bank.merged_reads.push_seq(&p_doubled[start..start + 100]);
+        }
+
+        let mut graph = build_cdbg::<u64>(&bank, k, Some(3));
+        simplify_graph_with(&mut graph, &SimplifyParams::isolate(100, 3.0));
+        let contigs = curate_contigs(&graph, 50, 1.0);
+        assert!(contigs.len() >= 4);
+
+        let dir = tempfile::tempdir().unwrap();
+        write_outputs(&graph, &contigs, dir.path()).unwrap();
+
+        let gfa_bytes = std::fs::read(dir.path().join("assembly_graph.gfa")).unwrap();
+        validate_gfa_round_trip(&graph, &contigs, &gfa_bytes).unwrap();
+
+        // Writer isolation: compare `contigs.fa` SHA-256 against baseline FASTA formatter.
+        let fa_bytes = std::fs::read(dir.path().join("contigs.fa")).unwrap();
+        let mut expected_fa = Vec::new();
+        for c in &contigs {
+            writeln!(
+                expected_fa,
+                ">{} len={} cov={:.1} circular={}",
+                c.name, c.len, c.cov, c.is_circular
+            )
+            .unwrap();
+            for chunk in c.seq.chunks(80) {
+                expected_fa.write_all(chunk).unwrap();
+                expected_fa.write_all(b"\n").unwrap();
+            }
+        }
+        assert_eq!(
+            Sha256::digest(&fa_bytes),
+            Sha256::digest(&expected_fa),
+            "M1C-05 GFA repair must leave contigs.fa SHA-256 byte-identical"
+        );
     }
 }

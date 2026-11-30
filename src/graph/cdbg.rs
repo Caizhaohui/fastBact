@@ -41,21 +41,53 @@ impl DirUnitigId {
     }
 }
 
-/// A directed edge connecting two unitigs with an exact k-1 overlap.
+/// A directed edge connecting two unitigs with an exact sequence overlap
+/// (`k - 1` or `k` for ordinary transitions, or `0` for bare-period circular
+/// self-loops).
+///
+/// Each distinct directed arc identity `(x, y, overlap_k)` occurs at most once
+/// per outgoing list, paired with its reciprocal `(~y, ~x, overlap_k)` carrying
+/// the same measured `support`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GraphEdge {
     pub target: DirUnitigId,
-    pub overlap_k: u8, // Overlap length (typically k - 1)
-    pub support: u16,  // Read transition support count
+    pub overlap_k: u8, // Overlap length (`k - 1`, `k`, or `0` for bare-period circles)
+    pub support: u32,  // Exact measured read transition support count
 }
 
 impl GraphEdge {
+    /// Source-compatible constructor for `u16` callers.
     pub fn new(target: DirUnitigId, overlap_k: u8, support: u16) -> Self {
+        Self {
+            target,
+            overlap_k,
+            support: u32::from(support),
+        }
+    }
+
+    /// Constructs a directed edge carrying a full-width `u32` measured support count.
+    pub fn with_support(target: DirUnitigId, overlap_k: u8, support: u32) -> Self {
         Self {
             target,
             overlap_k,
             support,
         }
+    }
+
+    /// Checked constructor from a `u64` measured support count.
+    ///
+    /// Returns `Err` if `support > u32::MAX` (disallowing silent truncation or clamping).
+    pub fn try_from_measured(
+        target: DirUnitigId,
+        overlap_k: u8,
+        support: u64,
+    ) -> Result<Self, std::num::TryFromIntError> {
+        let support = u32::try_from(support)?;
+        Ok(Self {
+            target,
+            overlap_k,
+            support,
+        })
     }
 }
 

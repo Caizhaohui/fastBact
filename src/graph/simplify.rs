@@ -1,8 +1,11 @@
 //! Graph simplification: tip clipping, careful bulge popping, erroneous-connection
 //! removal, isolated-edge removal, relative dead-end filtering, and recompaction.
 
+use crate::common::bitseq::reverse_complement_ascii;
 use crate::graph::cdbg::{CdbgGraph, DirUnitigId, GraphEdge, ResolverLifecycleState};
-use std::collections::{BTreeMap, BTreeSet};
+use hashbrown::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 /// Computes Levenshtein edit distance using Myers bit-parallel algorithm for small strings,
 /// or standard dynamic programming.
@@ -233,10 +236,13 @@ fn capped_max_relative_dead_end_len(read_length: u32) -> u32 {
 ///
 /// `Running` returns immediately. `NeverRun` runs the aggressive cycle selected by
 /// `params`. `Completed` and `Failed` keep tip clip, careful-or-legacy bubble popping,
-/// and recompact, and skip EC, IER, and the relative dead-end filter. Post-resolve
-/// tip clipping stays on the historical predecessor test.
+/// and recompact, and skip EC, IER, and the relative dead-end filter. When tip
+/// clipping is enabled, `NeverRun` and `Completed` use `clip_tips_sibling` when
+/// `params.use_sibling_tip_test` is true and `clip_tips_tracked` otherwise; `Failed`
+/// keeps the legacy predecessor test.
 pub fn simplify_graph_with(graph: &mut CdbgGraph, params: &SimplifyParams) -> SimplifyStats {
-    let aggressive = match graph.resolver_state() {
+    let state = graph.resolver_state();
+    let aggressive = match state {
         ResolverLifecycleState::Running => return SimplifyStats::default(),
         ResolverLifecycleState::NeverRun => true,
         ResolverLifecycleState::Completed | ResolverLifecycleState::Failed => false,
@@ -252,7 +258,11 @@ pub fn simplify_graph_with(graph: &mut CdbgGraph, params: &SimplifyParams) -> Si
         iterations += 1;
 
         if params.enable_tip_clip {
-            let (tips, bp) = if aggressive && params.use_sibling_tip_test {
+            let (tips, bp) = if matches!(
+                state,
+                ResolverLifecycleState::NeverRun | ResolverLifecycleState::Completed
+            ) && params.use_sibling_tip_test
+            {
                 clip_tips_sibling(graph, params)
             } else {
                 clip_tips_tracked(graph)
@@ -822,61 +832,220 @@ fn arm_is_exclusive(
     external.len() == 1 && external.contains(&fork_id)
 }
 
+const EC_HARD_LENGTH_CEILING: u32 = 309;
+const EC_MAX_DISTINCT_HANDLES: usize = 256;
+const EC_MAX_EXAMINED_ARCS: usize = 1_024;
+
+/// Verifies an ordinary byte-valid oriented overlap `o ∈ {k - 1, k}` between
+/// `src_seq` and `dst_seq`, requiring stored arena lengths to match `seq_len`.
+#[inline]
+fn is_valid_ordinary_overlap(
+    graph: &CdbgGraph,
+    src: DirUnitigId,
+    src_seq: &[u8],
+    dst: DirUnitigId,
+    dst_seq: &[u8],
+    overlap_k: u8,
+) -> bool {
+    let k = graph.k;
+    let o = overlap_k as usize;
+    if o == 0 || (o != k.saturating_sub(1) && o != k) {
+        return false;
+    }
+    let src_node = &graph.nodes[src.id() as usize];
+    let dst_node = &graph.nodes[dst.id() as usize];
+    if src_seq.len() != src_node.seq_len as usize || dst_seq.len() != dst_node.seq_len as usize {
+        return false;
+    }
+    if o > src_seq.len() || o > dst_seq.len() {
+        return false;
+    }
+    src_seq[src_seq.len() - o..] == dst_seq[..o]
+}
+
+/// Searches for a live oriented bypass from `u_handle` to `v_handle` excluding
+/// both orientations of `bridge_id`, circular nodes, internal revisits to
+/// either physical flank, and arrival at `~v_handle`.
+///
+/// Path distance charges `len(next) - o` when entering an internal node and
+/// `k - o` when entering terminal `v_handle` (RC-invariant extension to the
+/// first `k` bases of `v_handle`). Bounded by `span_limit`, 256 distinct
+/// oriented handles, and 1,024 examined arcs.
+fn has_live_oriented_bypass(
+    graph: &CdbgGraph,
+    bridge_id: u32,
+    u_handle: DirUnitigId,
+    v_handle: DirUnitigId,
+    span_limit: usize,
+) -> bool {
+    let n = graph.nodes.len();
+    let k = graph.k;
+    let u_phys = u_handle.id();
+    let v_twin = v_handle.twin();
+
+    let mut best_dist: HashMap<DirUnitigId, usize> = HashMap::new();
+    let mut heap: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
+    best_dist.insert(u_handle, 0);
+    heap.push(Reverse((0, u_handle.0)));
+
+    let mut examined_arcs = 0usize;
+
+    while let Some(Reverse((dist, raw_h))) = heap.pop() {
+        let h = DirUnitigId(raw_h);
+        if best_dist.get(&h).copied() != Some(dist) {
+            continue;
+        }
+        if h == v_handle {
+            return true;
+        }
+
+        let h_node = &graph.nodes[h.id() as usize];
+        if h_node.is_deleted || h_node.is_circular {
+            continue;
+        }
+        let h_seq = graph.get_stranded_seq(h);
+        if h_seq.len() != h_node.seq_len as usize {
+            continue;
+        }
+
+        let mut outgoing: Vec<GraphEdge> = h_node.edges(h.is_rc()).iter().copied().collect();
+        outgoing.sort_by_key(|e| (e.target, e.overlap_k));
+
+        for edge in outgoing {
+            examined_arcs += 1;
+            if examined_arcs > EC_MAX_EXAMINED_ARCS {
+                return false;
+            }
+            let next = edge.target;
+            let next_id = next.id();
+            if next_id as usize >= n || next_id == bridge_id || next_id == u_phys || next == v_twin
+            {
+                continue;
+            }
+            let next_node = &graph.nodes[next_id as usize];
+            if next_node.is_deleted || next_node.is_circular {
+                continue;
+            }
+
+            let next_seq = graph.get_stranded_seq(next);
+            if !is_valid_ordinary_overlap(graph, h, &h_seq, next, &next_seq, edge.overlap_k) {
+                continue;
+            }
+
+            let o = edge.overlap_k as usize;
+            let step_cost = if next == v_handle {
+                k.saturating_sub(o)
+            } else {
+                next_seq.len().saturating_sub(o)
+            };
+            let cand = dist.saturating_add(step_cost);
+            if cand > span_limit {
+                continue;
+            }
+
+            if next == v_handle {
+                if best_dist.contains_key(&v_handle) || best_dist.len() < EC_MAX_DISTINCT_HANDLES {
+                    return true;
+                }
+                continue;
+            }
+
+            match best_dist.get(&next).copied() {
+                Some(prev) if cand >= prev => {}
+                Some(_) => {
+                    best_dist.insert(next, cand);
+                    heap.push(Reverse((cand, next.0)));
+                }
+                None => {
+                    if best_dist.len() >= EC_MAX_DISTINCT_HANDLES {
+                        continue;
+                    }
+                    best_dist.insert(next, cand);
+                    heap.push(Reverse((cand, next.0)));
+                }
+            }
+        }
+    }
+
+    false
+}
+
 /// Delete a short, solid-floor bridge between two flanks that are each at least
-/// `ec_flank_ratio` times deeper. Does not write an edge between the flanks.
+/// `ec_flank_ratio` times deeper, ONLY when a live oriented alternative bypass
+/// between the oriented flanks is proved within bounded span, handle, and arc
+/// budgets (M1C-04 / `FB-AUD-010.1`). Does not write an edge between the flanks.
 pub fn remove_erroneous_connections(
     graph: &mut CdbgGraph,
     params: &SimplifyParams,
 ) -> (usize, usize) {
     let n = graph.nodes.len();
     let dynamic_limit = max_ec_length(graph.k as u32, params.read_length);
-    let mut victims = Vec::new();
+    let ec_len_cap = EC_HARD_LENGTH_CEILING
+        .min(params.max_ec_length)
+        .min(dynamic_limit);
+    let span_limit = 2usize.saturating_mul(ec_len_cap as usize);
 
-    for id in 0..n as u32 {
-        let node = &graph.nodes[id as usize];
-        if node.is_deleted || node.is_circular {
-            continue;
-        }
-        if node.kmer_cov > params.solid_floor
-            || node.seq_len > params.max_ec_length
-            || node.seq_len > dynamic_limit
-        {
-            continue;
-        }
-        if node.edges_fwd.len() != 1 || node.edges_rev.len() != 1 {
-            continue;
-        }
-        let succ = node.edges_fwd[0].target.id();
-        let pred = node.edges_rev[0].target.id();
-        if pred == succ || pred == id || succ == id {
-            continue;
-        }
-        if pred as usize >= n || succ as usize >= n {
-            continue;
-        }
-        let pred_node = &graph.nodes[pred as usize];
-        let succ_node = &graph.nodes[succ as usize];
-        if pred_node.is_deleted || succ_node.is_deleted {
-            continue;
-        }
-        let floor = params.ec_flank_ratio * node.kmer_cov;
-        if pred_node.kmer_cov < floor || succ_node.kmer_cov < floor {
-            continue;
-        }
-        victims.push(id);
-    }
-
-    victims.sort_unstable();
-    victims.dedup();
     let mut removed = 0usize;
     let mut removed_bp = 0usize;
-    for id in victims {
+
+    for id in 0..n as u32 {
+        let (u_handle, v_handle) = {
+            let node = &graph.nodes[id as usize];
+            if node.is_deleted || node.is_circular {
+                continue;
+            }
+            if node.kmer_cov > params.solid_floor || node.seq_len > ec_len_cap {
+                continue;
+            }
+            if node.edges_fwd.len() != 1 || node.edges_rev.len() != 1 {
+                continue;
+            }
+            let fwd_edge = node.edges_fwd[0];
+            let rev_edge = node.edges_rev[0];
+            let u_handle = rev_edge.target.twin();
+            let v_handle = fwd_edge.target;
+            let pred = u_handle.id();
+            let succ = v_handle.id();
+            if pred == succ || pred == id || succ == id {
+                continue;
+            }
+            if pred as usize >= n || succ as usize >= n {
+                continue;
+            }
+            let pred_node = &graph.nodes[pred as usize];
+            let succ_node = &graph.nodes[succ as usize];
+            if pred_node.is_deleted || succ_node.is_deleted {
+                continue;
+            }
+            let floor = params.ec_flank_ratio * node.kmer_cov;
+            if pred_node.kmer_cov < floor || succ_node.kmer_cov < floor {
+                continue;
+            }
+            // Verify reciprocal flank edges: `U -> B+` and `~V -> B-`.
+            let b_fwd = DirUnitigId::new(id, false);
+            let b_rev = DirUnitigId::new(id, true);
+            let u_to_b = pred_node.find_edge(u_handle.is_rc(), b_fwd, rev_edge.overlap_k);
+            let v_twin_to_b =
+                succ_node.find_edge(v_handle.twin().is_rc(), b_rev, fwd_edge.overlap_k);
+            if u_to_b.map(|e| e.support) != Some(rev_edge.support)
+                || v_twin_to_b.map(|e| e.support) != Some(fwd_edge.support)
+            {
+                continue;
+            }
+            (u_handle, v_handle)
+        };
+
+        if !has_live_oriented_bypass(graph, id, u_handle, v_handle, span_limit) {
+            continue;
+        }
+
         let bp = delete_node(graph, id);
         if bp > 0 {
             removed += 1;
             removed_bp += bp;
         }
     }
+
     (removed, removed_bp)
 }
 
@@ -912,105 +1081,286 @@ pub fn remove_isolated_edges(graph: &mut CdbgGraph, params: &SimplifyParams) -> 
     (removed, removed_bp)
 }
 
-/// Delete non-circular unitigs below `relative_depth_fraction` times the
-/// base-weighted median depth of the ten longest unitigs, when the unitig is
-/// already a dead end or deleting it does not increase the dead-end count.
-/// Fewer than ten non-circular unitigs disables the pass.
-pub fn filter_relative_dead_ends(graph: &mut CdbgGraph, params: &SimplifyParams) -> (usize, usize) {
-    let Some(depth) = chromosomal_depth(graph) else {
-        return (0, 0);
-    };
-    let cutoff = params.relative_depth_fraction * depth;
-    let emptying = sides_emptied_by_deletion(graph);
-
-    let mut victims = Vec::new();
-    for id in 0..graph.nodes.len() as u32 {
-        let node = &graph.nodes[id as usize];
-        if node.is_deleted
-            || node.is_circular
-            || node.kmer_cov >= cutoff
-            || node.seq_len > params.max_relative_dead_end_len
-        {
-            continue;
-        }
-        let fwd_empty = live_side_empty(graph, &node.edges_fwd);
-        let rev_empty = live_side_empty(graph, &node.edges_rev);
-        let empty_sides = i32::from(fwd_empty) + i32::from(rev_empty);
-        let change = -empty_sides + emptying.get(id as usize).copied().unwrap_or(0);
-        if empty_sides > 0 || change <= 0 {
-            victims.push(id);
-        }
-    }
-    victims.sort_unstable();
-    victims.dedup();
-
-    let mut removed = 0usize;
-    let mut removed_bp = 0usize;
-    for id in victims {
-        if graph.nodes[id as usize].is_deleted {
-            continue;
-        }
-        let already_dead_end = {
-            let node = &graph.nodes[id as usize];
-            live_side_empty(graph, &node.edges_fwd) || live_side_empty(graph, &node.edges_rev)
-        };
-        // Connectivity is judged on the live graph. A parallel arm that was safe
-        // before an earlier deletion can become the sole remaining bridge.
-        let change = dead_end_change_if_deleted(graph, id);
-        if !(already_dead_end || change <= 0) {
-            continue;
-        }
-        let bp = delete_node(graph, id);
-        if bp > 0 {
-            removed += 1;
-            removed_bp += bp;
-        }
-    }
-    (removed, removed_bp)
+struct RdeComponent {
+    members: Vec<u32>,
+    non_circular_count: usize,
+    /// `(top10_ids, base_weighted_median_depth)` when `non_circular_count >= 10`.
+    reference: Option<([u32; 10], f32)>,
 }
 
-fn chromosomal_depth(graph: &CdbgGraph) -> Option<f32> {
-    let mut ids: Vec<u32> = (0..graph.nodes.len() as u32)
+fn compute_component_reference(
+    graph: &CdbgGraph,
+    members: &[u32],
+) -> (usize, Option<([u32; 10], f32)>) {
+    let mut eligible: Vec<u32> = members
+        .iter()
+        .copied()
         .filter(|&id| {
             let node = &graph.nodes[id as usize];
             !node.is_deleted && !node.is_circular
         })
         .collect();
-    if ids.len() < 10 {
-        return None;
+    let non_circular_count = eligible.len();
+    if non_circular_count < 10 {
+        return (non_circular_count, None);
     }
-    ids.sort_by(|&a, &b| {
+    eligible.sort_by(|&a, &b| {
         let la = graph.nodes[a as usize].seq_len;
         let lb = graph.nodes[b as usize].seq_len;
         lb.cmp(&la).then(a.cmp(&b))
     });
-    ids.truncate(10);
+    let mut top10_ids = [0u32; 10];
+    top10_ids.copy_from_slice(&eligible[..10]);
 
-    let mut samples: Vec<(f32, u32, u32)> = ids
-        .into_iter()
-        .map(|id| {
+    let mut samples: Vec<(f32, u32, u32)> = top10_ids
+        .iter()
+        .map(|&id| {
             let node = &graph.nodes[id as usize];
             (node.kmer_cov, node.seq_len, id)
         })
         .collect();
-    let total: u64 = samples.iter().map(|sample| sample.1 as u64).sum();
-    if total == 0 {
-        return None;
+    let total_bp: u64 = samples.iter().map(|s| s.1 as u64).sum();
+    if total_bp == 0 {
+        return (non_circular_count, None);
     }
     samples.sort_by(|a, b| {
         a.0.partial_cmp(&b.0)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.2.cmp(&b.2))
     });
-    let half = (total + 1) / 2;
+    let half = (total_bp + 1) / 2;
     let mut acc = 0u64;
+    let mut depth = samples.last().unwrap().0;
     for sample in &samples {
         acc += sample.1 as u64;
         if acc >= half {
-            return Some(sample.0);
+            depth = sample.0;
+            break;
         }
     }
-    samples.last().map(|sample| sample.0)
+    (non_circular_count, Some((top10_ids, depth)))
+}
+
+/// Computes weak connected components over the specified live physical nodes
+/// using both oriented adjacency lists symmetrically.
+fn weak_connected_components_subset(graph: &CdbgGraph, subset: &[u32]) -> Vec<Vec<u32>> {
+    let n = graph.nodes.len();
+    let mut in_subset = vec![false; n];
+    for &id in subset {
+        if (id as usize) < n && !graph.nodes[id as usize].is_deleted {
+            in_subset[id as usize] = true;
+        }
+    }
+
+    // Build symmetric undirected adjacency restricted to `subset`.
+    let mut adj: HashMap<u32, Vec<u32>> = HashMap::with_capacity(subset.len());
+    for &u in subset {
+        if !in_subset[u as usize] {
+            continue;
+        }
+        adj.entry(u).or_default();
+        let node = &graph.nodes[u as usize];
+        for e in node.edges_fwd.iter().chain(node.edges_rev.iter()) {
+            let v = e.target.id();
+            if (v as usize) < n && in_subset[v as usize] && v != u {
+                adj.entry(u).or_default().push(v);
+                adj.entry(v).or_default().push(u);
+            }
+        }
+    }
+
+    let mut visited = vec![false; n];
+    let mut components = Vec::new();
+    let mut queue = VecDeque::new();
+
+    for &start in subset {
+        if !in_subset[start as usize] || visited[start as usize] {
+            continue;
+        }
+        visited[start as usize] = true;
+        queue.push_back(start);
+        let mut members = Vec::new();
+        while let Some(u) = queue.pop_front() {
+            members.push(u);
+            if let Some(nbrs) = adj.get(&u) {
+                for &v in nbrs {
+                    if !visited[v as usize] {
+                        visited[v as usize] = true;
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+        members.sort_unstable();
+        components.push(members);
+    }
+
+    components
+}
+
+/// Delete non-circular unitigs strictly below `relative_depth_fraction` times
+/// their **own connected component's** base-weighted median depth of the ten
+/// longest live non-circular unitigs, when the unitig is already a dead end or
+/// deleting it does not increase the dead-end count (M1C-04 / `FB-AUD-010.2`).
+///
+/// Components with fewer than ten eligible unitigs are skipped. Whenever a
+/// deletion splits its component, removes a top-ten reference node, or drops
+/// the component's eligible count below ten, the affected component membership
+/// and reference are invalidated and recomputed immediately before considering
+/// the next candidate.
+pub fn filter_relative_dead_ends(graph: &mut CdbgGraph, params: &SimplifyParams) -> (usize, usize) {
+    let n = graph.nodes.len();
+    let live_ids: Vec<u32> = (0..n as u32)
+        .filter(|&id| !graph.nodes[id as usize].is_deleted)
+        .collect();
+    if live_ids.is_empty() {
+        return (0, 0);
+    }
+
+    let raw_comps = weak_connected_components_subset(graph, &live_ids);
+    let mut node_to_comp = vec![usize::MAX; n];
+    let mut components: Vec<RdeComponent> = Vec::with_capacity(raw_comps.len());
+    for members in raw_comps {
+        let comp_idx = components.len();
+        for &id in &members {
+            node_to_comp[id as usize] = comp_idx;
+        }
+        let (non_circular_count, reference) = compute_component_reference(graph, &members);
+        components.push(RdeComponent {
+            members,
+            non_circular_count,
+            reference,
+        });
+    }
+
+    let mut removed = 0usize;
+    let mut removed_bp = 0usize;
+
+    for id in 0..n as u32 {
+        let comp_idx = node_to_comp[id as usize];
+        if comp_idx == usize::MAX {
+            continue;
+        }
+        let (top10_ids, depth) = match components[comp_idx].reference {
+            Some(r) => r,
+            None => continue,
+        };
+        {
+            let node = &graph.nodes[id as usize];
+            if node.is_deleted
+                || node.is_circular
+                || node.seq_len > params.max_relative_dead_end_len
+                || node.kmer_cov >= params.relative_depth_fraction * depth
+            {
+                continue;
+            }
+            let already_dead_end =
+                live_side_empty(graph, &node.edges_fwd) || live_side_empty(graph, &node.edges_rev);
+            let change = dead_end_change_if_deleted(graph, id);
+            if !(already_dead_end || change <= 0) {
+                continue;
+            }
+        }
+
+        // Count distinct live physical neighbors in this component BEFORE
+        // deletion to detect whether removing `id` could split the component.
+        let mut live_neighbors: BTreeSet<u32> = BTreeSet::new();
+        {
+            let node = &graph.nodes[id as usize];
+            for e in node.edges_fwd.iter().chain(node.edges_rev.iter()) {
+                let tid = e.target.id();
+                if tid != id && (tid as usize) < n && !graph.nodes[tid as usize].is_deleted {
+                    live_neighbors.insert(tid);
+                }
+            }
+            for &other_id in &components[comp_idx].members {
+                if other_id == id || graph.nodes[other_id as usize].is_deleted {
+                    continue;
+                }
+                let other = &graph.nodes[other_id as usize];
+                if other
+                    .edges_fwd
+                    .iter()
+                    .chain(other.edges_rev.iter())
+                    .any(|e| e.target.id() == id)
+                {
+                    live_neighbors.insert(other_id);
+                }
+            }
+        }
+
+        let bp = delete_node(graph, id);
+        if bp == 0 {
+            continue;
+        }
+        removed += 1;
+        removed_bp += bp;
+        node_to_comp[id as usize] = usize::MAX;
+
+        // Invalidate affected component immediately before considering the next
+        // deletion (`NOTE-04`).
+        let was_in_top10 = top10_ids.contains(&id);
+        let remaining: Vec<u32> = components[comp_idx]
+            .members
+            .iter()
+            .copied()
+            .filter(|&m| m != id && !graph.nodes[m as usize].is_deleted)
+            .collect();
+
+        if live_neighbors.len() >= 2 {
+            let pieces = weak_connected_components_subset(graph, &remaining);
+            if pieces.is_empty() {
+                components[comp_idx].members.clear();
+                components[comp_idx].non_circular_count = 0;
+                components[comp_idx].reference = None;
+            } else if pieces.len() > 1 {
+                let mut iter = pieces.into_iter();
+                let first = iter.next().unwrap();
+                let (cnt0, ref0) = compute_component_reference(graph, &first);
+                components[comp_idx] = RdeComponent {
+                    members: first,
+                    non_circular_count: cnt0,
+                    reference: ref0,
+                };
+                for piece in iter {
+                    let new_idx = components.len();
+                    for &m in &piece {
+                        node_to_comp[m as usize] = new_idx;
+                    }
+                    let (cnt, reference) = compute_component_reference(graph, &piece);
+                    components.push(RdeComponent {
+                        members: piece,
+                        non_circular_count: cnt,
+                        reference,
+                    });
+                }
+            } else {
+                // Stayed connected.
+                components[comp_idx].members = remaining;
+                components[comp_idx].non_circular_count =
+                    components[comp_idx].non_circular_count.saturating_sub(1);
+                if was_in_top10 || components[comp_idx].non_circular_count < 10 {
+                    let (cnt, reference) =
+                        compute_component_reference(graph, &components[comp_idx].members);
+                    components[comp_idx].non_circular_count = cnt;
+                    components[comp_idx].reference = reference;
+                }
+            }
+        } else {
+            // Removing a degree <= 1 node cannot split the component.
+            components[comp_idx].members = remaining;
+            components[comp_idx].non_circular_count =
+                components[comp_idx].non_circular_count.saturating_sub(1);
+            if was_in_top10 || components[comp_idx].non_circular_count < 10 {
+                let (cnt, reference) =
+                    compute_component_reference(graph, &components[comp_idx].members);
+                components[comp_idx].non_circular_count = cnt;
+                components[comp_idx].reference = reference;
+            }
+        }
+    }
+
+    (removed, removed_bp)
 }
 
 /// Sole live target on `side`, if every live edge names that same node.
@@ -1052,25 +1402,6 @@ fn dead_end_change_if_deleted(graph: &CdbgGraph, id: u32) -> i32 {
     created - empty_sides
 }
 
-/// For each node id, how many neighbor sides contain only that node and would
-/// become empty if it were deleted.
-fn sides_emptied_by_deletion(graph: &CdbgGraph) -> Vec<i32> {
-    let mut counts = vec![0i32; graph.nodes.len()];
-    for (src, node) in graph.nodes.iter().enumerate() {
-        if node.is_deleted {
-            continue;
-        }
-        for side in [&node.edges_fwd, &node.edges_rev] {
-            if let Some(tid) = exclusive_live_target(graph, side) {
-                if tid as usize != src {
-                    counts[tid as usize] += 1;
-                }
-            }
-        }
-    }
-    counts
-}
-
 fn live_side_empty(graph: &CdbgGraph, side: &smallvec::SmallVec<[GraphEdge; 4]>) -> bool {
     !side.iter().any(|edge| {
         let idx = edge.target.id() as usize;
@@ -1078,76 +1409,282 @@ fn live_side_empty(graph: &CdbgGraph, side: &smallvec::SmallVec<[GraphEdge; 4]>)
     })
 }
 
-/// Re-compacts unbranched 1-in, 1-out paths in the graph.
+/// Bidirected recompaction of maximal unbranched 1-out / 1-in paths
+/// (M1C-03 / `FB-AUD-004.1`).
+///
+/// Uses a deterministic oriented-handle work queue initialized in ascending
+/// `(id, strand)` order, gating on live oriented degrees (`outdeg(x) == 1 &&
+/// outdeg(~y) == 1`), verified reciprocal edge identity, and byte-valid
+/// overlap `o ∈ {k - 1, k}`. Updates `kmer_cov` with the exact overlap-consistent
+/// k-mer-weighted mean and rewires only touched neighbors locally.
 pub fn recompact_graph(graph: &mut CdbgGraph) -> bool {
-    let mut recompacted = false;
-    let n = graph.nodes.len() as u32;
+    let n = graph.nodes.len();
+    if n == 0 {
+        return false;
+    }
 
-    // Precompute incoming counts in O(E) to avoid O(N^2) scans
-    let mut in_counts = vec![0u32; n as usize];
-    for u in 0..n {
-        let node = &graph.nodes[u as usize];
-        if !node.is_deleted {
-            for e in node.edges_fwd.iter().chain(node.edges_rev.iter()) {
-                let tid = e.target.id() as usize;
-                if tid < in_counts.len() {
-                    in_counts[tid] += 1;
-                }
-            }
+    let mut queue: VecDeque<DirUnitigId> = VecDeque::with_capacity(2 * n);
+    let mut in_queue: Vec<bool> = vec![false; 2 * n];
+    let enqueue = |queue: &mut VecDeque<DirUnitigId>, in_queue: &mut [bool], h: DirUnitigId| {
+        let idx = h.0 as usize;
+        if idx < in_queue.len() && !in_queue[idx] {
+            in_queue[idx] = true;
+            queue.push_back(h);
+        }
+    };
+
+    for id in 0..n as u32 {
+        let node = &graph.nodes[id as usize];
+        if !node.is_deleted && !node.is_circular {
+            enqueue(&mut queue, &mut in_queue, DirUnitigId::new(id, false));
+            enqueue(&mut queue, &mut in_queue, DirUnitigId::new(id, true));
         }
     }
 
-    for u in 0..n {
-        if graph.nodes[u as usize].is_deleted || graph.nodes[u as usize].is_circular {
+    let k = graph.k;
+    let mut recompacted = false;
+
+    while let Some(x) = queue.pop_front() {
+        in_queue[x.0 as usize] = false;
+        let u = x.id();
+        if (u as usize) >= n
+            || graph.nodes[u as usize].is_deleted
+            || graph.nodes[u as usize].is_circular
+        {
             continue;
         }
 
-        if graph.nodes[u as usize].edges_fwd.len() == 1 {
-            let edge = graph.nodes[u as usize].edges_fwd[0];
-            let v = edge.target;
+        let x_edges = graph.nodes[u as usize].edges(x.is_rc());
+        if x_edges.len() != 1 {
+            continue;
+        }
+        let edge = x_edges[0];
+        let y = edge.target;
+        let v = y.id();
+        if v == u
+            || (v as usize) >= n
+            || graph.nodes[v as usize].is_deleted
+            || graph.nodes[v as usize].is_circular
+        {
+            continue;
+        }
 
-            if v.id() == u
-                || graph.nodes[v.id() as usize].is_deleted
-                || graph.nodes[v.id() as usize].is_circular
-            {
-                continue;
+        let y_twin = y.twin();
+        let x_twin = x.twin();
+        let y_in_edges = graph.nodes[v as usize].edges(y_twin.is_rc());
+        if y_in_edges.len() != 1 {
+            continue;
+        }
+        let recip = y_in_edges[0];
+        if recip.target != x_twin
+            || recip.overlap_k != edge.overlap_k
+            || recip.support != edge.support
+        {
+            continue;
+        }
+
+        let o = edge.overlap_k as usize;
+        if o == 0 || (o != k.saturating_sub(1) && o != k) {
+            continue;
+        }
+
+        let seq_x = graph.get_stranded_seq(x);
+        let seq_y = graph.get_stranded_seq(y);
+        if seq_x.len() != graph.nodes[u as usize].seq_len as usize
+            || seq_y.len() != graph.nodes[v as usize].seq_len as usize
+        {
+            continue;
+        }
+        if seq_x.len() < k || seq_y.len() < k || o > seq_x.len() || o > seq_y.len() {
+            continue;
+        }
+        if seq_x[seq_x.len() - o..] != seq_y[..o] {
+            continue;
+        }
+
+        let n_u = (seq_x.len() as i64) - (k as i64) + 1;
+        let n_v = (seq_y.len() as i64) - (k as i64) + 1;
+        let n_s = ((o as i64) - (k as i64) + 1).max(0);
+        let n_m = n_u + n_v - n_s;
+        let merged_len = seq_x.len() + seq_y.len() - o;
+        if n_u <= 0 || n_v <= 0 || n_m <= 0 || n_m != (merged_len as i64) - (k as i64) + 1 {
+            continue;
+        }
+
+        // Snapshot incident arcs of `y` (outgoing frontier) and `~x` (incoming frontier)
+        // and validate all reciprocals before mutating any graph state.
+        let y_out_snapshot: Vec<GraphEdge> = graph.nodes[v as usize]
+            .edges(y.is_rc())
+            .iter()
+            .copied()
+            .collect();
+        let x_twin_snapshot: Vec<GraphEdge> = graph.nodes[u as usize]
+            .edges(x_twin.is_rc())
+            .iter()
+            .copied()
+            .collect();
+
+        let mut valid_rewrite = true;
+        for &e in &y_out_snapshot {
+            let z = e.target;
+            let zid = z.id() as usize;
+            if zid >= n || graph.nodes[zid].is_deleted {
+                valid_rewrite = false;
+                break;
             }
+            let r = graph.nodes[zid].find_edge(z.twin().is_rc(), y_twin, e.overlap_k);
+            if r.map(|re| re.support) != Some(e.support) {
+                valid_rewrite = false;
+                break;
+            }
+        }
+        if !valid_rewrite {
+            continue;
+        }
+        for &e in &x_twin_snapshot {
+            let w = e.target;
+            let wid = w.id() as usize;
+            if wid >= n || graph.nodes[wid].is_deleted {
+                valid_rewrite = false;
+                break;
+            }
+            let r = graph.nodes[wid].find_edge(w.twin().is_rc(), x, e.overlap_k);
+            if r.map(|re| re.support) != Some(e.support) {
+                valid_rewrite = false;
+                break;
+            }
+        }
+        if !valid_rewrite {
+            continue;
+        }
 
-            if in_counts[v.id() as usize] == 1 {
-                let seq_u = graph.get_unitig_seq(u);
-                let seq_v = graph.get_stranded_seq(v);
+        let map_handle = |h: DirUnitigId| -> DirUnitigId {
+            if h == y {
+                x
+            } else if h == y_twin {
+                x_twin
+            } else {
+                h
+            }
+        };
 
-                let overlap = edge.overlap_k as usize;
-                if seq_v.len() > overlap {
-                    let mut merged_seq = seq_u;
-                    merged_seq.extend_from_slice(&seq_v[overlap..]);
-
-                    let new_id = graph.arena.push_seq(&merged_seq);
-                    graph.nodes[u as usize].seq_len = merged_seq.len() as u32;
-                    graph.nodes[u as usize].seq_id = new_id;
-
-                    let v_edges = graph.nodes[v.id() as usize].edges(v.is_rc()).clone();
-                    graph.nodes[u as usize].edges_fwd = v_edges;
-
-                    // Rewire any edges in other nodes pointing to v so they point to u
-                    for other in graph.nodes.iter_mut() {
-                        if !other.is_deleted {
-                            for e in other.edges_fwd.iter_mut().chain(other.edges_rev.iter_mut()) {
-                                if e.target.id() == v.id() {
-                                    let is_rc = e.target.is_rc() ^ v.is_rc();
-                                    *e = GraphEdge::new(
-                                        DirUnitigId::new(u, is_rc),
-                                        e.overlap_k,
-                                        e.support,
-                                    );
-                                }
-                            }
-                        }
-                    }
-
-                    graph.nodes[v.id() as usize].is_deleted = true;
-                    recompacted = true;
+        let mut new_x_out: smallvec::SmallVec<[GraphEdge; 4]> = smallvec::SmallVec::new();
+        for &e in &y_out_snapshot {
+            let mapped = GraphEdge::with_support(map_handle(e.target), e.overlap_k, e.support);
+            if let Some(existing) = new_x_out
+                .iter()
+                .find(|ex| ex.target == mapped.target && ex.overlap_k == mapped.overlap_k)
+            {
+                if existing.support != mapped.support {
+                    valid_rewrite = false;
+                    break;
                 }
+            } else {
+                new_x_out.push(mapped);
+            }
+        }
+        let mut new_x_twin_out: smallvec::SmallVec<[GraphEdge; 4]> = smallvec::SmallVec::new();
+        for &e in &x_twin_snapshot {
+            let mapped = GraphEdge::with_support(map_handle(e.target), e.overlap_k, e.support);
+            if let Some(existing) = new_x_twin_out
+                .iter()
+                .find(|ex| ex.target == mapped.target && ex.overlap_k == mapped.overlap_k)
+            {
+                if existing.support != mapped.support {
+                    valid_rewrite = false;
+                    break;
+                }
+            } else {
+                new_x_twin_out.push(mapped);
+            }
+        }
+        if !valid_rewrite {
+            continue;
+        }
+        new_x_out.sort_by_key(|e| (e.target, e.overlap_k));
+        new_x_twin_out.sort_by_key(|e| (e.target, e.overlap_k));
+
+        // Spell `M = S(x) || S(y)[o..]`, storing `M` for forward `x` or `RC(M)`
+        // for reverse `x` so `get_stranded_seq(x) == M`.
+        let mut merged_seq = seq_x;
+        merged_seq.extend_from_slice(&seq_y[o..]);
+        let stored_seq = if x.is_rc() {
+            reverse_complement_ascii(&merged_seq)
+        } else {
+            merged_seq
+        };
+
+        let cov_u = graph.nodes[u as usize].kmer_cov as f64;
+        let cov_v = graph.nodes[v as usize].kmer_cov as f64;
+        let half_s = 0.5 * (n_s as f64);
+        let merged_cov =
+            (((n_u as f64 - half_s) * cov_u + (n_v as f64 - half_s) * cov_v) / (n_m as f64)) as f32;
+
+        // Commit survivor sequence, length, depth, and adjacency lists, rewire
+        // touched external neighbors locally, and delete absorbed node `v`.
+        let new_seq_id = graph.arena.push_seq(&stored_seq);
+        {
+            let survivor = &mut graph.nodes[u as usize];
+            survivor.seq_id = new_seq_id;
+            survivor.seq_len = merged_len as u32;
+            survivor.kmer_cov = merged_cov;
+            *survivor.edges_mut(x.is_rc()) = new_x_out.clone();
+            *survivor.edges_mut(x_twin.is_rc()) = new_x_twin_out.clone();
+        }
+
+        let mut touched_neighbors: Vec<u32> = Vec::new();
+        for &e in &y_out_snapshot {
+            let z = e.target;
+            let zid = z.id();
+            if zid != u && zid != v {
+                let z_twin = z.twin();
+                let list = graph.nodes[zid as usize].edges_mut(z_twin.is_rc());
+                let mut replaced = false;
+                for item in list.iter_mut() {
+                    if item.target == y_twin
+                        && item.overlap_k == e.overlap_k
+                        && item.support == e.support
+                    {
+                        item.target = x_twin;
+                        replaced = true;
+                        break;
+                    }
+                }
+                debug_assert!(
+                    replaced,
+                    "validated reciprocal edge {:?} -> {:?} (ov={}) missing during local rewire",
+                    z_twin, y_twin, e.overlap_k
+                );
+                list.sort_by_key(|edge| (edge.target, edge.overlap_k));
+                touched_neighbors.push(zid);
+            }
+        }
+        for &e in &new_x_twin_out {
+            let wid = e.target.id();
+            if wid != u && wid != v {
+                touched_neighbors.push(wid);
+            }
+        }
+
+        {
+            let absorbed = &mut graph.nodes[v as usize];
+            absorbed.edges_fwd.clear();
+            absorbed.edges_rev.clear();
+            absorbed.is_deleted = true;
+        }
+
+        recompacted = true;
+
+        // Requeue survivor orientations and touched neighbor orientations in
+        // deterministic order.
+        enqueue(&mut queue, &mut in_queue, DirUnitigId::new(u, false));
+        enqueue(&mut queue, &mut in_queue, DirUnitigId::new(u, true));
+        touched_neighbors.sort_unstable();
+        touched_neighbors.dedup();
+        for nid in touched_neighbors {
+            if !graph.nodes[nid as usize].is_deleted && !graph.nodes[nid as usize].is_circular {
+                enqueue(&mut queue, &mut in_queue, DirUnitigId::new(nid, false));
+                enqueue(&mut queue, &mut in_queue, DirUnitigId::new(nid, true));
             }
         }
     }
@@ -1176,12 +1713,12 @@ mod tests {
         id
     }
 
+    /// Allocates a node storing the ACTUAL declared `len` bases (`NOTE-03`),
+    /// never truncating to 64 dummy bases so production length and byte-overlap
+    /// checks exercise real sequences.
     fn add_len(graph: &mut CdbgGraph, len: u32, cov: f32) -> u32 {
-        let stored = len.min(64) as usize;
-        let seq = vec![b'A'; stored.max(1)];
-        let id = add_node(graph, cov, &seq);
-        graph.nodes[id as usize].seq_len = len;
-        id
+        let seq = vec![b'A'; len.max(1) as usize];
+        add_node(graph, cov, &seq)
     }
 
     fn overlap(graph: &CdbgGraph) -> u8 {
@@ -1194,6 +1731,17 @@ mod tests {
         let to_fwd = DirUnitigId::new(to, false);
         graph.nodes[from as usize].add_edge(false, GraphEdge::new(to_fwd, ov, 10));
         graph.nodes[to as usize].add_edge(true, GraphEdge::new(from_fwd.twin(), ov, 10));
+    }
+
+    fn link_dir(graph: &mut CdbgGraph, from: DirUnitigId, to: DirUnitigId, ov: u8, support: u32) {
+        graph.nodes[from.id() as usize]
+            .add_edge(from.is_rc(), GraphEdge::with_support(to, ov, support));
+        if (from, to) != (to.twin(), from.twin()) {
+            graph.nodes[to.id() as usize].add_edge(
+                to.twin().is_rc(),
+                GraphEdge::with_support(from.twin(), ov, support),
+            );
+        }
     }
 
     /// Fork edge stored on `from.edges_rev`. The arm's forward side stays free.
@@ -1216,6 +1764,100 @@ mod tests {
         graph.nodes[id as usize]
             .add_edge(false, GraphEdge::new(DirUnitigId::new(id, false), ov, 10));
         graph.nodes[id as usize].add_edge(true, GraphEdge::new(DirUnitigId::new(id, true), ov, 10));
+    }
+
+    fn bare_circle_loops(graph: &mut CdbgGraph, id: u32, support: u32) {
+        graph.nodes[id as usize].is_circular = true;
+        graph.nodes[id as usize]
+            .edges_fwd
+            .push(GraphEdge::with_support(
+                DirUnitigId::new(id, false),
+                0,
+                support,
+            ));
+        graph.nodes[id as usize]
+            .edges_rev
+            .push(GraphEdge::with_support(
+                DirUnitigId::new(id, true),
+                0,
+                support,
+            ));
+    }
+
+    fn assert_valid_bidirected_graph(graph: &CdbgGraph) {
+        let n = graph.nodes.len();
+        for (idx, node) in graph.nodes.iter().enumerate() {
+            let id = idx as u32;
+            assert_eq!(node.id, id);
+            if node.is_deleted {
+                continue;
+            }
+            let seq_fwd = graph.get_unitig_seq(id);
+            assert_eq!(
+                seq_fwd.len(),
+                node.seq_len as usize,
+                "live node {id} arena length {} != seq_len {}",
+                seq_fwd.len(),
+                node.seq_len
+            );
+            if node.is_circular {
+                assert_eq!(node.edges_fwd.len(), 1);
+                assert_eq!(node.edges_rev.len(), 1);
+                assert_eq!(node.edges_fwd[0].target, DirUnitigId::new(id, false));
+                assert_eq!(node.edges_rev[0].target, DirUnitigId::new(id, true));
+                assert_eq!(node.edges_fwd[0].overlap_k, 0);
+                assert_eq!(node.edges_rev[0].overlap_k, 0);
+                assert!(node.edges_fwd[0].support > 0);
+                assert_eq!(node.edges_fwd[0].support, node.edges_rev[0].support);
+                continue;
+            }
+            for is_rc in [false, true] {
+                let x = DirUnitigId::new(id, is_rc);
+                let sx = graph.get_stranded_seq(x);
+                let edges = node.edges(is_rc);
+                let mut seen = BTreeSet::new();
+                for e in edges {
+                    assert!(
+                        seen.insert((e.target, e.overlap_k)),
+                        "duplicate edge identity {:?} -> {:?} (ov={})",
+                        x,
+                        e.target,
+                        e.overlap_k
+                    );
+                    let tid = e.target.id() as usize;
+                    assert!(tid < n, "out-of-range target {} from {:?}", tid, x);
+                    assert!(
+                        !graph.nodes[tid].is_deleted,
+                        "dangling edge {:?} -> deleted node {}",
+                        x, tid
+                    );
+                    let recip = graph.nodes[tid]
+                        .find_edge(e.target.twin().is_rc(), x.twin(), e.overlap_k)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "missing reciprocal edge for {:?} -> {:?} (ov={})",
+                                x, e.target, e.overlap_k
+                            )
+                        });
+                    assert_eq!(
+                        recip.support, e.support,
+                        "reciprocal support mismatch for {:?} -> {:?} (ov={})",
+                        x, e.target, e.overlap_k
+                    );
+                    let sy = graph.get_stranded_seq(e.target);
+                    let ov = e.overlap_k as usize;
+                    assert!(ov > 0 && ov <= sx.len() && ov <= sy.len());
+                    assert_eq!(
+                        &sx[sx.len() - ov..],
+                        &sy[..ov],
+                        "overlap byte mismatch for {:?} -> {:?} (ov={})",
+                        x,
+                        e.target,
+                        ov
+                    );
+                }
+            }
+        }
     }
 
     fn points_at(graph: &CdbgGraph, from: u32, to: u32) -> bool {
@@ -1249,9 +1891,13 @@ mod tests {
         (major, minor)
     }
 
-    fn add_fillers(graph: &mut CdbgGraph, n: usize) {
+    /// Connects `n` 2,000 bp 40x reference nodes into `anchor`'s connected
+    /// component as a star off `anchor`'s reverse side so component-local RDE
+    /// has a defined reference depth and recompaction cannot collapse them.
+    fn add_connected_fillers(graph: &mut CdbgGraph, anchor: u32, n: usize) {
         for _ in 0..n {
-            add_len(graph, 2000, 40.0);
+            let f = add_len(graph, 2000, 40.0);
+            link(graph, f, anchor);
         }
     }
 
@@ -1263,6 +1909,23 @@ mod tests {
         link(&mut graph, left, mid);
         link(&mut graph, mid, right);
         (graph, left, mid, right)
+    }
+
+    /// Bridge fixture with a valid parallel high-coverage oriented bypass
+    /// `left -> bypass -> right` whose length differs enough from `mid` that
+    /// bubble popping does not consume `mid` before EC runs.
+    fn bridge_with_bypass(
+        len: u32,
+        cov: f32,
+        left_cov: f32,
+        right_cov: f32,
+    ) -> (CdbgGraph, u32, u32, u32, u32) {
+        let (mut graph, left, mid, right) = bridge(len, cov, left_cov, right_cov);
+        let bypass_len = if len <= 200 { len + 180 } else { 150 };
+        let bypass = add_len(&mut graph, bypass_len, left_cov.max(right_cov));
+        link(&mut graph, left, bypass);
+        link(&mut graph, bypass, right);
+        (graph, left, mid, right, bypass)
     }
 
     /// Extra flank edges so 1-in-1-out recompact cannot absorb the bridge.
@@ -1361,7 +2024,16 @@ mod tests {
 
     #[test]
     fn test_ec_removes_shallow_bridge_between_deep_flanks() {
-        let (mut graph, left, mid, right) = bridge(80, 1.5, 40.0, 40.0);
+        // Without a parallel bypass, EC must NOT delete the sole bridge.
+        let (mut no_bypass, left, mid, right) = bridge(80, 1.5, 40.0, 40.0);
+        let (n0, bp0) = remove_erroneous_connections(&mut no_bypass, &params());
+        assert_eq!((n0, bp0), (0, 0));
+        assert!(!no_bypass.nodes[mid as usize].is_deleted);
+        assert!(points_at(&no_bypass, left, mid));
+        assert!(points_at(&no_bypass, mid, right));
+
+        // With a valid parallel bypass, EC removes the shallow bridge.
+        let (mut graph, left, mid, right, _bypass) = bridge_with_bypass(80, 1.5, 40.0, 40.0);
         let (n, bp) = remove_erroneous_connections(&mut graph, &params());
         assert_eq!(n, 1);
         assert_eq!(bp, 80);
@@ -1372,30 +2044,30 @@ mod tests {
         assert!(!points_at(&graph, right, left));
         assert_survivors_lack(&graph, mid);
 
-        let (mut graph, _left, mid, _right) = bridge(80, 40.0, 40.0, 40.0);
+        let (mut graph, _left, mid, _right, _) = bridge_with_bypass(80, 40.0, 40.0, 40.0);
         remove_erroneous_connections(&mut graph, &params());
         assert!(!graph.nodes[mid as usize].is_deleted);
 
-        let (mut graph, _left, mid, _right) = bridge(80, 80.0, 40.0, 40.0);
+        let (mut graph, _left, mid, _right, _) = bridge_with_bypass(80, 80.0, 40.0, 40.0);
         remove_erroneous_connections(&mut graph, &params());
         assert!(!graph.nodes[mid as usize].is_deleted);
 
-        let (mut graph, _left, mid, _right) = bridge(400, 1.5, 40.0, 40.0);
+        let (mut graph, _left, mid, _right, _) = bridge_with_bypass(400, 1.5, 40.0, 40.0);
         remove_erroneous_connections(&mut graph, &params());
         assert!(!graph.nodes[mid as usize].is_deleted);
 
-        let (mut at_cap, _left, mid, _right) = bridge(309, 1.5, 40.0, 40.0);
+        let (mut at_cap, _left, mid, _right, _) = bridge_with_bypass(309, 1.5, 40.0, 40.0);
         remove_erroneous_connections(&mut at_cap, &params());
         assert!(at_cap.nodes[mid as usize].is_deleted);
-        let (mut over, _left, mid, _right) = bridge(310, 1.5, 40.0, 40.0);
+        let (mut over, _left, mid, _right, _) = bridge_with_bypass(310, 1.5, 40.0, 40.0);
         remove_erroneous_connections(&mut over, &params());
         assert!(!over.nodes[mid as usize].is_deleted);
 
-        let (mut graph, _left, mid, _right) = bridge(80, 1.5, 40.0, 2.0);
+        let (mut graph, _left, mid, _right, _) = bridge_with_bypass(80, 1.5, 40.0, 2.0);
         remove_erroneous_connections(&mut graph, &params());
         assert!(!graph.nodes[mid as usize].is_deleted);
 
-        let (mut graph, left, mid, right) = bridge(80, 1.5, 40.0, 40.0);
+        let (mut graph, left, mid, right, _) = bridge_with_bypass(80, 1.5, 40.0, 40.0);
         let branch = add_len(&mut graph, 200, 40.0);
         link(&mut graph, mid, branch);
         remove_erroneous_connections(&mut graph, &params());
@@ -1412,14 +2084,20 @@ mod tests {
         let mut graph = CdbgGraph::new(31);
         let l1 = add_len(&mut graph, 2000, 40.0);
         let b1 = add_len(&mut graph, 80, 1.5);
+        let p1 = add_len(&mut graph, 250, 40.0);
         let r1 = add_len(&mut graph, 2000, 40.0);
         let l2 = add_len(&mut graph, 2000, 40.0);
         let b2 = add_len(&mut graph, 70, 1.0);
+        let p2 = add_len(&mut graph, 250, 40.0);
         let r2 = add_len(&mut graph, 2000, 40.0);
         link(&mut graph, l1, b1);
         link(&mut graph, b1, r1);
+        link(&mut graph, l1, p1);
+        link(&mut graph, p1, r1);
         link(&mut graph, l2, b2);
         link(&mut graph, b2, r2);
+        link(&mut graph, l2, p2);
+        link(&mut graph, p2, r2);
         let mut again = graph.clone();
         let first = remove_erroneous_connections(&mut graph, &params());
         let second = remove_erroneous_connections(&mut again, &params());
@@ -1436,7 +2114,8 @@ mod tests {
             assert_eq!(targets(&a.edges_rev), targets(&b.edges_rev));
         }
 
-        let (mut graph, left, mid, right) = bridge(80, 1.5, 40.0, 40.0);
+        let (mut graph, left, mid, right, _bypass) = bridge_with_bypass(80, 1.5, 40.0, 40.0);
+        protect_flanks(&mut graph, left, right);
         let stats = simplify_graph_with(&mut graph, &params());
         assert!(graph.nodes[mid as usize].is_deleted);
         assert!(!graph.nodes[left as usize].is_deleted);
@@ -1451,8 +2130,7 @@ mod tests {
         let mut graph = CdbgGraph::new(31);
         let short = add_len(&mut graph, 120, 1.5);
         let circle = add_len(&mut graph, 120, 1.5);
-        graph.nodes[circle as usize].is_circular = true;
-        self_loop(&mut graph, circle);
+        bare_circle_loops(&mut graph, circle, 17);
         let long = add_len(&mut graph, 400, 1.5);
         let deep = add_len(&mut graph, 120, 3.0);
         let bare_circle = add_len(&mut graph, 80, 1.0);
@@ -1466,7 +2144,8 @@ mod tests {
         assert!(!graph.nodes[deep as usize].is_deleted);
         assert!(!graph.nodes[bare_circle as usize].is_deleted);
 
-        let (mut graph, left, bridge_id, right) = bridge(80, 1.5, 40.0, 40.0);
+        let (mut graph, left, bridge_id, right, _bypass) = bridge_with_bypass(80, 1.5, 40.0, 40.0);
+        protect_flanks(&mut graph, left, right);
         let dangling = add_len(&mut graph, 100, 1.5);
         link_one_way(&mut graph, dangling, bridge_id);
         let stats = simplify_graph_with(&mut graph, &params());
@@ -1486,7 +2165,7 @@ mod tests {
         let chrom = add_len(&mut graph, 5000, 40.0);
         let spur = add_len(&mut graph, 400, 2.0);
         link(&mut graph, chrom, spur);
-        add_fillers(&mut graph, 10);
+        add_connected_fillers(&mut graph, chrom, 10);
         let mut legacy = graph.clone();
         let (legacy_tips, _) = clip_tips_tracked(&mut legacy);
         assert_eq!(legacy_tips, 0);
@@ -1504,7 +2183,7 @@ mod tests {
         let right = add_len(&mut unique, 2000, 40.0);
         link(&mut unique, left, mid);
         link(&mut unique, mid, right);
-        add_fillers(&mut unique, 10);
+        add_connected_fillers(&mut unique, left, 10);
         let (n, _) = filter_relative_dead_ends(&mut unique, &params());
         assert_eq!(n, 0);
         assert!(!unique.nodes[mid as usize].is_deleted);
@@ -1522,7 +2201,7 @@ mod tests {
         link(&mut parallel, shallow, right);
         link(&mut parallel, deep, right);
         link(&mut parallel, deep, side);
-        add_fillers(&mut parallel, 10);
+        add_connected_fillers(&mut parallel, left, 10);
         let mut bubble_only = parallel.clone();
         let (pops, _, refused) = pop_bubbles_careful(&mut bubble_only, &params());
         assert_eq!(pops, 0);
@@ -1542,7 +2221,7 @@ mod tests {
         let chrom = add_len(&mut chrom_tip, 5000, 40.0);
         let tip = add_len(&mut chrom_tip, 400, 40.0);
         link(&mut chrom_tip, chrom, tip);
-        add_fillers(&mut chrom_tip, 10);
+        add_connected_fillers(&mut chrom_tip, chrom, 10);
         filter_relative_dead_ends(&mut chrom_tip, &params());
         assert!(!chrom_tip.nodes[tip as usize].is_deleted);
         assert!(points_at(&chrom_tip, chrom, tip));
@@ -1557,9 +2236,9 @@ mod tests {
 
         let mut circle_graph = CdbgGraph::new(31);
         let circle = add_len(&mut circle_graph, 2000, 2.0);
-        circle_graph.nodes[circle as usize].is_circular = true;
-        self_loop(&mut circle_graph, circle);
-        add_fillers(&mut circle_graph, 10);
+        bare_circle_loops(&mut circle_graph, circle, 19);
+        let anchor = add_len(&mut circle_graph, 2000, 40.0);
+        add_connected_fillers(&mut circle_graph, anchor, 10);
         let stats = simplify_graph_with(&mut circle_graph, &params());
         assert!(!circle_graph.nodes[circle as usize].is_deleted);
         assert_eq!(stats.removed_relative_dead_ends, 0);
@@ -1591,7 +2270,7 @@ mod tests {
         link(&mut graph, left, arm_b);
         link(&mut graph, arm_a, right);
         link(&mut graph, arm_b, right);
-        add_fillers(&mut graph, 10);
+        add_connected_fillers(&mut graph, left, 10);
 
         let before = empty_side_count(&graph);
         let (removed, bp) = filter_relative_dead_ends(&mut graph, &params());
@@ -1624,7 +2303,7 @@ mod tests {
         let side = add_len(&mut graph, 2000, 40.0);
         link(&mut graph, chrom, spur);
         link(&mut graph, chrom, side);
-        add_fillers(&mut graph, 10);
+        add_connected_fillers(&mut graph, chrom, 10);
         (graph, spur)
     }
 
@@ -1690,9 +2369,12 @@ mod tests {
         let mut long = CdbgGraph::new(55);
         let left = add_len(&mut long, 2000, 40.0);
         let mid = add_len(&mut long, 400, 1.5);
+        let bypass = add_len(&mut long, 150, 40.0);
         let right = add_len(&mut long, 2000, 40.0);
         link(&mut long, left, mid);
         link(&mut long, mid, right);
+        link(&mut long, left, bypass);
+        link(&mut long, bypass, right);
         let (n, bp) = remove_erroneous_connections(&mut long, &p);
         assert_eq!((n, bp), (0, 0));
         assert!(!long.nodes[mid as usize].is_deleted);
@@ -1702,9 +2384,12 @@ mod tests {
         let mut at_cap = CdbgGraph::new(55);
         let left = add_len(&mut at_cap, 2000, 40.0);
         let mid = add_len(&mut at_cap, 309, 1.5);
+        let bypass = add_len(&mut at_cap, 150, 40.0);
         let right = add_len(&mut at_cap, 2000, 40.0);
         link(&mut at_cap, left, mid);
         link(&mut at_cap, mid, right);
+        link(&mut at_cap, left, bypass);
+        link(&mut at_cap, bypass, right);
         let (n, bp) = remove_erroneous_connections(&mut at_cap, &p);
         assert_eq!((n, bp), (1, 309));
         assert!(at_cap.nodes[mid as usize].is_deleted);
@@ -1713,7 +2398,7 @@ mod tests {
 
     #[test]
     fn test_lifecycle_state_guards() {
-        let (mut running, left, mid, right) = bridge(80, 1.5, 40.0, 40.0);
+        let (mut running, left, mid, right, _) = bridge_with_bypass(80, 1.5, 40.0, 40.0);
         let before = running.clone();
         running.set_resolver_state(ResolverLifecycleState::Running);
         let stats = simplify_graph_with(&mut running, &params());
@@ -1723,7 +2408,7 @@ mod tests {
         assert!(points_at(&running, mid, right));
         assert_eq!(running.nodes.len(), before.nodes.len());
 
-        let (mut done, left, mid, right) = bridge(80, 1.5, 40.0, 40.0);
+        let (mut done, left, mid, right, _) = bridge_with_bypass(80, 1.5, 40.0, 40.0);
         protect_flanks(&mut done, left, right);
         done.set_resolver_state(ResolverLifecycleState::Completed);
         let stats = simplify_graph_with(&mut done, &params());
@@ -1734,7 +2419,7 @@ mod tests {
         assert!(points_at(&done, left, mid));
         assert!(points_at(&done, mid, right));
 
-        let (mut failed, left, mid, right) = bridge(80, 1.5, 40.0, 40.0);
+        let (mut failed, left, mid, right, _) = bridge_with_bypass(80, 1.5, 40.0, 40.0);
         protect_flanks(&mut failed, left, right);
         failed.set_resolver_state(ResolverLifecycleState::Failed);
         let stats = simplify_graph_with(&mut failed, &params());
@@ -1743,7 +2428,8 @@ mod tests {
         assert!(points_at(&failed, left, mid));
         assert!(points_at(&failed, mid, right));
 
-        let (mut fresh, _left, mid, _right) = bridge(80, 1.5, 40.0, 40.0);
+        let (mut fresh, left, mid, right, _) = bridge_with_bypass(80, 1.5, 40.0, 40.0);
+        protect_flanks(&mut fresh, left, right);
         fresh.set_resolver_state(ResolverLifecycleState::NeverRun);
         let stats = simplify_graph_with(&mut fresh, &params());
         assert!(fresh.nodes[mid as usize].is_deleted);
@@ -1850,5 +2536,880 @@ mod tests {
             "isolate simplification changed the 3-unitig repeat junction: {:?}",
             stats
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Wave M1C tests: Fixture #1, Fixture #2, isolated bare circle
+    // preservation, and M1C-04 controls (010.1, 010.2, 010.3, 010.4).
+    // ------------------------------------------------------------------
+
+    fn canonical_seq(seq: &[u8]) -> Vec<u8> {
+        let rc = reverse_complement_ascii(seq);
+        if rc < seq.to_vec() {
+            rc
+        } else {
+            seq.to_vec()
+        }
+    }
+
+    #[test]
+    fn test_m1c03_fixture1_internal_connector_bidirected_recompaction() {
+        // M1C-03 Fixture #1: at k=3,
+        //   GGAA, TTAA -> AACT -> CTGA -> GATC -> TCGC -> GCAA, GCTT
+        // with 2-base overlaps and distinct known external supports.
+        let run_case = |flip_mask: u8, perm: [usize; 8]| {
+            let mut graph = CdbgGraph::new(3);
+            let logical_seqs: [&[u8]; 8] = [
+                b"GGAA", // 0: L1
+                b"TTAA", // 1: L2
+                b"AACT", // 2: C1
+                b"CTGA", // 3: C2
+                b"GATC", // 4: C3
+                b"TCGC", // 5: C4
+                b"GCAA", // 6: R1
+                b"GCTT", // 7: R2
+            ];
+            let mut handles = [DirUnitigId::new(0, false); 8];
+            for &logical_idx in &perm {
+                let flipped = ((flip_mask >> logical_idx) & 1) == 1;
+                let seq = if flipped {
+                    reverse_complement_ascii(logical_seqs[logical_idx])
+                } else {
+                    logical_seqs[logical_idx].to_vec()
+                };
+                let id = add_node(&mut graph, 20.0, &seq);
+                handles[logical_idx] = DirUnitigId::new(id, flipped);
+            }
+
+            // External branches with distinct supports 11, 13, 17, 19.
+            link_dir(&mut graph, handles[0], handles[2], 2, 11);
+            link_dir(&mut graph, handles[1], handles[2], 2, 13);
+            link_dir(&mut graph, handles[2], handles[3], 2, 21);
+            link_dir(&mut graph, handles[3], handles[4], 2, 22);
+            link_dir(&mut graph, handles[4], handles[5], 2, 23);
+            link_dir(&mut graph, handles[5], handles[6], 2, 17);
+            link_dir(&mut graph, handles[5], handles[7], 2, 19);
+
+            assert_valid_bidirected_graph(&graph);
+            assert!(recompact_graph(&mut graph));
+            assert_valid_bidirected_graph(&graph);
+            assert!(
+                !recompact_graph(&mut graph),
+                "second recompact_graph invocation must return false (fixed point)"
+            );
+
+            // 5 live nodes remain: L1, L2, contracted center, R1, R2.
+            assert_eq!(graph.num_active_nodes(), 5);
+            let center_id = (0..graph.nodes.len() as u32)
+                .find(|&id| {
+                    !graph.nodes[id as usize].is_deleted
+                        && id != handles[0].id()
+                        && id != handles[1].id()
+                        && id != handles[6].id()
+                        && id != handles[7].id()
+                })
+                .expect("contracted central connector must exist");
+            let center_seq = graph.get_unitig_seq(center_id);
+            assert_eq!(
+                canonical_seq(&center_seq),
+                canonical_seq(b"AACTGATCGC"),
+                "central 4 nodes must contract to AACTGATCGC (up to RC)"
+            );
+
+            // Verify all 4 branch-to-branch spellings and exact external supports.
+            let expected_spellings: BTreeSet<Vec<u8>> = [
+                b"GGAACTGATCGCAA".as_slice(),
+                b"GGAACTGATCGCTT".as_slice(),
+                b"TTAACTGATCGCAA".as_slice(),
+                b"TTAACTGATCGCTT".as_slice(),
+            ]
+            .into_iter()
+            .map(canonical_seq)
+            .collect();
+
+            let mut observed_spellings: BTreeSet<Vec<u8>> = BTreeSet::new();
+            for (l_idx, l_sup) in [(0usize, 11u32), (1, 13)] {
+                let lh = handles[l_idx];
+                let l_edges = graph.nodes[lh.id() as usize].edges(lh.is_rc());
+                assert_eq!(l_edges.len(), 1);
+                assert_eq!(l_edges[0].support, l_sup);
+                assert_eq!(l_edges[0].overlap_k, 2);
+                let ch = l_edges[0].target;
+                assert_eq!(ch.id(), center_id);
+
+                let c_edges = graph.nodes[ch.id() as usize].edges(ch.is_rc());
+                assert_eq!(c_edges.len(), 2);
+                for (r_idx, r_sup) in [(6usize, 17u32), (7, 19)] {
+                    let rh = handles[r_idx];
+                    let e = c_edges
+                        .iter()
+                        .find(|e| e.target == rh)
+                        .expect("outgoing branch must survive");
+                    assert_eq!(e.support, r_sup);
+                    assert_eq!(e.overlap_k, 2);
+
+                    let mut spelled = graph.get_stranded_seq(lh);
+                    let cs = graph.get_stranded_seq(ch);
+                    let rs = graph.get_stranded_seq(rh);
+                    spelled.extend_from_slice(&cs[2..]);
+                    spelled.extend_from_slice(&rs[2..]);
+                    observed_spellings.insert(canonical_seq(&spelled));
+                }
+            }
+            assert_eq!(observed_spellings, expected_spellings);
+        };
+
+        // Baseline forward orientation, natural ID order.
+        run_case(0b0000_0000, [0, 1, 2, 3, 4, 5, 6, 7]);
+        // RC-stored internal nodes forcing `- -> +` and `+ -> -` joins.
+        run_case(0b0010_1100, [0, 1, 2, 3, 4, 5, 6, 7]);
+        // Permuted IDs + flipped orientations across branches and center.
+        run_case(0b1011_0101, [5, 7, 2, 0, 4, 6, 1, 3]);
+    }
+
+    #[test]
+    fn test_m1c03_fixture2_coverage_rewiring_and_special_topologies() {
+        // (a) o = k - 1 = 2: AAAC (2x) + ACGG (8x) -> AAACGG, len 6, cov 5.0.
+        for (flip_u, flip_v) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut g = CdbgGraph::new(3);
+            let su = if flip_u {
+                reverse_complement_ascii(b"AAAC")
+            } else {
+                b"AAAC".to_vec()
+            };
+            let sv = if flip_v {
+                reverse_complement_ascii(b"ACGG")
+            } else {
+                b"ACGG".to_vec()
+            };
+            let u = add_node(&mut g, 2.0, &su);
+            let v = add_node(&mut g, 8.0, &sv);
+            let hu = DirUnitigId::new(u, flip_u);
+            let hv = DirUnitigId::new(v, flip_v);
+            link_dir(&mut g, hu, hv, 2, 15);
+            assert!(recompact_graph(&mut g));
+            assert_valid_bidirected_graph(&g);
+            assert!(!recompact_graph(&mut g));
+            assert_eq!(g.num_active_nodes(), 1);
+            let surv = g.nodes.iter().find(|n| !n.is_deleted).unwrap();
+            assert_eq!(surv.seq_len, 6);
+            assert_eq!(
+                canonical_seq(&g.get_unitig_seq(surv.id)),
+                canonical_seq(b"AAACGG")
+            );
+            assert!(
+                (surv.kmer_cov - 5.0).abs() < 1e-6,
+                "expected exact 5.0, got {} (flip_u={flip_u}, flip_v={flip_v})",
+                surv.kmer_cov
+            );
+        }
+
+        // (b) o = k = 3: AAAC (2x) + AACGG (8x) -> AAACGG, len 6, cov 5.75.
+        for (flip_u, flip_v) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut g = CdbgGraph::new(3);
+            let su = if flip_u {
+                reverse_complement_ascii(b"AAAC")
+            } else {
+                b"AAAC".to_vec()
+            };
+            let sv = if flip_v {
+                reverse_complement_ascii(b"AACGG")
+            } else {
+                b"AACGG".to_vec()
+            };
+            let u = add_node(&mut g, 2.0, &su);
+            let v = add_node(&mut g, 8.0, &sv);
+            let hu = DirUnitigId::new(u, flip_u);
+            let hv = DirUnitigId::new(v, flip_v);
+            link_dir(&mut g, hu, hv, 3, 19);
+            assert!(recompact_graph(&mut g));
+            assert_valid_bidirected_graph(&g);
+            assert!(!recompact_graph(&mut g));
+            assert_eq!(g.num_active_nodes(), 1);
+            let surv = g.nodes.iter().find(|n| !n.is_deleted).unwrap();
+            assert_eq!(surv.seq_len, 6);
+            assert_eq!(
+                canonical_seq(&g.get_unitig_seq(surv.id)),
+                canonical_seq(b"AAACGG")
+            );
+            assert!(
+                (surv.kmer_cov - 5.75).abs() < 1e-6,
+                "expected exact 5.75, got {} (flip_u={flip_u}, flip_v={flip_v})",
+                surv.kmer_cov
+            );
+        }
+
+        // (c) 2-node cycle becomes an ordinary self-loop pair preserving original overlap & support.
+        let mut cyc = CdbgGraph::new(3);
+        let a = add_node(&mut cyc, 10.0, b"AACG");
+        let b = add_node(&mut cyc, 14.0, b"CGAA");
+        link_dir(
+            &mut cyc,
+            DirUnitigId::new(a, false),
+            DirUnitigId::new(b, false),
+            2,
+            11,
+        );
+        link_dir(
+            &mut cyc,
+            DirUnitigId::new(b, false),
+            DirUnitigId::new(a, false),
+            2,
+            23,
+        );
+        assert_valid_bidirected_graph(&cyc);
+        assert!(recompact_graph(&mut cyc));
+        assert_valid_bidirected_graph(&cyc);
+        assert!(!recompact_graph(&mut cyc));
+        assert_eq!(cyc.num_active_nodes(), 1);
+        let surv = cyc.nodes.iter().find(|n| !n.is_deleted).unwrap();
+        assert!(!surv.is_circular);
+        assert_eq!(surv.edges_fwd.len(), 1);
+        assert_eq!(surv.edges_rev.len(), 1);
+        assert_eq!(
+            surv.edges_fwd[0],
+            GraphEdge::with_support(DirUnitigId::new(surv.id, false), 2, 23)
+        );
+        assert_eq!(
+            surv.edges_rev[0],
+            GraphEdge::with_support(DirUnitigId::new(surv.id, true), 2, 23)
+        );
+
+        // (d) Hairpin `y -> ~y` becomes a self-reciprocal arc `x -> ~x` on survivor.
+        // For y = "AACG", suffix(y,2) = "CG" and ~y = "CGTT" has prefix "CG".
+        let mut hp = CdbgGraph::new(3);
+        let u = add_node(&mut hp, 10.0, b"TTAA");
+        let v = add_node(&mut hp, 12.0, b"AACG");
+        link_dir(
+            &mut hp,
+            DirUnitigId::new(u, false),
+            DirUnitigId::new(v, false),
+            2,
+            17,
+        );
+        // Self-reciprocal hairpin v+ -> v- over `CG`.
+        link_dir(
+            &mut hp,
+            DirUnitigId::new(v, false),
+            DirUnitigId::new(v, true),
+            2,
+            29,
+        );
+        assert_valid_bidirected_graph(&hp);
+        assert!(recompact_graph(&mut hp));
+        assert_valid_bidirected_graph(&hp);
+        assert!(!recompact_graph(&mut hp));
+        assert_eq!(hp.num_active_nodes(), 1);
+        let surv = hp.nodes.iter().find(|n| !n.is_deleted).unwrap();
+        assert_eq!(
+            surv.edges_fwd[0],
+            GraphEdge::with_support(DirUnitigId::new(surv.id, true), 2, 29)
+        );
+    }
+
+    #[test]
+    fn test_m1c02_simplify_preserves_isolated_bare_circle() {
+        let mut graph = CdbgGraph::new(31);
+        let period: Vec<u8> = (0..120).map(|i| b"ACGT"[i % 4]).collect();
+        let cid = add_node(&mut graph, 1.5, &period);
+        bare_circle_loops(&mut graph, cid, 27);
+        let anchor = add_len(&mut graph, 2000, 100.0);
+        add_connected_fillers(&mut graph, anchor, 10);
+
+        let stats = simplify_graph_with(&mut graph, &SimplifyParams::isolate(150, 4.0));
+        assert!(!graph.nodes[cid as usize].is_deleted);
+        assert!(graph.nodes[cid as usize].is_circular);
+        assert_eq!(graph.get_unitig_seq(cid), period);
+        assert_eq!(
+            graph.nodes[cid as usize].edges_fwd.as_slice(),
+            &[GraphEdge::with_support(DirUnitigId::new(cid, false), 0, 27)]
+        );
+        assert_eq!(
+            graph.nodes[cid as usize].edges_rev.as_slice(),
+            &[GraphEdge::with_support(DirUnitigId::new(cid, true), 0, 27)]
+        );
+        assert_eq!(stats.removed_isolated_count, 0);
+        assert_eq!(stats.removed_relative_dead_ends, 0);
+        assert_valid_bidirected_graph(&graph);
+    }
+
+    #[test]
+    fn test_m1c04_ec_live_oriented_bypass_and_budget_controls() {
+        let p = SimplifyParams::isolate(150, 4.0);
+
+        // (1) Sole shallow bridge U(50x) -> B(250 bp, 3x) -> V(50x): EC deletes 0.
+        let (mut sole, _u, b, _v) = bridge(250, 3.0, 50.0, 50.0);
+        assert_eq!(remove_erroneous_connections(&mut sole, &p), (0, 0));
+        assert!(!sole.nodes[b as usize].is_deleted);
+
+        // (2) Add valid parallel path U -> P(250 bp, 50x) -> V: exactly B deleted.
+        let mut with_p = sole.clone();
+        let p_node = add_len(&mut with_p, 250, 50.0);
+        link(&mut with_p, 0, p_node);
+        link(&mut with_p, p_node, 2);
+        assert_eq!(remove_erroneous_connections(&mut with_p, &p), (1, 250));
+        assert!(with_p.nodes[b as usize].is_deleted);
+        assert!(!with_p.nodes[p_node as usize].is_deleted);
+        assert_valid_bidirected_graph(&with_p);
+
+        // (3) Reversed storage orientations (RC-stored B and P): still proves bypass & deletes B.
+        let mut rev_g = CdbgGraph::new(31);
+        let u_seq = vec![b'A'; 500];
+        let b_seq = vec![b'A'; 250];
+        let p_seq = vec![b'A'; 250];
+        let v_seq = vec![b'A'; 500];
+        let u = add_node(&mut rev_g, 50.0, &u_seq);
+        let b_rc = add_node(&mut rev_g, 3.0, &reverse_complement_ascii(&b_seq));
+        let p_rc = add_node(&mut rev_g, 50.0, &reverse_complement_ascii(&p_seq));
+        let v = add_node(&mut rev_g, 50.0, &v_seq);
+        let ov = 30u8;
+        link_dir(
+            &mut rev_g,
+            DirUnitigId::new(u, false),
+            DirUnitigId::new(b_rc, true),
+            ov,
+            10,
+        );
+        link_dir(
+            &mut rev_g,
+            DirUnitigId::new(b_rc, true),
+            DirUnitigId::new(v, false),
+            ov,
+            10,
+        );
+        link_dir(
+            &mut rev_g,
+            DirUnitigId::new(u, false),
+            DirUnitigId::new(p_rc, true),
+            ov,
+            10,
+        );
+        link_dir(
+            &mut rev_g,
+            DirUnitigId::new(p_rc, true),
+            DirUnitigId::new(v, false),
+            ov,
+            10,
+        );
+        assert_valid_bidirected_graph(&rev_g);
+        assert_eq!(remove_erroneous_connections(&mut rev_g, &p), (1, 250));
+        assert!(rev_g.nodes[b_rc as usize].is_deleted);
+
+        // (4) Arrival at `~V` only does NOT qualify as a bypass from U to V.
+        let mut wrong_v = CdbgGraph::new(31);
+        let u_s: Vec<u8> = [vec![b'C'; 470], vec![b'A'; 30]].concat();
+        let b_s: Vec<u8> = [vec![b'A'; 30], vec![b'G'; 190], vec![b'T'; 30]].concat();
+        let v_s: Vec<u8> = [vec![b'T'; 30], vec![b'C'; 440], vec![b'G'; 30]].concat();
+        // ~V starts with RC(G^30) = C^30.
+        let p_to_vtwin: Vec<u8> = [vec![b'A'; 30], vec![b'G'; 190], vec![b'C'; 30]].concat();
+        let u = add_node(&mut wrong_v, 50.0, &u_s);
+        let b = add_node(&mut wrong_v, 3.0, &b_s);
+        let v = add_node(&mut wrong_v, 50.0, &v_s);
+        let pw = add_node(&mut wrong_v, 50.0, &p_to_vtwin);
+        link_dir(
+            &mut wrong_v,
+            DirUnitigId::new(u, false),
+            DirUnitigId::new(b, false),
+            30,
+            10,
+        );
+        link_dir(
+            &mut wrong_v,
+            DirUnitigId::new(b, false),
+            DirUnitigId::new(v, false),
+            30,
+            10,
+        );
+        link_dir(
+            &mut wrong_v,
+            DirUnitigId::new(u, false),
+            DirUnitigId::new(pw, false),
+            30,
+            10,
+        );
+        link_dir(
+            &mut wrong_v,
+            DirUnitigId::new(pw, false),
+            DirUnitigId::new(v, true),
+            30,
+            10,
+        );
+        assert_valid_bidirected_graph(&wrong_v);
+        assert_eq!(remove_erroneous_connections(&mut wrong_v, &p), (0, 0));
+        assert!(!wrong_v.nodes[b as usize].is_deleted);
+
+        // (5) Deleted intermediate on bypass -> B survives.
+        let mut del_mid = sole.clone();
+        let p_dead = add_len(&mut del_mid, 250, 50.0);
+        link(&mut del_mid, 0, p_dead);
+        link(&mut del_mid, p_dead, 2);
+        del_mid.nodes[p_dead as usize].is_deleted = true;
+        assert_eq!(remove_erroneous_connections(&mut del_mid, &p), (0, 0));
+
+        // (6) Route through `~B` only -> both handles of B excluded -> B survives.
+        let mut via_btwin = sole.clone();
+        let d1 = add_len(&mut via_btwin, 60, 50.0);
+        let d2 = add_len(&mut via_btwin, 60, 50.0);
+        link_dir(
+            &mut via_btwin,
+            DirUnitigId::new(0, false),
+            DirUnitigId::new(d1, false),
+            30,
+            10,
+        );
+        link_dir(
+            &mut via_btwin,
+            DirUnitigId::new(d1, false),
+            DirUnitigId::new(b, true),
+            30,
+            10,
+        );
+        link_dir(
+            &mut via_btwin,
+            DirUnitigId::new(b, true),
+            DirUnitigId::new(d2, false),
+            30,
+            10,
+        );
+        link_dir(
+            &mut via_btwin,
+            DirUnitigId::new(d2, false),
+            DirUnitigId::new(2, false),
+            30,
+            10,
+        );
+        assert_eq!(remove_erroneous_connections(&mut via_btwin, &p), (0, 0));
+
+        // (7) Cyclic detour without exit to V -> terminates & B survives.
+        let mut cyc = sole.clone();
+        let c1 = add_len(&mut cyc, 60, 50.0);
+        let c2 = add_len(&mut cyc, 60, 50.0);
+        link(&mut cyc, 0, c1);
+        link(&mut cyc, c1, c2);
+        link(&mut cyc, c2, c1);
+        assert_eq!(remove_erroneous_connections(&mut cyc, &p), (0, 0));
+
+        // (8) Span-limit boundary: span_limit = 2 * 309 = 618.
+        // Cost through P(len L) with o=30: (L - 30) + (31 - 30) = L - 29.
+        // At L = 647 -> cost = 618 (exact boundary: passes); at L = 648 -> cost = 619 (fails).
+        let mut at_span = sole.clone();
+        let p_ok = add_len(&mut at_span, 647, 50.0);
+        link(&mut at_span, 0, p_ok);
+        link(&mut at_span, p_ok, 2);
+        assert_eq!(remove_erroneous_connections(&mut at_span, &p), (1, 250));
+
+        let mut over_span = sole.clone();
+        let p_far = add_len(&mut over_span, 648, 50.0);
+        link(&mut over_span, 0, p_far);
+        link(&mut over_span, p_far, 2);
+        assert_eq!(remove_erroneous_connections(&mut over_span, &p), (0, 0));
+
+        // (9) Handle-budget boundary (256 distinct oriented handles):
+        // Chain U -> N_1 -> ... -> N_m -> V with o=k=31 and len=31 (step cost 0 per hop!).
+        // Distinct handles: U + m internal + V = m + 2.
+        // m = 254 -> 256 handles (passes); m = 255 -> 257 handles (fails).
+        let build_chain = |m: usize| -> (CdbgGraph, u32) {
+            let mut g = CdbgGraph::new(31);
+            let u = add_len(&mut g, 500, 50.0);
+            let b = add_len(&mut g, 250, 3.0);
+            let v = add_len(&mut g, 500, 50.0);
+            link(&mut g, u, b);
+            link(&mut g, b, v);
+            let mut prev = u;
+            for _ in 0..m {
+                let mid_n = add_len(&mut g, 31, 50.0);
+                link_dir(
+                    &mut g,
+                    DirUnitigId::new(prev, false),
+                    DirUnitigId::new(mid_n, false),
+                    31,
+                    10,
+                );
+                prev = mid_n;
+            }
+            link_dir(
+                &mut g,
+                DirUnitigId::new(prev, false),
+                DirUnitigId::new(v, false),
+                31,
+                10,
+            );
+            (g, b)
+        };
+        let (mut h_ok, b_ok) = build_chain(254);
+        assert_eq!(remove_erroneous_connections(&mut h_ok, &p), (1, 250));
+        assert!(h_ok.nodes[b_ok as usize].is_deleted);
+
+        let (mut h_over, b_over) = build_chain(255);
+        assert_eq!(remove_erroneous_connections(&mut h_over, &p), (0, 0));
+        assert!(!h_over.nodes[b_over as usize].is_deleted);
+
+        // (10) Arc-budget boundary (1,024 examined arcs):
+        // Build 32-node complete bipartite layer of cost 0 before reaching V (32*32 = 1024 arcs).
+        let mut arc_over = CdbgGraph::new(31);
+        let u = add_len(&mut arc_over, 500, 50.0);
+        let b = add_len(&mut arc_over, 250, 3.0);
+        let v = add_len(&mut arc_over, 500, 50.0);
+        link(&mut arc_over, u, b);
+        link(&mut arc_over, b, v);
+        let mut layer1 = Vec::new();
+        let mut layer2 = Vec::new();
+        for _ in 0..34 {
+            let n1 = add_len(&mut arc_over, 31, 50.0);
+            link_dir(
+                &mut arc_over,
+                DirUnitigId::new(u, false),
+                DirUnitigId::new(n1, false),
+                31,
+                10,
+            );
+            layer1.push(n1);
+        }
+        for _ in 0..34 {
+            let n2 = add_len(&mut arc_over, 32, 50.0); // cost 1 > 0 so all layer1 nodes expand first
+            layer2.push(n2);
+        }
+        for &n1 in &layer1 {
+            for &n2 in &layer2 {
+                link_dir(
+                    &mut arc_over,
+                    DirUnitigId::new(n1, false),
+                    DirUnitigId::new(n2, false),
+                    31,
+                    10,
+                );
+            }
+        }
+        // Only the last layer2 node connects to V, well past 1,024 examined arcs (34*34 = 1,156).
+        link_dir(
+            &mut arc_over,
+            DirUnitigId::new(*layer2.last().unwrap(), false),
+            DirUnitigId::new(v, false),
+            31,
+            10,
+        );
+        assert_eq!(remove_erroneous_connections(&mut arc_over, &p), (0, 0));
+        assert!(!arc_over.nodes[b as usize].is_deleted);
+
+        // (11) Mutually alternative shallow bridges: at least one live connection survives.
+        let mut mutual = sole.clone();
+        let b2 = add_len(&mut mutual, 250, 3.0);
+        link(&mut mutual, 0, b2);
+        link(&mut mutual, b2, 2);
+        let (removed, _) = remove_erroneous_connections(&mut mutual, &p);
+        assert_eq!(
+            removed, 1,
+            "exactly one shallow bridge removed; the other must survive"
+        );
+        assert!(mutual.nodes[b as usize].is_deleted ^ mutual.nodes[b2 as usize].is_deleted);
+    }
+
+    #[test]
+    fn test_m1c04_rde_component_local_and_invalidation_controls() {
+        let p = SimplifyParams::isolate(150, 4.0);
+
+        // (1) Chromosome component (10 x 1 kb 100x + 250 bp 15x dead-end tip)
+        //     vs separate low-copy plasmid component (12 x 250 bp 15x with exposed end)
+        //     vs closed circular plasmid (2000 bp 15x).
+        //     ONLY the chromosomal tip is deleted!
+        let mut g = CdbgGraph::new(31);
+        let c0 = add_len(&mut g, 1000, 100.0);
+        for _ in 1..10 {
+            let ci = add_len(&mut g, 1000, 100.0);
+            link(&mut g, ci, c0);
+        }
+        let chrom_tip = add_len(&mut g, 250, 15.0);
+        link(&mut g, c0, chrom_tip);
+        let chrom_eq = add_len(&mut g, 250, 25.0); // exact equality 0.25 * 100 = 25.0 survives!
+        link(&mut g, c0, chrom_eq);
+
+        // Separate 12-node low-copy plasmid component (all 15x, exposed end).
+        let mut p_nodes = Vec::new();
+        for _ in 0..12 {
+            p_nodes.push(add_len(&mut g, 250, 15.0));
+        }
+        for w in p_nodes.windows(2) {
+            link(&mut g, w[0], w[1]);
+        }
+
+        // Separate closed circular plasmid (15x).
+        let circ = add_len(&mut g, 2000, 15.0);
+        bare_circle_loops(&mut g, circ, 15);
+
+        let (removed, bp) = filter_relative_dead_ends(&mut g, &p);
+        assert_eq!((removed, bp), (1, 250));
+        assert!(g.nodes[chrom_tip as usize].is_deleted);
+        assert!(
+            !g.nodes[chrom_eq as usize].is_deleted,
+            "equality at 25x must survive"
+        );
+        assert!(p_nodes.iter().all(|&id| !g.nodes[id as usize].is_deleted));
+        assert!(!g.nodes[circ as usize].is_deleted);
+
+        // (2) Component split invalidation: deleting an internal low-cov bridge
+        //     node splits one 14-node component into two 6- and 7-node pieces (<10 each),
+        //     so a shallow dead end in the second piece is skipped!
+        let mut split_g = CdbgGraph::new(31);
+        let left_hub = add_len(&mut split_g, 1000, 100.0);
+        for _ in 0..5 {
+            let n = add_len(&mut split_g, 1000, 100.0);
+            link(&mut split_g, n, left_hub);
+        }
+        // Create a dead-end-on-one-side node (or parallel-arm-like bridge? Wait: RDE
+        // deletes a node if `already_dead_end || change <= 0`. A node with 2 neighbors
+        // on `edges_fwd` and 0 on `edges_rev` IS `already_dead_end` AND splits the
+        // component when deleted!).
+        let splitter = add_len(&mut split_g, 200, 10.0); // id = 6
+        let right_hub = add_len(&mut split_g, 1000, 100.0);
+        for _ in 0..5 {
+            let n = add_len(&mut split_g, 1000, 100.0);
+            link(&mut split_g, n, right_hub);
+        }
+        let right_tip = add_len(&mut split_g, 200, 10.0); // higher ID than splitter!
+        link(&mut split_g, right_hub, right_tip);
+        // Connect splitter.edges_fwd to BOTH left_hub and right_hub (splitter.edges_rev is empty!).
+        link(&mut split_g, splitter, left_hub);
+        link(&mut split_g, splitter, right_hub);
+
+        let (removed, bp) = filter_relative_dead_ends(&mut split_g, &p);
+        assert_eq!((removed, bp), (1, 200));
+        assert!(split_g.nodes[splitter as usize].is_deleted);
+        assert!(
+            !split_g.nodes[right_tip as usize].is_deleted,
+            "split reduced surviving piece below 10 nodes; right_tip must be skipped"
+        );
+
+        // (3) Same-component eligible count dropping from 10 to 9:
+        //     10 eligible nodes total (8 deep 1 kb 100x + 2 shallow 200 bp 10x tips).
+        //     Deleting the first tip drops non-circular count 10 -> 9 -> second tip skipped!
+        let mut drop10 = CdbgGraph::new(31);
+        let hub = add_len(&mut drop10, 1000, 100.0);
+        for _ in 1..8 {
+            let n = add_len(&mut drop10, 1000, 100.0);
+            link(&mut drop10, n, hub);
+        }
+        let tip1 = add_len(&mut drop10, 200, 10.0);
+        let tip2 = add_len(&mut drop10, 200, 10.0);
+        link(&mut drop10, hub, tip1);
+        link(&mut drop10, hub, tip2);
+        let (removed, bp) = filter_relative_dead_ends(&mut drop10, &p);
+        assert_eq!((removed, bp), (1, 200));
+        assert!(drop10.nodes[tip1 as usize].is_deleted);
+        assert!(
+            !drop10.nodes[tip2 as usize].is_deleted,
+            "dropping component count 10 -> 9 must invalidate and skip tip2"
+        );
+
+        // (4) Same-component top-ten median shift (`NOTE-04`):
+        //     Component has 11 connected nodes:
+        //       - 6 nodes of len 500, cov 100.0 (total 3000 bp)
+        //       - 4 nodes of len 450, cov 10.0 (total 1800 bp) -> initial top-10 has
+        //         4x 450 bp (10x) + 6x 500 bp (100x) = 4800 bp -> median = 100.0!
+        //       - 1 node of len 440, cov 20.0 (id > first 450 bp tip)
+        //     Wait: let's construct a case where deleting a top-10 node LOWERS the
+        //     median from 100.0 down to 20.0, so a later 10x tip survives!
+        //     Initial 11 nodes:
+        //       - 1 tip (id=0): len 480, cov 10.0 (in top-10, < 0.25*100 -> DELETED!)
+        //         Wait: if id=0 is 10x and deleted, remaining top-10 has MORE 100x weight!
+        //       Instead, make initial median = 100.0 (cutoff 25.0), and make id=0 a 480 bp
+        //       20x dead-end tip (in top-10, 20 < 25 -> deleted!), and the 11th node that
+        //       enters top-10 has len 470, cov 10.0? Wait: replacing 480@20x with 470@10x
+        //       keeps low-cov weight almost identical.
+        //       To make deleting a top-10 node RAISE the median from 40.0 (cutoff 10.0) to
+        //       100.0 (cutoff 25.0):
+        //       Initial 11 nodes (all connected):
+        //         - tip_a (len 490, cov 5.0) — in top 10, 5.0 < 0.25 * 40.0 = 10.0 -> DELETED!
+        //         - 5 nodes (len 1000, cov 40.0) -> 5000 bp
+        //         - 4 nodes (len 1000, cov 100.0) -> 4000 bp
+        //         - replacement node (len 480, cov 100.0) -> enters top-10 after tip_a deleted!
+        //         Wait: 4*1000 + 480 = 4480 < 5000, still 40.0.
+        //       Make 5 nodes len 1000 cov 100.0 (5000 bp), 4 nodes len 1000 cov 40.0 (4000 bp),
+        //       tip_a len 490 cov 5.0 (490 bp, in top-10), replacement len 480 cov 100.0 (480 bp):
+        //         Wait: total = 9490, half = 4745 -> 490 (5x) + 4000 (40x) = 4490 < 4745 -> median 100.
+        //       Instead make 4 nodes len 1000 cov 40.0 (4000 bp) + 1 node len 600 cov 40.0 (600 bp)
+        //       + tip_a len 490 cov 5.0 (490 bp) = 5090 bp <= 40x vs 4 nodes len 1000 cov 100.0 (4000 bp)!
+        //         Initial top-10 (total 9090, half 4545): 490 + 4600 = 5090 >= 4545 -> median = 40.0 (cutoff = 10.0)!
+        //         Add 2 nodes of len 480, cov 100.0? Wait: only 1 replacement enters top-10:
+        //         Make 4 nodes len 1000 cov 100.0 (4000 bp) + 1 node len 490 cov 100.0 (not in top-10 yet? no, 485 bp!)
+        //         Let's check weights with 5 nodes @ 100x? No:
+        //         Initial top-10:
+        //           - tip_a: 490 bp @ 5.0x (1 node)
+        //           - 4 nodes: 1000 bp @ 40.0x (4000 bp)  -> cum(<=40x) = 4490
+        //           - 1 node: 495 bp @ 40.0x -> cum(<=40x) = 4985
+        //           - 4 nodes: 1000 bp @ 100.0x (4000 bp) -> total = 8985, half = 4493!
+        //         Check initial median: 490 + 4495 = 4985 >= 4493 -> INITIAL MEDIAN = 40.0 (cutoff 10.0)!
+        //         Now delete tip_a (5.0 < 10.0)!
+        //         Replacement (11th node) is 480 bp @ 100.0x (not a dead end)!
+        //         New top-10:
+        //           - 4x1000 + 495 = 4495 bp @ 40.0x
+        //           - 4x1000 + 480 = 4480 bp @ 100.0x -> total = 8975, half = 4488! Still 4495 >= 4488.
+        //         Change the 495 bp @ 40x to 480 bp @ 40x, and tip_a to 490 bp @ 5x, replacement to 475 bp @ 100x:
+        //           Wait: 4000 + 480 = 4480 bp @ 40x; 4000 + 475 = 4475 bp @ 100x.
+        //           Make 4x1000 + 490 = 4490 @ 100x (5 nodes!), 4x1000 = 4000 @ 40x (4 nodes!),
+        //           tip_a = 495 @ 5x (1 node) -> total = 8985, half = 4493:
+        //           cum(<=40x) = 495 + 4000 = 4495 >= 4493 -> INITIAL MEDIAN = 40.0 (cutoff 10.0)!
+        //           Replacement = 480 @ 100x!
+        //           After deleting tip_a:
+        //           cum(<=40x) = 4000; 100x weight = 4490 + 480 = 4970; total = 8970, half = 4485!
+        //           4000 < 4485 -> REFRESHED MEDIAN = 100.0 (cutoff 25.0)!!
+        //         Then tip_b (id > tip_a, len 200, cov 15.0) was >= 10.0 initially,
+        //         but is < 25.0 under the refreshed median -> DELETED!
+        let mut shift = CdbgGraph::new(31);
+        let tip_a = add_len(&mut shift, 495, 5.0);
+        let hub = add_len(&mut shift, 1000, 100.0);
+        link(&mut shift, hub, tip_a);
+        for _ in 1..4 {
+            let n = add_len(&mut shift, 1000, 100.0);
+            link(&mut shift, n, hub);
+        }
+        let n100_5 = add_len(&mut shift, 490, 100.0);
+        link(&mut shift, n100_5, hub);
+        for _ in 0..4 {
+            let n = add_len(&mut shift, 1000, 40.0);
+            link(&mut shift, n, hub);
+        }
+        let repl = add_len(&mut shift, 480, 100.0);
+        link(&mut shift, repl, hub);
+        let tip_b = add_len(&mut shift, 200, 15.0);
+        link(&mut shift, hub, tip_b);
+
+        let (removed, bp) = filter_relative_dead_ends(&mut shift, &p);
+        assert_eq!(
+            (removed, bp),
+            (2, 495 + 200),
+            "deleting top-10 tip_a must refresh median 40 -> 100 so tip_b (15x < 25x) is deleted in the same pass"
+        );
+        assert!(shift.nodes[tip_a as usize].is_deleted);
+        assert!(shift.nodes[tip_b as usize].is_deleted);
+    }
+
+    #[test]
+    fn test_m1c04_completed_sibling_tip_dispatch_controls() {
+        // Equal-depth short siblings (5x, 5x; len 40 bp) off a high-depth
+        // predecessor (40x, 500 bp): predecessor test (`40 >= 3 * 5`) clips both,
+        // sibling test (`5 * 2 < 5` false) preserves both!
+        let make_disagree = |flip_pred: bool| -> (CdbgGraph, u32, u32, u32) {
+            let mut g = CdbgGraph::new(31);
+            let pred = add_len(&mut g, 500, 40.0);
+            let t1 = add_len(&mut g, 40, 5.0);
+            let t2 = add_len(&mut g, 40, 5.0);
+            let pred_h = DirUnitigId::new(pred, flip_pred);
+            link_dir(&mut g, pred_h, DirUnitigId::new(t1, false), 30, 10);
+            link_dir(&mut g, pred_h, DirUnitigId::new(t2, false), 30, 10);
+            (g, pred, t1, t2)
+        };
+
+        let mut tip_only = SimplifyParams::isolate(150, 2.0);
+        tip_only.enable_bubble_pop = false;
+        tip_only.enable_erroneous_connections = false;
+        tip_only.enable_isolated_edges = false;
+        tip_only.enable_relative_dead_ends = false;
+
+        for flip_pred in [false, true] {
+            // Completed + use_sibling_tip_test=true: both survive, 0 stats.
+            let (mut g, _, t1, t2) = make_disagree(flip_pred);
+            g.set_resolver_state(ResolverLifecycleState::Completed);
+            let stats = simplify_graph_with(&mut g, &tip_only);
+            assert_eq!(stats.deleted_tips_count, 0);
+            assert!(!g.nodes[t1 as usize].is_deleted);
+            assert!(!g.nodes[t2 as usize].is_deleted);
+
+            // Add a shallow 2x spur beside the 5x siblings (2*2=4 < 5): ONLY spur clipped.
+            let spur = add_len(&mut g, 40, 2.0);
+            link_dir(
+                &mut g,
+                DirUnitigId::new(0, flip_pred),
+                DirUnitigId::new(spur, false),
+                30,
+                10,
+            );
+            let stats = simplify_graph_with(&mut g, &tip_only);
+            assert_eq!(stats.deleted_tips_count, 1);
+            assert_eq!(stats.deleted_tips_bp, 40);
+            assert!(g.nodes[spur as usize].is_deleted);
+            assert!(!g.nodes[t1 as usize].is_deleted);
+            assert!(!g.nodes[t2 as usize].is_deleted);
+
+            // Completed + use_sibling_tip_test=false: legacy predecessor test clips both.
+            let (mut g_legacy, _, t1, t2) = make_disagree(flip_pred);
+            g_legacy.set_resolver_state(ResolverLifecycleState::Completed);
+            let mut legacy_p = tip_only.clone();
+            legacy_p.use_sibling_tip_test = false;
+            let stats = simplify_graph_with(&mut g_legacy, &legacy_p);
+            assert_eq!(stats.deleted_tips_count, 2);
+            assert!(g_legacy.nodes[t1 as usize].is_deleted);
+            assert!(g_legacy.nodes[t2 as usize].is_deleted);
+
+            // Completed + enable_tip_clip=false: 0 deleted even with shallow spur.
+            let (mut g_off, _, t1, t2) = make_disagree(flip_pred);
+            let spur = add_len(&mut g_off, 40, 1.0);
+            link_dir(
+                &mut g_off,
+                DirUnitigId::new(0, flip_pred),
+                DirUnitigId::new(spur, false),
+                30,
+                10,
+            );
+            g_off.set_resolver_state(ResolverLifecycleState::Completed);
+            let mut off_p = tip_only.clone();
+            off_p.enable_tip_clip = false;
+            let stats = simplify_graph_with(&mut g_off, &off_p);
+            assert_eq!(stats.deleted_tips_count, 0);
+            assert!(!g_off.nodes[spur as usize].is_deleted);
+            assert!(!g_off.nodes[t1 as usize].is_deleted);
+            assert!(!g_off.nodes[t2 as usize].is_deleted);
+        }
+
+        // Running control: immediate no-op.
+        let (mut g_run, _, t1, t2) = make_disagree(false);
+        let spur = add_len(&mut g_run, 40, 1.0);
+        link(&mut g_run, 0, spur);
+        g_run.set_resolver_state(ResolverLifecycleState::Running);
+        assert_eq!(
+            simplify_graph_with(&mut g_run, &tip_only),
+            SimplifyStats::default()
+        );
+        assert!(!g_run.nodes[spur as usize].is_deleted);
+        assert!(!g_run.nodes[t1 as usize].is_deleted);
+        assert!(!g_run.nodes[t2 as usize].is_deleted);
+
+        // Failed control: keeps restricted legacy predecessor test.
+        let (mut g_fail, _, t1, t2) = make_disagree(false);
+        g_fail.set_resolver_state(ResolverLifecycleState::Failed);
+        let stats = simplify_graph_with(&mut g_fail, &tip_only);
+        assert_eq!(stats.deleted_tips_count, 2);
+        assert!(g_fail.nodes[t1 as usize].is_deleted);
+        assert!(g_fail.nodes[t2 as usize].is_deleted);
+    }
+
+    #[test]
+    fn test_m1c04_bulge_guard_lock_in_external_branches() {
+        // 010.4 Bulge Guard lock-in:
+        // (1) Exclusive-arm positive control pops shallow arm.
+        let (mut excl, _fork, major, minor, _sink) = bubble(40.0, 4.0);
+        let (pops, bp, refused) = pop_bubbles_careful(&mut excl, &params());
+        assert_eq!((pops, bp, refused), (1, 60, 0));
+        assert!(excl.nodes[minor as usize].is_deleted);
+        assert!(!excl.nodes[major as usize].is_deleted);
+
+        // (2) External branch on traversed side of shallow arm -> both survive.
+        let (mut trav, _fork, major, minor, _sink) = bubble(40.0, 4.0);
+        let ext_out = add_len(&mut trav, 400, 40.0);
+        link(&mut trav, minor, ext_out);
+        let (pops, _, _) = pop_bubbles_careful(&mut trav, &params());
+        assert_eq!(pops, 0);
+        assert!(!trav.nodes[minor as usize].is_deleted);
+        assert!(!trav.nodes[major as usize].is_deleted);
+        assert!(!trav.nodes[ext_out as usize].is_deleted);
+
+        // (3) Extra entry on opposite side of shallow arm -> both survive.
+        let (mut opp, _fork, major, minor, _sink) = bubble(40.0, 4.0);
+        let ext_in = add_len(&mut opp, 400, 40.0);
+        link(&mut opp, ext_in, minor);
+        let (pops, _, _) = pop_bubbles_careful(&mut opp, &params());
+        assert_eq!(pops, 0);
+        assert!(!opp.nodes[minor as usize].is_deleted);
+        assert!(!opp.nodes[major as usize].is_deleted);
+        assert!(!opp.nodes[ext_in as usize].is_deleted);
     }
 }

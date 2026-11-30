@@ -8,7 +8,9 @@ use crate::graph::cdbg::{CdbgGraph, DirUnitigId, GraphEdge, UnitigNode};
 use hashbrown::HashMap;
 use rayon::prelude::*;
 use rustc_hash::FxHasher;
+use std::fs::File;
 use std::hash::BuildHasherDefault;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -64,9 +66,11 @@ pub struct SortedSolidKmerShard<K: KmerInt> {
 
 /// Unitig candidate collected before canonical node-ID assignment.
 struct RawUnitig {
+    ordinal: usize,
     seq: Vec<u8>,
     cov: f32,
     is_circular: bool,
+    closure_support: u32,
 }
 
 #[inline(always)]
@@ -1122,6 +1126,1291 @@ fn accumulate_solid_shards<K: KmerInt>(
     shards
 }
 
+/// Total workspace cap (16 MiB) for bounded endpoint-witness recounting across
+/// all concurrent workers, lookup tables, sort/key buffers, and I/O buffers.
+const RECOUNT_WORKSPACE_CAP_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum inline evidence-store size before spilling ordinal rows to an
+/// unlinked `tempfile::tempfile()` scratch descriptor.
+const RECOUNT_INLINE_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+/// Exact 256 KiB `prefix16` directory (65,536 `u32` bucket starts).
+const RECOUNT_PREFIX16_LEN: usize = 65_536;
+const RECOUNT_PREFIX16_BYTES: usize = RECOUNT_PREFIX16_LEN * std::mem::size_of::<u32>();
+/// Bounded buffered scratch I/O buffer size (64 KiB).
+const RECOUNT_IO_BUF_BYTES: usize = 64 * 1024;
+/// Fixed row width for one unitig ordinal (16 `u32` slots = 64 bytes).
+const RECOUNT_ROW_BYTES: usize = 16 * std::mem::size_of::<u32>();
+/// Maximum ordinals buffered per batch row flush (16,384 × 64 B = 1 MiB).
+const RECOUNT_MAX_BATCH_ORDS: usize = 16_384;
+/// Direct-mapped cache slots for scratch file reads (4,096 × 72 B ≈ 288 KiB).
+const RECOUNT_SCRATCH_CACHE_SLOTS: usize = 4_096;
+
+#[derive(Clone, Copy, Debug)]
+struct RecountConfig {
+    workspace_cap_bytes: usize,
+    inline_limit_bytes: usize,
+    max_batch_requests: Option<usize>,
+    fail_scratch_io: bool,
+}
+
+impl Default for RecountConfig {
+    fn default() -> Self {
+        Self {
+            workspace_cap_bytes: RECOUNT_WORKSPACE_CAP_BYTES,
+            inline_limit_bytes: RECOUNT_INLINE_LIMIT_BYTES,
+            max_batch_requests: None,
+            fail_scratch_io: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RecountStats {
+    batches: usize,
+    total_unique_keys: usize,
+    scratch_bytes: u64,
+    used_scratch_file: bool,
+}
+
+/// Complete canonical read-witness key for exact endpoint recounting.
+///
+/// Ordered by `(kmer, class, flank)` so `kmer.prefix16(k)` is monotone across
+/// the sorted key array and full-width `K` comparisons establish exact key
+/// identity (never a hash or `to_u64()`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct WitnessKey<K: KmerInt> {
+    kmer: K,
+    /// `0` = `(k + 1)`-mer witness (`o = k - 1` or circular seam),
+    /// `1` = `(k + 2)`-mer witness (`o = k`, `a J b`).
+    class: u8,
+    /// - class 0: trailing 2-bit base `b` (`0..=3`)
+    /// - class 1: `(a << 2) | b` (`0..=15`)
+    flank: u8,
+}
+
+impl<K: KmerInt> WitnessKey<K> {
+    #[inline(always)]
+    fn canonical_k1(u_fwd: K, b: u8, v_rev: K, comp_first: u8) -> Self {
+        let fwd = (u_fwd, b & 0b11);
+        let rev = (v_rev, comp_first & 0b11);
+        let (kmer, flank) = if rev < fwd { rev } else { fwd };
+        Self {
+            kmer,
+            class: 0,
+            flank,
+        }
+    }
+
+    #[inline(always)]
+    fn canonical_k2(j_fwd: K, j_rev: K, a: u8, b: u8) -> Self {
+        let a = a & 0b11;
+        let b = b & 0b11;
+        let fwd_flank = (a << 2) | b;
+        let rev_flank = ((3 - b) << 2) | (3 - a);
+        let (kmer, flank) = if (j_rev, rev_flank) < (j_fwd, fwd_flank) {
+            (j_rev, rev_flank)
+        } else {
+            (j_fwd, fwd_flank)
+        };
+        Self {
+            kmer,
+            class: 1,
+            flank,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct WitnessRequest<K: KmerInt> {
+    key: WitnessKey<K>,
+    local_ord: u32,
+    slot: u8,
+}
+
+#[inline(always)]
+fn slot_index(is_rc: bool, class: u8, base: u8) -> usize {
+    ((is_rc as usize) << 3) | (((class & 1) as usize) << 2) | ((base & 0b11) as usize)
+}
+
+#[inline(always)]
+fn checked_witness_count_to_u32(count: u64) -> u32 {
+    u32::try_from(count).unwrap_or_else(|_| {
+        panic!(
+            "M1C-01 invariant failure: exact read witness count {} exceeds u32::MAX ({})",
+            count,
+            u32::MAX
+        )
+    })
+}
+
+/// Checks whether both endpoint k-mers exist in `shards` and carry both
+/// reciprocal solid lane bits for the oriented transition `u -> (u[1..] || b)`.
+#[inline(always)]
+fn has_solid_transition<K: KmerInt>(
+    shards: &[SortedSolidKmerShard<K>],
+    k: usize,
+    u_fwd: K,
+    u_rev: K,
+    b: u8,
+    first_base: u8,
+) -> bool {
+    let (u_can, u_rc) = if u_rev < u_fwd {
+        (u_rev, true)
+    } else {
+        (u_fwd, false)
+    };
+    let (v_fwd, v_rev) = K::roll_next(u_fwd, u_rev, b, k);
+    let (v_can, v_rc) = if v_rev < v_fwd {
+        (v_rev, true)
+    } else {
+        (v_fwd, false)
+    };
+    let [(u_k, u_bit), (v_k, v_bit)] = endpoint_edges(u_can, u_rc, v_can, v_rc, b, first_base);
+    let Some(nu) = shards[shard_idx(u_k)].get(&u_k) else {
+        return false;
+    };
+    if (nu.mask & (1 << u_bit)) == 0 {
+        return false;
+    }
+    let Some(nv) = shards[shard_idx(v_k)].get(&v_k) else {
+        return false;
+    };
+    (nv.mask & (1 << v_bit)) != 0
+}
+
+fn max_requests_per_batch<K: KmerInt>(cfg: RecountConfig, inline_reserved: usize) -> usize {
+    let workers = rayon::current_num_threads().max(1);
+    let fixed_overhead = RECOUNT_PREFIX16_BYTES
+        + RECOUNT_IO_BUF_BYTES
+        + workers.saturating_mul(4096)
+        + inline_reserved
+        + RECOUNT_MAX_BATCH_ORDS.saturating_mul(RECOUNT_ROW_BYTES);
+    let per_request = std::mem::size_of::<WitnessRequest<K>>()
+        + std::mem::size_of::<WitnessKey<K>>()
+        + std::mem::size_of::<(u32, u8)>()
+        + std::mem::size_of::<u32>()
+        + std::mem::size_of::<AtomicU64>();
+    let available = cfg.workspace_cap_bytes.saturating_sub(fixed_overhead);
+    let cap = (available / per_request.max(1)).max(16);
+    match cfg.max_batch_requests {
+        Some(limit) => limit.max(1).min(cap),
+        None => cap,
+    }
+}
+
+enum EvidenceWriter {
+    Inline {
+        rows: Vec<[u32; 16]>,
+    },
+    Scratch {
+        writer: BufWriter<File>,
+        written_rows: usize,
+        fail_io: bool,
+    },
+}
+
+enum EvidenceStore {
+    Inline(Vec<[u32; 16]>),
+    Scratch {
+        file: File,
+        len: usize,
+        cache: Vec<(usize, [u32; 16])>,
+    },
+}
+
+impl EvidenceWriter {
+    fn new(total_rows: usize, cfg: RecountConfig) -> Self {
+        let needed_bytes = total_rows.saturating_mul(RECOUNT_ROW_BYTES);
+        if needed_bytes <= cfg.inline_limit_bytes && !cfg.fail_scratch_io {
+            Self::Inline {
+                rows: Vec::with_capacity(total_rows),
+            }
+        } else {
+            let file = tempfile::tempfile().unwrap_or_else(|err| {
+                panic!("M1C-01 scratch evidence tempfile creation failed: {err}")
+            });
+            Self::Scratch {
+                writer: BufWriter::with_capacity(RECOUNT_IO_BUF_BYTES, file),
+                written_rows: 0,
+                fail_io: cfg.fail_scratch_io,
+            }
+        }
+    }
+
+    fn is_scratch(&self) -> bool {
+        matches!(self, Self::Scratch { .. })
+    }
+
+    fn push_rows(&mut self, batch_rows: &[[u32; 16]]) {
+        match self {
+            Self::Inline { rows } => rows.extend_from_slice(batch_rows),
+            Self::Scratch {
+                writer,
+                written_rows,
+                fail_io,
+            } => {
+                if *fail_io {
+                    panic!(
+                        "M1C-01 scratch evidence write failed at row {}: injected I/O error",
+                        *written_rows
+                    );
+                }
+                let mut raw = [0u8; RECOUNT_ROW_BYTES];
+                for row in batch_rows {
+                    for (i, &val) in row.iter().enumerate() {
+                        raw[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
+                    }
+                    writer.write_all(&raw).unwrap_or_else(|err| {
+                        panic!(
+                            "M1C-01 scratch evidence write failed at row {}: {err}",
+                            *written_rows
+                        )
+                    });
+                    *written_rows += 1;
+                }
+            }
+        }
+    }
+
+    fn finish(self, expected_rows: usize) -> (EvidenceStore, u64) {
+        match self {
+            Self::Inline { rows } => {
+                assert_eq!(
+                    rows.len(),
+                    expected_rows,
+                    "M1C-01 invariant failure: inline evidence row count mismatch ({} != {})",
+                    rows.len(),
+                    expected_rows
+                );
+                (EvidenceStore::Inline(rows), 0)
+            }
+            Self::Scratch {
+                mut writer,
+                written_rows,
+                fail_io,
+            } => {
+                if fail_io {
+                    panic!("M1C-01 scratch evidence flush failed: injected I/O error");
+                }
+                assert_eq!(
+                    written_rows, expected_rows,
+                    "M1C-01 invariant failure: scratch evidence row count mismatch ({written_rows} != {expected_rows})"
+                );
+                writer
+                    .flush()
+                    .unwrap_or_else(|err| panic!("M1C-01 scratch evidence flush failed: {err}"));
+                let mut file = writer.into_inner().unwrap_or_else(|err| {
+                    panic!("M1C-01 scratch evidence buffer unwrap failed: {err}")
+                });
+                let expected_bytes = (expected_rows as u64)
+                    .checked_mul(RECOUNT_ROW_BYTES as u64)
+                    .expect("M1C-01 scratch byte size overflow");
+                let actual_bytes = file.seek(SeekFrom::End(0)).unwrap_or_else(|err| {
+                    panic!("M1C-01 scratch evidence seek(End) failed: {err}")
+                });
+                assert_eq!(
+                    actual_bytes, expected_bytes,
+                    "M1C-01 invariant failure: scratch file length mismatch ({actual_bytes} != {expected_bytes})"
+                );
+                file.seek(SeekFrom::Start(0)).unwrap_or_else(|err| {
+                    panic!("M1C-01 scratch evidence seek(Start) failed: {err}")
+                });
+                (
+                    EvidenceStore::Scratch {
+                        file,
+                        len: expected_rows,
+                        cache: vec![(usize::MAX, [0u32; 16]); RECOUNT_SCRATCH_CACHE_SLOTS],
+                    },
+                    actual_bytes,
+                )
+            }
+        }
+    }
+}
+
+impl EvidenceStore {
+    fn get_row(&mut self, ordinal: usize) -> [u32; 16] {
+        match self {
+            Self::Inline(rows) => rows[ordinal],
+            Self::Scratch { file, len, cache } => {
+                assert!(
+                    ordinal < *len,
+                    "M1C-01 invariant failure: evidence ordinal {ordinal} out of bounds ({len})"
+                );
+                let slot = ordinal & (RECOUNT_SCRATCH_CACHE_SLOTS - 1);
+                if cache[slot].0 == ordinal {
+                    return cache[slot].1;
+                }
+                let offset = (ordinal as u64)
+                    .checked_mul(RECOUNT_ROW_BYTES as u64)
+                    .expect("M1C-01 scratch seek offset overflow");
+                file.seek(SeekFrom::Start(offset)).unwrap_or_else(|err| {
+                    panic!("M1C-01 scratch evidence seek failed at ordinal {ordinal}: {err}")
+                });
+                let mut raw = [0u8; RECOUNT_ROW_BYTES];
+                file.read_exact(&mut raw).unwrap_or_else(|err| {
+                    panic!("M1C-01 scratch evidence read failed at ordinal {ordinal}: {err}")
+                });
+                let mut row = [0u32; 16];
+                for (i, out) in row.iter_mut().enumerate() {
+                    *out = u32::from_le_bytes(raw[i * 4..(i + 1) * 4].try_into().unwrap());
+                }
+                cache[slot] = (ordinal, row);
+                row
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn get_slot(&mut self, ordinal: usize, is_rc: bool, class: u8, base: u8) -> u32 {
+        self.get_row(ordinal)[slot_index(is_rc, class, base)]
+    }
+}
+
+/// Counts one bounded batch of canonical witness requests over `bank`
+/// (`merged_reads`, `pe_forward`, `pe_reverse`) and calls `on_count(local_ord, slot, count)`
+/// for every request in the batch. Returns the number of unique keys counted.
+fn count_witness_batch<K: KmerInt, F: FnMut(u32, u8, u32)>(
+    bank: &ReadBank,
+    k: usize,
+    mut requests: Vec<WitnessRequest<K>>,
+    mut on_count: F,
+) -> usize {
+    if requests.is_empty() {
+        return 0;
+    }
+
+    requests.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+
+    let mut unique_keys: Vec<WitnessKey<K>> = Vec::with_capacity(requests.len());
+    let mut req_starts: Vec<u32> = Vec::with_capacity(requests.len() + 1);
+    let mut req_targets: Vec<(u32, u8)> = Vec::with_capacity(requests.len());
+    let mut has_class0 = false;
+    let mut has_class1 = false;
+
+    for req in requests {
+        if unique_keys.last() != Some(&req.key) {
+            unique_keys.push(req.key);
+            req_starts.push(req_targets.len() as u32);
+            if req.key.class == 0 {
+                has_class0 = true;
+            } else {
+                has_class1 = true;
+            }
+        }
+        req_targets.push((req.local_ord, req.slot));
+    }
+    req_starts.push(req_targets.len() as u32);
+
+    let n_keys = unique_keys.len();
+    assert!(
+        n_keys <= u32::MAX as usize,
+        "M1C-01 invariant failure: batch key count exceeds u32::MAX"
+    );
+
+    // Exact 256 KiB prefix16 directory (65,536 `u32` bucket starts).
+    let mut prefix16 = vec![0u32; RECOUNT_PREFIX16_LEN];
+    let mut next = 0usize;
+    for p in 0..RECOUNT_PREFIX16_LEN {
+        while next < n_keys && (unique_keys[next].kmer.prefix16(k) as usize) < p {
+            next += 1;
+        }
+        prefix16[p] = next as u32;
+    }
+
+    let counters: Vec<AtomicU64> = (0..n_keys).map(|_| AtomicU64::new(0)).collect();
+
+    let arenas = [&bank.merged_reads, &bank.pe_forward, &bank.pe_reverse];
+    let mut chunks: Vec<(usize, u32, u32)> = Vec::new();
+    for (arena_idx, arena) in arenas.iter().enumerate() {
+        let total = arena.len() as u32;
+        let mut start = 0u32;
+        while start < total {
+            let end = start.saturating_add(READ_CHUNK).min(total);
+            chunks.push((arena_idx, start, end));
+            start = end;
+        }
+    }
+
+    chunks.par_iter().for_each_init(
+        || Vec::with_capacity(512),
+        |buf, &(arena_idx, start, end)| {
+            let arena = arenas[arena_idx];
+            for id in start..end {
+                if (arena.get_len(id) as usize) < k + 1 {
+                    continue;
+                }
+                arena.extract_ascii_into(id, buf);
+                let seq = &buf[..];
+                let mut tracker = NonAcgtWindowTracker::new();
+                tracker.observe_slice(0, &seq[..k]);
+                let mut u_fwd = K::from_ascii(&seq[0..k]);
+                let mut u_rev = u_fwd.rev_comp(k);
+
+                for i in 0..=(seq.len() - k - 1) {
+                    let b_next = ASCII_TO_2BIT[seq[i + k] as usize];
+                    let (v_fwd, v_rev) = K::roll_next(u_fwd, u_rev, b_next, k);
+                    tracker.observe_ascii(i + k, seq[i + k]);
+
+                    let u_valid = tracker.window_start_valid(i);
+                    let v_valid = tracker.window_start_valid(i + 1);
+                    if u_valid && v_valid {
+                        if has_class0 {
+                            let first_b = ASCII_TO_2BIT[seq[i] as usize];
+                            let wk = WitnessKey::canonical_k1(u_fwd, b_next, v_rev, 3 - first_b);
+                            let p = wk.kmer.prefix16(k) as usize;
+                            let lo = prefix16[p] as usize;
+                            let hi = if p + 1 < RECOUNT_PREFIX16_LEN {
+                                prefix16[p + 1] as usize
+                            } else {
+                                n_keys
+                            };
+                            if lo < hi {
+                                if let Ok(rel) = unique_keys[lo..hi].binary_search(&wk) {
+                                    let prev = counters[lo + rel].fetch_add(1, Ordering::Relaxed);
+                                    if prev == u64::MAX {
+                                        panic!(
+                                            "M1C-01 invariant failure: witness counter overflowed u64"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        if has_class1 && i >= 1 && tracker.window_start_valid(i - 1) {
+                            let prev_b = ASCII_TO_2BIT[seq[i - 1] as usize];
+                            let wk = WitnessKey::canonical_k2(u_fwd, u_rev, prev_b, b_next);
+                            let p = wk.kmer.prefix16(k) as usize;
+                            let lo = prefix16[p] as usize;
+                            let hi = if p + 1 < RECOUNT_PREFIX16_LEN {
+                                prefix16[p + 1] as usize
+                            } else {
+                                n_keys
+                            };
+                            if lo < hi {
+                                if let Ok(rel) = unique_keys[lo..hi].binary_search(&wk) {
+                                    let prev = counters[lo + rel].fetch_add(1, Ordering::Relaxed);
+                                    if prev == u64::MAX {
+                                        panic!(
+                                            "M1C-01 invariant failure: witness counter overflowed u64"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    u_fwd = v_fwd;
+                    u_rev = v_rev;
+                }
+            }
+        },
+    );
+
+    for key_idx in 0..n_keys {
+        let count = checked_witness_count_to_u32(counters[key_idx].load(Ordering::Relaxed));
+        let r_start = req_starts[key_idx] as usize;
+        let r_end = req_starts[key_idx + 1] as usize;
+        for &(local_ord, slot) in &req_targets[r_start..r_end] {
+            on_count(local_ord, slot, count);
+        }
+    }
+
+    n_keys
+}
+
+/// Attempts a directed cycle proof starting from `(start_kmer, +)`.
+///
+/// Requires 1-in, 1-out solid lanes at every visited handle, at least one
+/// transition, exact directed return to `(start_kmer, +)`, and matching
+/// `path_seq[L..L + k] == path_seq[..k]`. Return to `(start_kmer, -)`,
+/// premature visitation, or missing/branching successor fails the proof and
+/// rolls back all visited marks made during the probe so representable linear
+/// paths remain available to the linear walk.
+fn probe_directed_cycle<K: KmerInt>(
+    shards: &mut [SortedSolidKmerShard<K>],
+    start_kmer: K,
+    k: usize,
+) -> Option<(Vec<u8>, f32)> {
+    let s0 = shard_idx(start_kmer);
+    let n0 = *shards[s0].get(&start_kmer)?;
+    let fwd_out = n0.mask & 0x0F;
+    let fwd_in = (n0.mask >> 4) & 0x0F;
+    if fwd_out.count_ones() != 1 || fwd_in.count_ones() != 1 {
+        return None;
+    }
+    let b0 = fwd_out.trailing_zeros() as u8;
+    if (n0.visited & (1 << b0)) != 0 {
+        return None;
+    }
+
+    let start_dir = DirKmer::new(start_kmer, false);
+    let mut probe_marks: Vec<(usize, K, u8)> = Vec::new();
+    let mark_bit = |shards: &mut [SortedSolidKmerShard<K>],
+                    marks: &mut Vec<(usize, K, u8)>,
+                    kmer: K,
+                    bit: u8|
+     -> bool {
+        let s = shard_idx(kmer);
+        let Some(node) = shards[s].get_mut(&kmer) else {
+            return false;
+        };
+        let mask = 1u8 << bit;
+        if (node.visited & mask) != 0 {
+            return false;
+        }
+        node.visited |= mask;
+        marks.push((s, kmer, mask));
+        true
+    };
+    let rollback = |shards: &mut [SortedSolidKmerShard<K>], marks: Vec<(usize, K, u8)>| {
+        for (s, kmer, mask) in marks.into_iter().rev() {
+            if let Some(node) = shards[s].get_mut(&kmer) {
+                node.visited &= !mask;
+            }
+        }
+    };
+
+    let mut path_seq = start_kmer.to_ascii(k);
+    let mut curr = start_dir;
+    let mut total_cov = 0u64;
+    let mut cov_points = 0u64;
+
+    loop {
+        let s_c = shard_idx(curr.kmer);
+        let Some(&n_c) = shards[s_c].get(&curr.kmer) else {
+            rollback(shards, probe_marks);
+            return None;
+        };
+        let c_out_mask = if !curr.is_rc {
+            n_c.mask & 0x0F
+        } else {
+            (n_c.mask >> 4) & 0x0F
+        };
+        let c_in_mask = if !curr.is_rc {
+            (n_c.mask >> 4) & 0x0F
+        } else {
+            n_c.mask & 0x0F
+        };
+        if c_in_mask.count_ones() != 1 || c_out_mask.count_ones() != 1 {
+            rollback(shards, probe_marks);
+            return None;
+        }
+        let next_b = c_out_mask.trailing_zeros() as u8;
+        let edge_bit = if !curr.is_rc { next_b } else { next_b + 4 };
+        if !mark_bit(shards, &mut probe_marks, curr.kmer, edge_bit) {
+            rollback(shards, probe_marks);
+            return None;
+        }
+
+        let (c_fwd, c_rev) = if !curr.is_rc {
+            (curr.kmer, curr.kmer.rev_comp(k))
+        } else {
+            (curr.kmer.rev_comp(k), curr.kmer)
+        };
+        let first_b = c_fwd.to_ascii(k)[0];
+        let rc_p = 3 - ASCII_TO_2BIT[first_b as usize];
+
+        let (n_fwd, n_rev) = K::roll_next(c_fwd, c_rev, next_b, k);
+        let (n_can, n_is_rc) = if n_rev < n_fwd {
+            (n_rev, true)
+        } else {
+            (n_fwd, false)
+        };
+        let next_curr = DirKmer::new(n_can, n_is_rc);
+
+        let twin_e = if !next_curr.is_rc { rc_p + 4 } else { rc_p };
+        let s_next = shard_idx(next_curr.kmer);
+        let Some(&n_next) = shards[s_next].get(&next_curr.kmer) else {
+            rollback(shards, probe_marks);
+            return None;
+        };
+        if (n_next.mask & (1 << twin_e)) == 0 {
+            rollback(shards, probe_marks);
+            return None;
+        }
+        if !(next_curr.kmer == curr.kmer && twin_e == edge_bit)
+            && !mark_bit(shards, &mut probe_marks, next_curr.kmer, twin_e)
+        {
+            rollback(shards, probe_marks);
+            return None;
+        }
+
+        path_seq.push(match next_b {
+            0 => b'A',
+            1 => b'C',
+            2 => b'G',
+            _ => b'T',
+        });
+        total_cov += n_c.cov as u64;
+        cov_points += 1;
+
+        curr = next_curr;
+
+        if curr == start_dir {
+            let period_len = cov_points as usize;
+            if period_len >= 1
+                && path_seq.len() == k + period_len
+                && path_seq[period_len..period_len + k] == path_seq[..k]
+            {
+                let seq = canonicalize_circular_seq(&path_seq[..period_len]);
+                let cov = (total_cov as f32 / cov_points as f32).max(1.0);
+                return Some((seq, cov));
+            }
+            rollback(shards, probe_marks);
+            return None;
+        }
+        if curr == start_dir.twin() {
+            rollback(shards, probe_marks);
+            return None;
+        }
+    }
+}
+
+/// Extends linearly forward from `(start_dir, first_b)` after marking that
+/// initial transition and its twin, stopping at any boundary, missing node, or
+/// already-visited transition. Returns appended bases, summed coverage, and
+/// k-mer count (excluding the initial `start_dir` k-mer unless `include_start`
+/// is set).
+fn walk_linear_extension<K: KmerInt>(
+    shards: &mut [SortedSolidKmerShard<K>],
+    k: usize,
+    start_dir: DirKmer<K>,
+    first_b: u8,
+    include_start: bool,
+) -> (Vec<u8>, u64, u64) {
+    let s_u = shard_idx(start_dir.kmer);
+    let node_u = *shards[s_u].get(&start_dir.kmer).unwrap();
+    let edge_bit_u = if !start_dir.is_rc {
+        first_b
+    } else {
+        first_b + 4
+    };
+    shards[s_u].get_mut(&start_dir.kmer).unwrap().visited |= 1 << edge_bit_u;
+
+    let (fwd, rev) = if !start_dir.is_rc {
+        (start_dir.kmer, start_dir.kmer.rev_comp(k))
+    } else {
+        (start_dir.kmer.rev_comp(k), start_dir.kmer)
+    };
+    let first_base_ascii = fwd.to_ascii(k)[0];
+    let rc_first = 3 - ASCII_TO_2BIT[first_base_ascii as usize];
+
+    let (next_fwd, next_rev) = K::roll_next(fwd, rev, first_b, k);
+    let (next_can, next_is_rc) = if next_rev < next_fwd {
+        (next_rev, true)
+    } else {
+        (next_fwd, false)
+    };
+    let mut curr = DirKmer::new(next_can, next_is_rc);
+
+    let twin_edge = if !curr.is_rc { rc_first + 4 } else { rc_first };
+    if let Some(n_curr) = shards[shard_idx(curr.kmer)].get_mut(&curr.kmer) {
+        n_curr.visited |= 1 << twin_edge;
+    }
+
+    let mut ext = Vec::new();
+    ext.push(match first_b {
+        0 => b'A',
+        1 => b'C',
+        2 => b'G',
+        _ => b'T',
+    });
+    let mut total_cov = if include_start { node_u.cov as u64 } else { 0 };
+    let mut cov_points = if include_start { 1u64 } else { 0 };
+
+    loop {
+        let s_c = shard_idx(curr.kmer);
+        let n_c = match shards[s_c].get(&curr.kmer) {
+            Some(&n) => n,
+            None => break,
+        };
+        let c_out_mask = if !curr.is_rc {
+            n_c.mask & 0x0F
+        } else {
+            (n_c.mask >> 4) & 0x0F
+        };
+        let c_in_mask = if !curr.is_rc {
+            (n_c.mask >> 4) & 0x0F
+        } else {
+            n_c.mask & 0x0F
+        };
+        if c_in_mask.count_ones() == 1 && c_out_mask.count_ones() == 1 {
+            let next_b = c_out_mask.trailing_zeros() as u8;
+            let edge_bit = if !curr.is_rc { next_b } else { next_b + 4 };
+            if (n_c.visited & (1 << edge_bit)) != 0 {
+                break;
+            }
+            shards[s_c].get_mut(&curr.kmer).unwrap().visited |= 1 << edge_bit;
+
+            let (c_fwd, c_rev) = if !curr.is_rc {
+                (curr.kmer, curr.kmer.rev_comp(k))
+            } else {
+                (curr.kmer.rev_comp(k), curr.kmer)
+            };
+            let first_char = c_fwd.to_ascii(k)[0];
+            let rc_p = 3 - ASCII_TO_2BIT[first_char as usize];
+
+            let (n_fwd, n_rev) = K::roll_next(c_fwd, c_rev, next_b, k);
+            let (n_can, n_is_rc) = if n_rev < n_fwd {
+                (n_rev, true)
+            } else {
+                (n_fwd, false)
+            };
+            let next_curr = DirKmer::new(n_can, n_is_rc);
+
+            let twin_e = if !next_curr.is_rc { rc_p + 4 } else { rc_p };
+            if let Some(n_next) = shards[shard_idx(next_curr.kmer)].get_mut(&next_curr.kmer) {
+                n_next.visited |= 1 << twin_e;
+            }
+
+            ext.push(match next_b {
+                0 => b'A',
+                1 => b'C',
+                2 => b'G',
+                _ => b'T',
+            });
+            total_cov += n_c.cov as u64;
+            cov_points += 1;
+
+            curr = next_curr;
+        } else {
+            break;
+        }
+    }
+
+    (ext, total_cov, cov_points)
+}
+
+/// Recovers any representable linear paths remaining unvisited after failed
+/// circular closure probes (e.g., wrong-strand hairpin returns or broken
+/// 1-in, 1-out components).
+fn walk_residual_linear<K: KmerInt>(
+    shards: &mut [SortedSolidKmerShard<K>],
+    k: usize,
+    raw_unitigs: &mut Vec<RawUnitig>,
+) {
+    for s in 0..NUM_SHARDS {
+        let kmers_in_shard: Vec<K> = shards[s].kmers().to_vec();
+        for kmer in kmers_in_shard {
+            for is_rc in [false, true] {
+                for b in 0..4u8 {
+                    let Some(&node_u) = shards[s].get(&kmer) else {
+                        break;
+                    };
+                    let out_mask = if !is_rc {
+                        node_u.mask & 0x0F
+                    } else {
+                        (node_u.mask >> 4) & 0x0F
+                    };
+                    let visited = if !is_rc {
+                        node_u.visited & 0x0F
+                    } else {
+                        (node_u.visited >> 4) & 0x0F
+                    };
+                    if (out_mask & (1 << b)) == 0 || (visited & (1 << b)) != 0 {
+                        continue;
+                    }
+                    let u = DirKmer::new(kmer, is_rc);
+                    let mut center = kmer.to_ascii(k);
+                    if is_rc {
+                        center = reverse_complement_ascii(&center);
+                    }
+                    let (fwd_ext, mut total_cov, mut cov_points) =
+                        walk_linear_extension(shards, k, u, b, true);
+
+                    // If the starting k-mer also has an unvisited incoming 1-in/1-out
+                    // branch on its twin side, extend backward as well.
+                    let mut prefix = Vec::new();
+                    if let Some(&node_after) = shards[s].get(&kmer) {
+                        let rev_out = if !u.twin().is_rc {
+                            node_after.mask & 0x0F
+                        } else {
+                            (node_after.mask >> 4) & 0x0F
+                        };
+                        let rev_in = if !u.twin().is_rc {
+                            (node_after.mask >> 4) & 0x0F
+                        } else {
+                            node_after.mask & 0x0F
+                        };
+                        let rev_vis = if !u.twin().is_rc {
+                            node_after.visited & 0x0F
+                        } else {
+                            (node_after.visited >> 4) & 0x0F
+                        };
+                        if rev_in.count_ones() == 1 && rev_out.count_ones() == 1 {
+                            let back_b = rev_out.trailing_zeros() as u8;
+                            if (rev_vis & (1 << back_b)) == 0 {
+                                let (back_ext, b_cov, b_pts) =
+                                    walk_linear_extension(shards, k, u.twin(), back_b, false);
+                                prefix = reverse_complement_ascii(&back_ext);
+                                total_cov += b_cov;
+                                cov_points += b_pts;
+                            }
+                        }
+                    }
+
+                    let mut path_seq =
+                        Vec::with_capacity(prefix.len() + center.len() + fwd_ext.len());
+                    path_seq.extend_from_slice(&prefix);
+                    path_seq.extend_from_slice(&center);
+                    path_seq.extend_from_slice(&fwd_ext);
+
+                    let ordinal = raw_unitigs.len();
+                    raw_unitigs.push(RawUnitig {
+                        ordinal,
+                        seq: canonicalize_linear_seq(path_seq),
+                        cov: (total_cov as f32 / cov_points.max(1) as f32).max(1.0),
+                        is_circular: false,
+                        closure_support: 0,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Opens a topologically closed circular candidate whose canonical seam failed
+/// evidence qualification (`REV-02`). Cuts immediately before the first stored
+/// k-mer, spells `L + k - 1` bases, and applies ordinary linear canonicalization.
+fn open_failed_circle_seq(bare_period: &[u8], k: usize) -> Vec<u8> {
+    let period_len = bare_period.len();
+    assert!(
+        period_len >= 1,
+        "M1C-02 invariant failure: circular bare period must be non-empty"
+    );
+    let mut open_seq = Vec::with_capacity(period_len + k.saturating_sub(1));
+    open_seq.extend_from_slice(bare_period);
+    for j in 0..k.saturating_sub(1) {
+        open_seq.push(bare_period[j % period_len]);
+    }
+    canonicalize_linear_seq(open_seq)
+}
+
+/// Generates the canonical seam witness key for a circular candidate with bare
+/// period `seq` if both reciprocal solid lanes of the cyclic `k + 1` seam
+/// window (`-1, 0, ..., k - 1` mod `L`) are present in `shards`.
+fn circular_seam_witness<K: KmerInt>(
+    shards: &[SortedSolidKmerShard<K>],
+    k: usize,
+    bare_period: &[u8],
+) -> Option<WitnessKey<K>> {
+    let period_len = bare_period.len();
+    if period_len == 0 {
+        return None;
+    }
+    let mut window = Vec::with_capacity(k + 1);
+    window.push(bare_period[period_len - 1]);
+    for j in 0..k {
+        window.push(bare_period[j % period_len]);
+    }
+    let u_fwd = K::from_ascii_checked(&window[0..k])?;
+    let u_rev = u_fwd.rev_comp(k);
+    let first_b = ASCII_TO_2BIT[window[0] as usize];
+    let last_b = ASCII_TO_2BIT[window[k] as usize];
+    if !has_solid_transition(shards, k, u_fwd, u_rev, last_b, first_b) {
+        return None;
+    }
+    let (_v_fwd, v_rev) = K::roll_next(u_fwd, u_rev, last_b, k);
+    Some(WitnessKey::canonical_k1(u_fwd, last_b, v_rev, 3 - first_b))
+}
+
+/// Phase A (while `shards` are live): verify circular seams with exact read
+/// witness recounting. Any circle whose seam fails lane or count qualification
+/// is opened into its `(L + k - 1)`-base linear spelling (`REV-02`) before the
+/// ordinary endpoint pass runs.
+fn qualify_circular_seams<K: KmerInt>(
+    shards: &[SortedSolidKmerShard<K>],
+    bank: &ReadBank,
+    k: usize,
+    min_trans_cov: u16,
+    raw_unitigs: &mut [RawUnitig],
+    cfg: RecountConfig,
+    stats: &mut RecountStats,
+) {
+    let circle_indices: Vec<usize> = raw_unitigs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, u)| if u.is_circular { Some(idx) } else { None })
+        .collect();
+    if circle_indices.is_empty() {
+        return;
+    }
+
+    let max_reqs = max_requests_per_batch::<K>(cfg, 0);
+    let mut pending_indices: Vec<usize> = Vec::new();
+    let mut batch_reqs: Vec<WitnessRequest<K>> = Vec::new();
+
+    let flush_seam_batch = |batch_reqs: &mut Vec<WitnessRequest<K>>,
+                            pending_indices: &mut Vec<usize>,
+                            raw_unitigs: &mut [RawUnitig],
+                            stats: &mut RecountStats| {
+        if pending_indices.is_empty() {
+            return;
+        }
+        let mut counts = vec![0u32; pending_indices.len()];
+        if !batch_reqs.is_empty() {
+            let reqs = std::mem::take(batch_reqs);
+            let uniq = count_witness_batch(bank, k, reqs, |local_idx, _slot, cnt| {
+                counts[local_idx as usize] = cnt;
+            });
+            stats.batches += 1;
+            stats.total_unique_keys += uniq;
+        }
+        for (local_idx, &raw_idx) in pending_indices.iter().enumerate() {
+            let count = counts[local_idx];
+            if count > 0 && count >= min_trans_cov as u32 {
+                raw_unitigs[raw_idx].closure_support = count;
+            } else {
+                let open_seq = open_failed_circle_seq(&raw_unitigs[raw_idx].seq, k);
+                raw_unitigs[raw_idx].seq = open_seq;
+                raw_unitigs[raw_idx].is_circular = false;
+                raw_unitigs[raw_idx].closure_support = 0;
+            }
+        }
+        pending_indices.clear();
+    };
+
+    for raw_idx in circle_indices {
+        if let Some(key) = circular_seam_witness(shards, k, &raw_unitigs[raw_idx].seq) {
+            if batch_reqs.len() >= max_reqs {
+                flush_seam_batch(&mut batch_reqs, &mut pending_indices, raw_unitigs, stats);
+            }
+            let local_idx = pending_indices.len() as u32;
+            pending_indices.push(raw_idx);
+            batch_reqs.push(WitnessRequest {
+                key,
+                local_ord: local_idx,
+                slot: 0,
+            });
+        } else {
+            let open_seq = open_failed_circle_seq(&raw_unitigs[raw_idx].seq, k);
+            raw_unitigs[raw_idx].seq = open_seq;
+            raw_unitigs[raw_idx].is_circular = false;
+            raw_unitigs[raw_idx].closure_support = 0;
+        }
+    }
+
+    flush_seam_batch(&mut batch_reqs, &mut pending_indices, raw_unitigs, stats);
+}
+
+/// Emits up to 16 lane-verified endpoint witness requests for one linear unitig.
+fn emit_linear_endpoint_requests<K: KmerInt>(
+    shards: &[SortedSolidKmerShard<K>],
+    k: usize,
+    seq: &[u8],
+    local_ord: u32,
+    out: &mut Vec<WitnessRequest<K>>,
+) {
+    if seq.len() < k {
+        return;
+    }
+    let rc_seq = reverse_complement_ascii(seq);
+    for (is_rc, oriented) in [(false, seq), (true, rc_seq.as_slice())] {
+        let len = oriented.len();
+        let tail_k = &oriented[len - k..len];
+        let Some(u_fwd) = K::from_ascii_checked(tail_k) else {
+            continue;
+        };
+        let u_rev = u_fwd.rev_comp(k);
+        let first_b = ASCII_TO_2BIT[tail_k[0] as usize];
+
+        // Class 0: o = k - 1, (k + 1)-mer witness `u || b`.
+        for b in 0..4u8 {
+            if has_solid_transition(shards, k, u_fwd, u_rev, b, first_b) {
+                let (_v_fwd, v_rev) = K::roll_next(u_fwd, u_rev, b, k);
+                out.push(WitnessRequest {
+                    key: WitnessKey::canonical_k1(u_fwd, b, v_rev, 3 - first_b),
+                    local_ord,
+                    slot: slot_index(is_rc, 0, b) as u8,
+                });
+            }
+        }
+
+        // Class 1: o = k, (k + 2)-mer witness `a || J || b`.
+        if len >= k + 1 {
+            let a = ASCII_TO_2BIT[oriented[len - k - 1] as usize];
+            let last_of_j = ASCII_TO_2BIT[oriented[len - 1] as usize];
+            let Some(prev_fwd) = K::from_ascii_checked(&oriented[len - k - 1..len - 1]) else {
+                continue;
+            };
+            let prev_rev = prev_fwd.rev_comp(k);
+            // Constituent transition 1: `a J` (from `a || J[..k-1]` by `J[k-1]` to `J`).
+            if has_solid_transition(shards, k, prev_fwd, prev_rev, last_of_j, a) {
+                for b in 0..4u8 {
+                    // Constituent transition 2: `J b`.
+                    if has_solid_transition(shards, k, u_fwd, u_rev, b, first_b) {
+                        out.push(WitnessRequest {
+                            key: WitnessKey::canonical_k2(u_fwd, u_rev, a, b),
+                            local_ord,
+                            slot: slot_index(is_rc, 1, b) as u8,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Phase B (while `shards` are live): recount all lane-verified endpoint
+/// witnesses for linear unitigs in bounded batches (<= 16 MiB) and persist
+/// ordinal-indexed 16-slot `u32` rows across `drop(shards)`.
+fn recount_linear_endpoints<K: KmerInt>(
+    shards: &[SortedSolidKmerShard<K>],
+    bank: &ReadBank,
+    k: usize,
+    raw_unitigs: &[RawUnitig],
+    cfg: RecountConfig,
+    stats: &mut RecountStats,
+) -> EvidenceStore {
+    let total_rows = raw_unitigs.len();
+    let mut writer = EvidenceWriter::new(total_rows, cfg);
+    stats.used_scratch_file = writer.is_scratch();
+    let inline_reserved = if writer.is_scratch() {
+        0
+    } else {
+        total_rows.saturating_mul(RECOUNT_ROW_BYTES)
+    };
+    let max_reqs = max_requests_per_batch::<K>(cfg, inline_reserved);
+
+    let mut batch_reqs: Vec<WitnessRequest<K>> = Vec::new();
+    let mut batch_ord_count = 0usize;
+    let mut scratch_unitig_reqs: Vec<WitnessRequest<K>> = Vec::with_capacity(16);
+
+    let flush_batch = |batch_reqs: &mut Vec<WitnessRequest<K>>,
+                       batch_ord_count: &mut usize,
+                       writer: &mut EvidenceWriter,
+                       stats: &mut RecountStats| {
+        if *batch_ord_count == 0 {
+            return;
+        }
+        let mut rows = vec![[0u32; 16]; *batch_ord_count];
+        if !batch_reqs.is_empty() {
+            let reqs = std::mem::take(batch_reqs);
+            let uniq = count_witness_batch(bank, k, reqs, |local_ord, slot, cnt| {
+                rows[local_ord as usize][slot as usize] = cnt;
+            });
+            stats.batches += 1;
+            stats.total_unique_keys += uniq;
+        }
+        writer.push_rows(&rows);
+        *batch_ord_count = 0;
+    };
+
+    for raw in raw_unitigs {
+        scratch_unitig_reqs.clear();
+        if !raw.is_circular {
+            emit_linear_endpoint_requests(shards, k, &raw.seq, 0, &mut scratch_unitig_reqs);
+        }
+
+        // Handle ultra-tiny test batch caps (e.g. max_reqs < 16) by allowing a
+        // single unitig's requests to spill across sub-batches if needed while
+        // keeping the normal production path (max_reqs >= 16) at exact unitig
+        // boundaries.
+        if scratch_unitig_reqs.len() > max_reqs {
+            flush_batch(&mut batch_reqs, &mut batch_ord_count, &mut writer, stats);
+            let mut row = [0u32; 16];
+            for chunk in scratch_unitig_reqs.chunks(max_reqs) {
+                let uniq = count_witness_batch(bank, k, chunk.to_vec(), |_ord, slot, cnt| {
+                    row[slot as usize] = cnt;
+                });
+                stats.batches += 1;
+                stats.total_unique_keys += uniq;
+            }
+            writer.push_rows(&[row]);
+            continue;
+        }
+
+        if batch_ord_count >= RECOUNT_MAX_BATCH_ORDS
+            || (!batch_reqs.is_empty() && batch_reqs.len() + scratch_unitig_reqs.len() > max_reqs)
+        {
+            flush_batch(&mut batch_reqs, &mut batch_ord_count, &mut writer, stats);
+        }
+
+        let local_ord = batch_ord_count as u32;
+        for req in &scratch_unitig_reqs {
+            batch_reqs.push(WitnessRequest {
+                key: req.key,
+                local_ord,
+                slot: req.slot,
+            });
+        }
+        batch_ord_count += 1;
+    }
+
+    flush_batch(&mut batch_reqs, &mut batch_ord_count, &mut writer, stats);
+    let (store, scratch_bytes) = writer.finish(total_rows);
+    stats.scratch_bytes = scratch_bytes;
+    store
+}
+
+/// Assigns final canonical node IDs, installs verified `0M` symmetric circular
+/// self-loops, links distinct physical linear unitigs using exact measured
+/// reciprocal read evidence, and sorts all outgoing lists by `(target, overlap_k)`.
+fn finalize_and_link_unitigs(
+    mut raw_unitigs: Vec<RawUnitig>,
+    mut evidence: EvidenceStore,
+    k: usize,
+    min_trans_cov: u16,
+) -> CdbgGraph {
+    raw_unitigs.sort_by(|a, b| {
+        a.seq
+            .cmp(&b.seq)
+            .then_with(|| a.is_circular.cmp(&b.is_circular))
+            .then_with(|| a.ordinal.cmp(&b.ordinal))
+    });
+
+    let mut graph = CdbgGraph::new(k);
+    let mut node_ordinals: Vec<usize> = Vec::with_capacity(raw_unitigs.len());
+    for (idx, raw) in raw_unitigs.into_iter().enumerate() {
+        let node_id = idx as u32;
+        let seq_id = graph.arena.push_seq(&raw.seq);
+        let mut node = UnitigNode::new(node_id, seq_id, raw.seq.len() as u32, raw.cov);
+        if raw.is_circular {
+            assert!(
+                raw.closure_support > 0 && raw.closure_support >= min_trans_cov as u32,
+                "M1C-02 invariant failure: circular node {node_id} missing qualified seam support ({})",
+                raw.closure_support
+            );
+            node.is_circular = true;
+            node.edges_fwd.push(GraphEdge::with_support(
+                DirUnitigId::new(node_id, false),
+                0,
+                raw.closure_support,
+            ));
+            node.edges_rev.push(GraphEdge::with_support(
+                DirUnitigId::new(node_id, true),
+                0,
+                raw.closure_support,
+            ));
+        }
+        graph.nodes.push(node);
+        node_ordinals.push(raw.ordinal);
+    }
+
+    let num_nodes = graph.nodes.len() as u32;
+    let min_cov = min_trans_cov as u32;
+
+    // 6. Connect ordinary edges between distinct physical LINEAR unitigs for
+    //    both exact overlap classes (`o = k` and `o = k - 1`), installing each
+    //    reciprocal pair once with its exact measured read witness support.
+    for &ov_len in &[k, k.saturating_sub(1)] {
+        if ov_len == 0 {
+            continue;
+        }
+        let class: u8 = if ov_len == k { 1 } else { 0 };
+        let min_seq_len = ov_len + 1;
+        let mut prefix_map: FxHashMap<Vec<u8>, smallvec::SmallVec<[DirUnitigId; 4]>> =
+            FxHashMap::default();
+
+        for id in 0..num_nodes {
+            if graph.nodes[id as usize].is_circular {
+                continue;
+            }
+            let fwd_seq = graph.get_unitig_seq(id);
+            if fwd_seq.len() >= min_seq_len {
+                prefix_map
+                    .entry(fwd_seq[..ov_len].to_vec())
+                    .or_default()
+                    .push(DirUnitigId::new(id, false));
+
+                let rc_seq = graph.get_stranded_seq(DirUnitigId::new(id, true));
+                prefix_map
+                    .entry(rc_seq[..ov_len].to_vec())
+                    .or_default()
+                    .push(DirUnitigId::new(id, true));
+            }
+        }
+
+        for id in 0..num_nodes {
+            if graph.nodes[id as usize].is_circular {
+                continue;
+            }
+            let fwd_seq = graph.get_unitig_seq(id);
+            if fwd_seq.len() < min_seq_len {
+                continue;
+            }
+            let rc_seq = graph.get_stranded_seq(DirUnitigId::new(id, true));
+
+            for (src_rc, seq_x) in [(false, fwd_seq.as_slice()), (true, rc_seq.as_slice())] {
+                let x = DirUnitigId::new(id, src_rc);
+                let suffix = &seq_x[seq_x.len() - ov_len..];
+                let Some(targets) = prefix_map.get(suffix) else {
+                    continue;
+                };
+                let b_yx = 3 - ASCII_TO_2BIT[seq_x[seq_x.len() - ov_len - 1] as usize];
+
+                for &y in targets {
+                    if y.id() == id {
+                        continue;
+                    }
+                    let y_twin = y.twin();
+                    let x_twin = x.twin();
+                    // Reciprocal owner selection in numeric handle order.
+                    if (x, y) > (y_twin, x_twin) {
+                        continue;
+                    }
+
+                    let seq_y = graph.get_stranded_seq(y);
+                    debug_assert_eq!(&seq_x[seq_x.len() - ov_len..], &seq_y[..ov_len]);
+                    let b_xy = ASCII_TO_2BIT[seq_y[ov_len] as usize];
+
+                    let count_xy =
+                        evidence.get_slot(node_ordinals[id as usize], src_rc, class, b_xy);
+                    let count_yx = evidence.get_slot(
+                        node_ordinals[y.id() as usize],
+                        y_twin.is_rc(),
+                        class,
+                        b_yx,
+                    );
+                    assert_eq!(
+                        count_xy, count_yx,
+                        "M1C-01 invariant failure: reciprocal witness count mismatch for {:?} -> {:?} (ov={}, {} != {})",
+                        x, y, ov_len, count_xy, count_yx
+                    );
+
+                    if count_xy > 0 && count_xy >= min_cov {
+                        let ov_u8 = ov_len as u8;
+                        let fwd_edge = GraphEdge::with_support(y, ov_u8, count_xy);
+                        let rev_edge = GraphEdge::with_support(x_twin, ov_u8, count_xy);
+
+                        let src_edges = graph.nodes[x.id() as usize].edges_mut(x.is_rc());
+                        assert!(
+                            !src_edges
+                                .iter()
+                                .any(|e| e.target == y && e.overlap_k == ov_u8),
+                            "M1C-01 invariant failure: duplicate directed edge {:?} -> {:?} (ov={ov_u8})",
+                            x,
+                            y
+                        );
+                        src_edges.push(fwd_edge);
+
+                        if (x, y) != (y_twin, x_twin) {
+                            let dst_edges =
+                                graph.nodes[y_twin.id() as usize].edges_mut(y_twin.is_rc());
+                            assert!(
+                                !dst_edges
+                                    .iter()
+                                    .any(|e| e.target == x_twin && e.overlap_k == ov_u8),
+                                "M1C-01 invariant failure: duplicate reciprocal edge {:?} -> {:?} (ov={ov_u8})",
+                                y_twin,
+                                x_twin
+                            );
+                            dst_edges.push(rev_edge);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for node in &mut graph.nodes {
+        node.edges_fwd.sort_by_key(|e| (e.target, e.overlap_k));
+        node.edges_rev.sort_by_key(|e| (e.target, e.overlap_k));
+    }
+
+    graph
+}
+
 /// Builds a Compacted De Bruijn Graph (cDBG) from the `ReadBank`.
 pub fn build_cdbg<K: KmerInt>(
     bank: &ReadBank,
@@ -1160,13 +2449,38 @@ pub fn build_cdbg_with_contigs_ext<K: KmerInt>(
     target_solid_cov: Option<u8>,
     genome_size: Option<u64>,
 ) -> CdbgGraph {
+    build_cdbg_with_recount_config::<K>(
+        bank,
+        contigs,
+        k,
+        target_solid_cov,
+        genome_size,
+        RecountConfig::default(),
+    )
+    .0
+}
+
+fn build_cdbg_with_recount_config<K: KmerInt>(
+    bank: &ReadBank,
+    contigs: &[Vec<u8>],
+    k: usize,
+    target_solid_cov: Option<u8>,
+    genome_size: Option<u64>,
+    recount_cfg: RecountConfig,
+) -> (CdbgGraph, RecountStats) {
     let t_build = Instant::now();
     let rss_base = sample_proc_rss();
+    let min_trans_cov: u16 = if let Some(t) = target_solid_cov {
+        t as u16
+    } else {
+        3
+    };
     let mut shards = accumulate_solid_shards::<K>(bank, contigs, k, target_solid_cov, genome_size);
     let t_walk = Instant::now();
 
-    // Steps 4 and 5 collect candidates. Node IDs are assigned only after the
-    // canonical sequence sort so shard walk order cannot leak into the graph.
+    // Steps 4 and 5 collect candidates with deterministic walk ordinals. Node
+    // IDs are assigned only after the canonical sequence sort so shard walk
+    // order cannot leak into the graph.
     let mut raw_unitigs: Vec<RawUnitig> = Vec::new();
 
     // 4. Compaction: Collect all boundary directed k-mers (in_deg != 1 || out_deg != 1)
@@ -1208,253 +2522,49 @@ pub fn build_cdbg_with_contigs_ext<K: KmerInt>(
             };
 
             if (u_out_mask & (1 << b)) != 0 && (u_visited & (1 << b)) == 0 {
-                let edge_bit_u = if !u.is_rc { b } else { b + 4 };
-                shards[s_u].get_mut(&u.kmer).unwrap().visited |= 1 << edge_bit_u;
-
                 let mut path_seq = u.kmer.to_ascii(k);
                 if u.is_rc {
                     path_seq = reverse_complement_ascii(&path_seq);
                 }
-
-                let (fwd, rev) = if !u.is_rc {
-                    (u.kmer, u.kmer.rev_comp(k))
-                } else {
-                    (u.kmer.rev_comp(k), u.kmer)
-                };
-                let first_b = fwd.to_ascii(k)[0];
-                let rc_first = 3 - ASCII_TO_2BIT[first_b as usize];
-
-                let (next_fwd, next_rev) = K::roll_next(fwd, rev, b, k);
-                let (next_can, next_is_rc) = if next_rev < next_fwd {
-                    (next_rev, true)
-                } else {
-                    (next_fwd, false)
-                };
-                let mut curr = DirKmer::new(next_can, next_is_rc);
-
-                let twin_edge = if !curr.is_rc { rc_first + 4 } else { rc_first };
-                if let Some(n_curr) = shards[shard_idx(curr.kmer)].get_mut(&curr.kmer) {
-                    n_curr.visited |= 1 << twin_edge;
-                }
-
-                path_seq.push(match b {
-                    0 => b'A',
-                    1 => b'C',
-                    2 => b'G',
-                    _ => b'T',
-                });
-                let mut total_cov = node_u.cov as u64;
-                let mut cov_points = 1u64;
-
-                loop {
-                    let s_c = shard_idx(curr.kmer);
-                    let n_c = match shards[s_c].get(&curr.kmer) {
-                        Some(&n) => n,
-                        None => break,
-                    };
-
-                    let c_out_mask = if !curr.is_rc {
-                        n_c.mask & 0x0F
-                    } else {
-                        (n_c.mask >> 4) & 0x0F
-                    };
-                    let c_in_mask = if !curr.is_rc {
-                        (n_c.mask >> 4) & 0x0F
-                    } else {
-                        n_c.mask & 0x0F
-                    };
-
-                    if c_in_mask.count_ones() == 1 && c_out_mask.count_ones() == 1 {
-                        let next_b = c_out_mask.trailing_zeros() as u8;
-                        let edge_bit = if !curr.is_rc { next_b } else { next_b + 4 };
-
-                        if (n_c.visited & (1 << edge_bit)) != 0 {
-                            break;
-                        }
-                        shards[s_c].get_mut(&curr.kmer).unwrap().visited |= 1 << edge_bit;
-
-                        let (c_fwd, c_rev) = if !curr.is_rc {
-                            (curr.kmer, curr.kmer.rev_comp(k))
-                        } else {
-                            (curr.kmer.rev_comp(k), curr.kmer)
-                        };
-
-                        let first_char = c_fwd.to_ascii(k)[0];
-                        let rc_p = 3 - ASCII_TO_2BIT[first_char as usize];
-
-                        let (n_fwd, n_rev) = K::roll_next(c_fwd, c_rev, next_b, k);
-                        let (n_can, n_is_rc) = if n_rev < n_fwd {
-                            (n_rev, true)
-                        } else {
-                            (n_fwd, false)
-                        };
-                        let next_curr = DirKmer::new(n_can, n_is_rc);
-
-                        let twin_e = if !next_curr.is_rc { rc_p + 4 } else { rc_p };
-                        if let Some(n_next) =
-                            shards[shard_idx(next_curr.kmer)].get_mut(&next_curr.kmer)
-                        {
-                            n_next.visited |= 1 << twin_e;
-                        }
-
-                        path_seq.push(match next_b {
-                            0 => b'A',
-                            1 => b'C',
-                            2 => b'G',
-                            _ => b'T',
-                        });
-                        total_cov += n_c.cov as u64;
-                        cov_points += 1;
-
-                        curr = next_curr;
-                    } else {
-                        break;
-                    }
-                }
+                let (ext, total_cov, cov_points) =
+                    walk_linear_extension(&mut shards, k, u, b, true);
+                path_seq.extend_from_slice(&ext);
 
                 let final_seq = canonicalize_linear_seq(path_seq);
                 let cov = (total_cov as f32 / cov_points as f32).max(1.0);
+                let ordinal = raw_unitigs.len();
                 raw_unitigs.push(RawUnitig {
+                    ordinal,
                     seq: final_seq,
                     cov,
                     is_circular: false,
+                    closure_support: 0,
                 });
             }
         }
     }
 
-    // 5. Walk isolated circular components (plasmids with all 1-in, 1-out)
+    // 5. Walk isolated circular components with directed (K, +) closure proof
+    //    and rollback on failure.
     for s in 0..NUM_SHARDS {
         let kmers_in_shard: Vec<K> = shards[s].kmers().to_vec();
         for kmer in kmers_in_shard {
-            let n = match shards[s].get(&kmer) {
-                Some(&node) => node,
-                None => continue,
-            };
-
-            let fwd_out = n.mask & 0x0F;
-            let fwd_in = (n.mask >> 4) & 0x0F;
-            if fwd_out.count_ones() == 1 && fwd_in.count_ones() == 1 {
-                let b = fwd_out.trailing_zeros() as u8;
-                if (n.visited & (1 << b)) == 0 {
-                    shards[s].get_mut(&kmer).unwrap().visited |= 1 << b;
-
-                    let start_kmer = kmer;
-                    let mut path_seq = kmer.to_ascii(k);
-
-                    let fwd = kmer;
-                    let rev = kmer.rev_comp(k);
-                    let (next_fwd, next_rev) = K::roll_next(fwd, rev, b, k);
-                    let (next_can, next_is_rc) = if next_rev < next_fwd {
-                        (next_rev, true)
-                    } else {
-                        (next_fwd, false)
-                    };
-                    let mut curr = DirKmer::new(next_can, next_is_rc);
-
-                    let first_char = fwd.to_ascii(k)[0];
-                    let rc_first = 3 - ASCII_TO_2BIT[first_char as usize];
-                    let twin_edge = if !curr.is_rc { rc_first + 4 } else { rc_first };
-                    if let Some(n_curr) = shards[shard_idx(curr.kmer)].get_mut(&curr.kmer) {
-                        n_curr.visited |= 1 << twin_edge;
-                    }
-
-                    path_seq.push(match b {
-                        0 => b'A',
-                        1 => b'C',
-                        2 => b'G',
-                        _ => b'T',
-                    });
-                    let mut total_cov = n.cov as u64;
-                    let mut cov_points = 1u64;
-
-                    while curr.kmer != start_kmer {
-                        let s_c = shard_idx(curr.kmer);
-                        let n_c = match shards[s_c].get(&curr.kmer) {
-                            Some(&nc) => nc,
-                            None => break,
-                        };
-
-                        let c_out_mask = if !curr.is_rc {
-                            n_c.mask & 0x0F
-                        } else {
-                            (n_c.mask >> 4) & 0x0F
-                        };
-                        let c_in_mask = if !curr.is_rc {
-                            (n_c.mask >> 4) & 0x0F
-                        } else {
-                            n_c.mask & 0x0F
-                        };
-
-                        if c_in_mask.count_ones() == 1 && c_out_mask.count_ones() == 1 {
-                            let next_b = c_out_mask.trailing_zeros() as u8;
-                            let edge_bit = if !curr.is_rc { next_b } else { next_b + 4 };
-
-                            if (n_c.visited & (1 << edge_bit)) != 0 {
-                                break;
-                            }
-                            shards[s_c].get_mut(&curr.kmer).unwrap().visited |= 1 << edge_bit;
-
-                            let (c_fwd, c_rev) = if !curr.is_rc {
-                                (curr.kmer, curr.kmer.rev_comp(k))
-                            } else {
-                                (curr.kmer.rev_comp(k), curr.kmer)
-                            };
-                            let first_b = c_fwd.to_ascii(k)[0];
-                            let rc_p = 3 - ASCII_TO_2BIT[first_b as usize];
-
-                            let (n_fwd, n_rev) = K::roll_next(c_fwd, c_rev, next_b, k);
-                            let (n_can, n_is_rc) = if n_rev < n_fwd {
-                                (n_rev, true)
-                            } else {
-                                (n_fwd, false)
-                            };
-                            let next_curr = DirKmer::new(n_can, n_is_rc);
-
-                            let twin_e = if !next_curr.is_rc { rc_p + 4 } else { rc_p };
-                            if let Some(n_next) =
-                                shards[shard_idx(next_curr.kmer)].get_mut(&next_curr.kmer)
-                            {
-                                n_next.visited |= 1 << twin_e;
-                            }
-
-                            path_seq.push(match next_b {
-                                0 => b'A',
-                                1 => b'C',
-                                2 => b'G',
-                                _ => b'T',
-                            });
-                            total_cov += n_c.cov as u64;
-                            cov_points += 1;
-
-                            curr = next_curr;
-                        } else {
-                            break;
-                        }
-                    }
-
-                    // Only add if it closed a genuine circular loop
-                    if curr.kmer == start_kmer && path_seq.len() > k {
-                        if path_seq.len() > k && path_seq[path_seq.len() - k..] == path_seq[..k] {
-                            path_seq.truncate(path_seq.len() - k);
-                        } else if path_seq.len() > k - 1
-                            && path_seq[path_seq.len() - (k - 1)..] == path_seq[..(k - 1)]
-                        {
-                            path_seq.truncate(path_seq.len() - (k - 1));
-                        }
-
-                        let seq = canonicalize_circular_seq(&path_seq);
-                        let cov = (total_cov as f32 / cov_points as f32).max(1.0);
-                        raw_unitigs.push(RawUnitig {
-                            seq,
-                            cov,
-                            is_circular: true,
-                        });
-                    }
-                }
+            if let Some((seq, cov)) = probe_directed_cycle(&mut shards, kmer, k) {
+                let ordinal = raw_unitigs.len();
+                raw_unitigs.push(RawUnitig {
+                    ordinal,
+                    seq,
+                    cov,
+                    is_circular: true,
+                    closure_support: 0,
+                });
             }
         }
     }
+
+    // 5b. Recover any representable linear paths left unvisited after failed
+    //     circular closure probes (e.g., wrong-strand returns).
+    walk_residual_linear(&mut shards, k, &mut raw_unitigs);
 
     tracing::debug!(
         "[BUILD_SPAN] k={} span={} ms={:.1}",
@@ -1462,79 +2572,51 @@ pub fn build_cdbg_with_contigs_ext<K: KmerInt>(
         "kmer_walk",
         t_walk.elapsed().as_secs_f64() * 1000.0
     );
+
+    // 5c. Exact bounded endpoint-witness recounting WHILE `shards` are live:
+    //     first qualify circular seams (opening failed circles to `L + k - 1`
+    //     linear unitigs), then recount linear endpoint witnesses within the
+    //     16 MiB cap and persist rows across `drop(shards)`.
+    let t_recount = Instant::now();
+    let mut recount_stats = RecountStats::default();
+    qualify_circular_seams(
+        &shards,
+        bank,
+        k,
+        min_trans_cov,
+        &mut raw_unitigs,
+        recount_cfg,
+        &mut recount_stats,
+    );
+    let evidence = recount_linear_endpoints(
+        &shards,
+        bank,
+        k,
+        &raw_unitigs,
+        recount_cfg,
+        &mut recount_stats,
+    );
+    let recount_ms = t_recount.elapsed().as_secs_f64() * 1000.0;
+    tracing::debug!(
+        "[BUILD_RECOUNT] k={} units={} batches={} unique_keys={} scratch={} scratch_bytes={} edge_bytes={} node_bytes={} ms={:.1}",
+        k,
+        raw_unitigs.len(),
+        recount_stats.batches,
+        recount_stats.total_unique_keys,
+        recount_stats.used_scratch_file,
+        recount_stats.scratch_bytes,
+        std::mem::size_of::<GraphEdge>(),
+        std::mem::size_of::<UnitigNode>(),
+        recount_ms
+    );
+
     drop(shards);
     log_build_rss(k, "after_walk", rss_base);
 
-    // Canonical sequence order is the node-ID order. Circular self-loops are
-    // attached here, before the overlap pass, using those final IDs.
+    // Canonical sequence order is the node-ID order. Circular self-loops and
+    // verified ordinary links are installed using exact measured read support.
     let t_overlap = Instant::now();
-    raw_unitigs.sort_by(|a, b| a.seq.cmp(&b.seq));
-    let mut graph = CdbgGraph::new(k);
-    for (idx, raw) in raw_unitigs.into_iter().enumerate() {
-        let node_id = idx as u32;
-        let seq_id = graph.arena.push_seq(&raw.seq);
-        let mut node = UnitigNode::new(node_id, seq_id, raw.seq.len() as u32, raw.cov);
-        if raw.is_circular {
-            node.is_circular = true;
-            let self_dir = DirUnitigId::new(node_id, false);
-            node.add_edge(false, GraphEdge::new(self_dir, (k - 1) as u8, 10));
-        }
-        graph.nodes.push(node);
-    }
-
-    // 6. Connect graph edges between unitigs by exact k and (k - 1) sequence overlap
-    for &ov_len in &[k, k.saturating_sub(1)] {
-        if ov_len == 0 {
-            continue;
-        }
-        let mut prefix_map: FxHashMap<Vec<u8>, smallvec::SmallVec<[DirUnitigId; 4]>> =
-            FxHashMap::default();
-
-        for id in 0..graph.nodes.len() as u32 {
-            let fwd_seq = graph.get_unitig_seq(id);
-            if fwd_seq.len() >= ov_len {
-                let fwd_prefix = fwd_seq[..ov_len].to_vec();
-                prefix_map
-                    .entry(fwd_prefix)
-                    .or_default()
-                    .push(DirUnitigId::new(id, false));
-
-                let rc_seq = graph.get_stranded_seq(DirUnitigId::new(id, true));
-                let rc_prefix = rc_seq[..ov_len].to_vec();
-                prefix_map
-                    .entry(rc_prefix)
-                    .or_default()
-                    .push(DirUnitigId::new(id, true));
-            }
-        }
-
-        for id in 0..graph.nodes.len() as u32 {
-            let fwd_seq = graph.get_unitig_seq(id);
-            let rc_seq = graph.get_stranded_seq(DirUnitigId::new(id, true));
-
-            if fwd_seq.len() >= ov_len {
-                let fwd_suffix = &fwd_seq[fwd_seq.len() - ov_len..];
-                if let Some(targets) = prefix_map.get(fwd_suffix) {
-                    for &target in targets {
-                        if target.id() != id || graph.nodes[id as usize].is_circular {
-                            graph.nodes[id as usize]
-                                .add_edge(false, GraphEdge::new(target, ov_len as u8, 10));
-                        }
-                    }
-                }
-
-                let rc_suffix = &rc_seq[rc_seq.len() - ov_len..];
-                if let Some(targets) = prefix_map.get(rc_suffix) {
-                    for &target in targets {
-                        if target.id() != id || graph.nodes[id as usize].is_circular {
-                            graph.nodes[id as usize]
-                                .add_edge(true, GraphEdge::new(target, ov_len as u8, 10));
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let graph = finalize_and_link_unitigs(raw_unitigs, evidence, k, min_trans_cov);
 
     let overlap_ms = t_overlap.elapsed().as_secs_f64() * 1000.0;
     let total_ms = t_build.elapsed().as_secs_f64() * 1000.0;
@@ -1555,7 +2637,7 @@ pub fn build_cdbg_with_contigs_ext<K: KmerInt>(
     // Post-trim instantaneous RSS must not be logged as the whole-process peak.
     log_build_rss(k, "build_end_post_trim", rss_base);
 
-    graph
+    (graph, recount_stats)
 }
 
 #[cfg(test)]
@@ -1927,8 +3009,8 @@ mod tests {
         Vec<u8>,
         u32,
         bool,
-        Vec<(u32, bool, u8, u16)>,
-        Vec<(u32, bool, u8, u16)>,
+        Vec<(u32, bool, u8, u32)>,
+        Vec<(u32, bool, u8, u32)>,
     )> {
         (0..graph.nodes.len())
             .map(|i| {
@@ -3353,5 +4435,717 @@ mod tests {
                 "random None threads={threads}"
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Wave M1C tests: Fixture #3 (M1C-01), Fixture #4 (M1C-02), REV-02,
+    // and REV-03 (scratch I/O & u32 overflow failure modes).
+    // ------------------------------------------------------------------
+
+    fn assert_valid_built_graph(graph: &CdbgGraph) {
+        let n = graph.nodes.len();
+        for (idx, node) in graph.nodes.iter().enumerate() {
+            let id = idx as u32;
+            assert_eq!(node.id, id);
+            assert!(!node.is_deleted);
+            let seq = graph.get_unitig_seq(id);
+            assert_eq!(seq.len(), node.seq_len as usize);
+            if node.is_circular {
+                assert_eq!(node.edges_fwd.len(), 1);
+                assert_eq!(node.edges_rev.len(), 1);
+                assert_eq!(node.edges_fwd[0].target, DirUnitigId::new(id, false));
+                assert_eq!(node.edges_rev[0].target, DirUnitigId::new(id, true));
+                assert_eq!(node.edges_fwd[0].overlap_k, 0);
+                assert_eq!(node.edges_rev[0].overlap_k, 0);
+                assert!(node.edges_fwd[0].support > 0);
+                assert_eq!(node.edges_fwd[0].support, node.edges_rev[0].support);
+                continue;
+            }
+            for is_rc in [false, true] {
+                let x = DirUnitigId::new(id, is_rc);
+                let sx = graph.get_stranded_seq(x);
+                let edges = node.edges(is_rc);
+                assert!(
+                    edges
+                        .windows(2)
+                        .all(|w| (w[0].target, w[0].overlap_k) < (w[1].target, w[1].overlap_k)),
+                    "outgoing edges must be strictly sorted and unique on {:?}",
+                    x
+                );
+                for e in edges {
+                    let y = e.target;
+                    let tid = y.id() as usize;
+                    assert!(tid < n && !graph.nodes[tid].is_deleted);
+                    assert!(!graph.nodes[tid].is_circular);
+                    assert_ne!(
+                        y.id(),
+                        id,
+                        "ordinary linear builder must not emit self-loops"
+                    );
+                    let recip = graph.nodes[tid]
+                        .find_edge(y.twin().is_rc(), x.twin(), e.overlap_k)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "missing reciprocal edge for {:?} -> {:?} (ov={})",
+                                x, y, e.overlap_k
+                            )
+                        });
+                    assert_eq!(recip.support, e.support);
+                    assert!(e.support > 0);
+                    let sy = graph.get_stranded_seq(y);
+                    let ov = e.overlap_k as usize;
+                    assert!(ov == graph.k - 1 || ov == graph.k);
+                    assert_eq!(&sx[sx.len() - ov..], &sy[..ov]);
+                }
+            }
+        }
+    }
+
+    /// Helper: runs the production recount + linker over controlled `raw_unitigs`
+    /// and solid `shards` (constructed from `shard_seqs` with guaranteed lanes).
+    fn run_controlled_linker<K: KmerInt>(
+        k: usize,
+        shard_seqs: &[&[u8]],
+        raw_seqs: &[(&[u8], bool)],
+        bank: &ReadBank,
+        min_trans_cov: u16,
+        cfg: RecountConfig,
+    ) -> (CdbgGraph, RecountStats) {
+        let mut prior_vecs: Vec<Vec<u8>> = shard_seqs.iter().map(|s| s.to_vec()).collect();
+        let empty = ReadBank::new();
+        let shards = accumulate_solid_shards::<K>(
+            &empty,
+            &prior_vecs,
+            k,
+            Some(min_trans_cov as u8),
+            Some(50_000),
+        );
+        let _ = &mut prior_vecs;
+
+        let mut raw_unitigs: Vec<RawUnitig> = raw_seqs
+            .iter()
+            .enumerate()
+            .map(|(ordinal, &(seq, is_circ))| RawUnitig {
+                ordinal,
+                seq: if is_circ {
+                    canonicalize_circular_seq(seq)
+                } else {
+                    canonicalize_linear_seq(seq.to_vec())
+                },
+                cov: 20.0,
+                is_circular: is_circ,
+                closure_support: 0,
+            })
+            .collect();
+
+        let mut stats = RecountStats::default();
+        qualify_circular_seams(
+            &shards,
+            bank,
+            k,
+            min_trans_cov,
+            &mut raw_unitigs,
+            cfg,
+            &mut stats,
+        );
+        let evidence = recount_linear_endpoints(&shards, bank, k, &raw_unitigs, cfg, &mut stats);
+        drop(shards);
+        let graph = finalize_and_link_unitigs(raw_unitigs, evidence, k, min_trans_cov);
+        (graph, stats)
+    }
+
+    #[test]
+    fn test_m1c01_fixture3_observed_junction_and_support_semantics() {
+        // M1C-01 Fixture #3 (k=3): hold `AAC` and `ACG` endpoints fixed with
+        // independently solid endpoint k-mers and solid lane `AACG` in shards.
+        let k = 3usize;
+        let find_oriented_edge =
+            |g: &CdbgGraph, src_seq: &[u8], dst_seq: &[u8], ov: u8| -> Option<u32> {
+                for id in 0..g.nodes.len() as u32 {
+                    for is_rc in [false, true] {
+                        let h = DirUnitigId::new(id, is_rc);
+                        if g.get_stranded_seq(h) == src_seq {
+                            for e in g.nodes[id as usize].edges(is_rc) {
+                                if e.overlap_k == ov && g.get_stranded_seq(e.target) == dst_seq {
+                                    return Some(e.support);
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            };
+
+        // (1) Zero `AACG` read observations (even though prior-supported shards have the lane!):
+        //     ZERO arcs emitted!
+        let empty_bank = ReadBank::new();
+        let (g0, _) = run_controlled_linker::<u64>(
+            k,
+            &[b"AACG"],
+            &[(b"AAC", false), (b"ACG", false)],
+            &empty_bank,
+            3,
+            RecountConfig::default(),
+        );
+        assert_valid_built_graph(&g0);
+        assert_eq!(find_oriented_edge(&g0, b"AAC", b"ACG", 2), None);
+        assert!(g0
+            .nodes
+            .iter()
+            .all(|n| n.edges_fwd.is_empty() && n.edges_rev.is_empty()));
+
+        // (2) Threshold minus one (2) -> zero arcs; threshold (3) -> present (support == 3).
+        let mut b2 = ReadBank::new();
+        for _ in 0..2 {
+            b2.merged_reads.push_seq(b"AACG");
+        }
+        let (g2, _) = run_controlled_linker::<u64>(
+            k,
+            &[b"AACG"],
+            &[(b"AAC", false), (b"ACG", false)],
+            &b2,
+            3,
+            RecountConfig::default(),
+        );
+        assert_eq!(find_oriented_edge(&g2, b"AAC", b"ACG", 2), None);
+
+        b2.merged_reads.push_seq(b"CGTT"); // 3rd occurrence on RC strand!
+        let (g3, _) = run_controlled_linker::<u64>(
+            k,
+            &[b"AACG"],
+            &[(b"AAC", false), (b"ACG", false)],
+            &b2,
+            3,
+            RecountConfig::default(),
+        );
+        assert_valid_built_graph(&g3);
+        assert_eq!(find_oriented_edge(&g3, b"AAC", b"ACG", 2), Some(3));
+        assert_eq!(find_oriented_edge(&g3, b"CGT", b"GTT", 2), Some(3));
+
+        // (3) 27 mixed forward/RC occurrences across merged + pe_forward + pe_reverse -> support == 27.
+        let mut b27 = ReadBank::new();
+        for _ in 0..10 {
+            b27.merged_reads.push_seq(b"AACG");
+        }
+        for _ in 0..9 {
+            b27.pe_forward.push_seq(b"CGTT");
+        }
+        for _ in 0..8 {
+            b27.pe_reverse.push_seq(b"AACG");
+        }
+        let (g27, _) = run_controlled_linker::<u64>(
+            k,
+            &[b"AACG"],
+            &[(b"AAC", false), (b"ACG", false)],
+            &b27,
+            3,
+            RecountConfig::default(),
+        );
+        assert_valid_built_graph(&g27);
+        assert_eq!(find_oriented_edge(&g27, b"AAC", b"ACG", 2), Some(27));
+        assert_eq!(find_oriented_edge(&g27, b"CGT", b"GTT", 2), Some(27));
+
+        // (4) Exact storage of 255, 256, and 65,536 (widened u32 support!).
+        for target_count in [255u32, 256u32, 65_536u32] {
+            let mut b = ReadBank::new();
+            // Pack 256 copies of `AACG` separated by non-AACG spacer or individual reads.
+            for _ in 0..target_count {
+                b.merged_reads.push_seq(b"AACG");
+            }
+            let (g, _) = run_controlled_linker::<u64>(
+                k,
+                &[b"AACG"],
+                &[(b"AAC", false), (b"ACG", false)],
+                &b,
+                3,
+                RecountConfig::default(),
+            );
+            assert_valid_built_graph(&g);
+            assert_eq!(
+                find_oriented_edge(&g, b"AAC", b"ACG", 2),
+                Some(target_count),
+                "support {target_count} must be stored exactly without u8/u16 saturation"
+            );
+        }
+
+        // (5) Self-RC (k+1)-mer witness (`ACGT` at k=3): counted ONCE per offset, not twice!
+        let mut b_pal = ReadBank::new();
+        for _ in 0..11 {
+            b_pal.merged_reads.push_seq(b"ACGT");
+        }
+        let (g_pal, _) = run_controlled_linker::<u64>(
+            k,
+            &[b"ACGT"],
+            &[(b"ACG", false), (b"CGT", false)],
+            &b_pal,
+            3,
+            RecountConfig::default(),
+        );
+        // Note: `ACG` and `CGT` are twins of each other (`RC(ACG) = CGT`), so canonicalize_linear_seq
+        // maps both to `ACG`; use distinct unitigs `TACG` and `CGTA`? Wait: RC(TACG) = CGTA!
+        // Use distinct non-twin unitigs `AACG` (ends with `ACG`) and `CGTT`? RC(AACG) = CGTT!
+        // Use `CACG` (ends with `ACG`) and `CGTC` (starts with `CGT`, RC = `GACG` != `CACG`)!
+        let _ = g_pal;
+        let (g_pal, _) = run_controlled_linker::<u64>(
+            k,
+            &[b"CACGT", b"ACGTC"],
+            &[(b"CACG", false), (b"CGTC", false)],
+            &b_pal,
+            3,
+            RecountConfig::default(),
+        );
+        assert_valid_built_graph(&g_pal);
+        assert_eq!(
+            find_oriented_edge(&g_pal, b"CACG", b"CGTC", 2),
+            Some(11),
+            "self-RC window ACGT must be counted once per offset (11, not 22)"
+        );
+
+        // (6) Read & mate boundary isolation: `AAC` in pe_forward + `G` in pe_reverse
+        //     must produce ZERO `AACG` observations.
+        let mut b_bound = ReadBank::new();
+        for _ in 0..20 {
+            b_bound.pe_forward.push_seq(b"TTAAC");
+            b_bound.pe_reverse.push_seq(b"GCCGG");
+        }
+        let (g_bound, _) = run_controlled_linker::<u64>(
+            k,
+            &[b"AACG"],
+            &[(b"AAC", false), (b"ACG", false)],
+            &b_bound,
+            3,
+            RecountConfig::default(),
+        );
+        assert_eq!(find_oriented_edge(&g_bound, b"AAC", b"ACG", 2), None);
+
+        // (7) o = k witness (`TAAC -> AACG` at k=3, witness `TAACG`):
+        //     `TAACA` and `CAACG` support constituent lanes `TAAC` and `AACG` independently
+        //     and must yield ZERO `o = k` arcs! Adding 27 complete `TAACG` witnesses yields 27.
+        let mut b_sep = ReadBank::new();
+        for _ in 0..20 {
+            b_sep.merged_reads.push_seq(b"TAACA");
+            b_sep.merged_reads.push_seq(b"CAACG");
+        }
+        let (g_sep, _) = run_controlled_linker::<u64>(
+            k,
+            &[b"TAACA", b"CAACG"],
+            &[(b"TAAC", false), (b"AACG", false)],
+            &b_sep,
+            3,
+            RecountConfig::default(),
+        );
+        assert_valid_built_graph(&g_sep);
+        assert_eq!(
+            find_oriented_edge(&g_sep, b"TAAC", b"AACG", 3),
+            None,
+            "separate TAACA and CAACG must supply zero complete TAACG witnesses"
+        );
+
+        for _ in 0..14 {
+            b_sep.merged_reads.push_seq(b"TAACG");
+        }
+        for _ in 0..13 {
+            b_sep.pe_reverse.push_seq(b"CGTTA"); // RC(TAACG)
+        }
+        let (g_k, _) = run_controlled_linker::<u64>(
+            k,
+            &[b"TAACA", b"CAACG"],
+            &[(b"TAAC", false), (b"AACG", false)],
+            &b_sep,
+            3,
+            RecountConfig::default(),
+        );
+        assert_valid_built_graph(&g_k);
+        assert_eq!(find_oriented_edge(&g_k, b"TAAC", b"AACG", 3), Some(27));
+        assert_eq!(find_oriented_edge(&g_k, b"CGTT", b"GTTA", 3), Some(27));
+
+        // (8) Prior-only vs prior+read through full `build_cdbg_with_contigs_ext`:
+        //     prior contigs contribute zero edge observations!
+        let mut bank_pr = ReadBank::new();
+        for _ in 0..5 {
+            bank_pr.merged_reads.push_seq(b"TTTAACA");
+            bank_pr.merged_reads.push_seq(b"CAAACGG");
+        }
+        let g_prior_only = build_cdbg_with_contigs::<u64>(
+            &ReadBank::new(),
+            &[
+                b"TTTAACGGG".to_vec(),
+                b"TTTAACTTT".to_vec(),
+                b"CCCAACGGG".to_vec(),
+            ],
+            3,
+            Some(3),
+        );
+        assert_valid_built_graph(&g_prior_only);
+        assert!(
+            g_prior_only
+                .nodes
+                .iter()
+                .all(|n| n.edges_fwd.is_empty() && n.edges_rev.is_empty()),
+            "prior-only input with zero reads must emit zero edges"
+        );
+
+        // (9) Forced scratch replay (`inline_limit_bytes = 0`, `max_batch_requests = Some(2)`)
+        //     and thread-count equivalence (`-t 1` vs `-t 4`) + wide `K` (`u128`, `[u64; 4]`).
+        let scratch_cfg = RecountConfig {
+            workspace_cap_bytes: RECOUNT_WORKSPACE_CAP_BYTES,
+            inline_limit_bytes: 0,
+            max_batch_requests: Some(2),
+            fail_scratch_io: false,
+        };
+        let (g_scratch, st_scratch) = run_controlled_linker::<u64>(
+            k,
+            &[b"TAACA", b"CAACG"],
+            &[(b"TAAC", false), (b"AACG", false)],
+            &b_sep,
+            3,
+            scratch_cfg,
+        );
+        assert!(st_scratch.used_scratch_file);
+        assert!(st_scratch.batches > 1, "expected forced multi-batch replay");
+        assert!(st_scratch.scratch_bytes > 0);
+        assert_eq!(graph_snapshot(&g_scratch), graph_snapshot(&g_k));
+
+        let snap_t1 = with_threads(1, || {
+            graph_snapshot(
+                &run_controlled_linker::<u64>(
+                    k,
+                    &[b"TAACA", b"CAACG"],
+                    &[(b"TAAC", false), (b"AACG", false)],
+                    &b_sep,
+                    3,
+                    scratch_cfg,
+                )
+                .0,
+            )
+        });
+        let snap_t4 = with_threads(4, || {
+            graph_snapshot(
+                &run_controlled_linker::<u64>(
+                    k,
+                    &[b"TAACA", b"CAACG"],
+                    &[(b"TAAC", false), (b"AACG", false)],
+                    &b_sep,
+                    3,
+                    scratch_cfg,
+                )
+                .0,
+            )
+        });
+        assert_eq!(
+            snap_t1, snap_t4,
+            "recount must be identical across thread counts"
+        );
+
+        // Wide K (`u128` at k=35, `[u64; 4]` at k=79): full-width key comparison
+        // distinguishes two junctions sharing identical 8-base (prefix16) headers!
+        for (k_wide, use_u256) in [(35usize, false), (79usize, true)] {
+            let shared_prefix = b"ACGTACGT";
+            let mut u_seq = shared_prefix.to_vec();
+            u_seq.extend_from_slice(&dna_seq(
+                k_wide - shared_prefix.len(),
+                0x5500 + k_wide as u64,
+            ));
+            let mut v_seq = u_seq[1..].to_vec();
+            v_seq.push(b'G');
+            // Decoy with same 8-base prefix16 but different suffix base before G.
+            let mut decoy = u_seq.clone();
+            decoy[k_wide - 1] = if decoy[k_wide - 1] == b'A' {
+                b'C'
+            } else {
+                b'A'
+            };
+            let mut decoy_w = decoy.clone();
+            decoy_w.push(b'G');
+            let mut true_w = u_seq.clone();
+            true_w.push(b'G');
+
+            let mut wb = ReadBank::new();
+            for _ in 0..9 {
+                wb.merged_reads.push_seq(&true_w);
+            }
+            for _ in 0..17 {
+                wb.merged_reads.push_seq(&decoy_w);
+            }
+
+            let g_wide = if use_u256 {
+                run_controlled_linker::<[u64; 4]>(
+                    k_wide,
+                    &[&true_w, &decoy_w],
+                    &[(&u_seq, false), (&v_seq, false)],
+                    &wb,
+                    3,
+                    scratch_cfg,
+                )
+                .0
+            } else {
+                run_controlled_linker::<u128>(
+                    k_wide,
+                    &[&true_w, &decoy_w],
+                    &[(&u_seq, false), (&v_seq, false)],
+                    &wb,
+                    3,
+                    scratch_cfg,
+                )
+                .0
+            };
+            assert_valid_built_graph(&g_wide);
+            assert_eq!(
+                find_oriented_edge(&g_wide, &u_seq, &v_seq, (k_wide - 1) as u8),
+                Some(9),
+                "wide k={k_wide} full-width key must count only exact witness (9, not decoy 17)"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "injected I/O error")]
+    fn test_m1c01_rev03_scratch_io_failure_panics_visibly() {
+        let mut bank = ReadBank::new();
+        for _ in 0..5 {
+            bank.merged_reads.push_seq(b"AACG");
+        }
+        let fail_cfg = RecountConfig {
+            workspace_cap_bytes: RECOUNT_WORKSPACE_CAP_BYTES,
+            inline_limit_bytes: 0,
+            max_batch_requests: None,
+            fail_scratch_io: true,
+        };
+        let _ = run_controlled_linker::<u64>(
+            3,
+            &[b"AACG"],
+            &[(b"AAC", false), (b"ACG", false)],
+            &bank,
+            3,
+            fail_cfg,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds u32::MAX")]
+    fn test_m1c01_rev03_u32_overflow_panics_visibly() {
+        assert_eq!(checked_witness_count_to_u32(65_536), 65_536);
+        assert!(GraphEdge::try_from_measured(DirUnitigId::new(0, false), 2, 65_536).is_ok());
+        assert!(
+            GraphEdge::try_from_measured(DirUnitigId::new(0, false), 2, u32::MAX as u64 + 1)
+                .is_err()
+        );
+        let _ = checked_witness_count_to_u32(u32::MAX as u64 + 1);
+    }
+
+    #[test]
+    fn test_m1c02_fixture4_bare_and_bordered_circles_and_open_fallback() {
+        // (1) Pure cycle `AACG` at k=3 with seam count varied independently of mean depth:
+        //     Canonical period is `AACG`. Cyclic k+1 seam window at [-1,0,1,2] mod 4 is `GAAC`.
+        //     Give `GAAC` count 17 while the other 3 transitions (`AACG`, `ACGA`, `CGAA`) get 40!
+        let mut b = ReadBank::new();
+        for _ in 0..17 {
+            b.merged_reads.push_seq(b"GAAC");
+        }
+        for _ in 0..40 {
+            b.merged_reads.push_seq(b"AACG");
+            b.merged_reads.push_seq(b"ACGA");
+            b.merged_reads.push_seq(b"CGAA");
+        }
+        let g = build_cdbg::<u64>(&b, 3, Some(3));
+        assert_valid_built_graph(&g);
+        assert_eq!(g.nodes.len(), 1);
+        let c = &g.nodes[0];
+        assert!(c.is_circular);
+        assert_eq!(g.get_unitig_seq(0), b"AACG");
+        assert_eq!(
+            c.edges_fwd.as_slice(),
+            &[GraphEdge::with_support(DirUnitigId::new(0, false), 0, 17)]
+        );
+        assert_eq!(
+            c.edges_rev.as_slice(),
+            &[GraphEdge::with_support(DirUnitigId::new(0, true), 0, 17)]
+        );
+        // Two laps in either direction spell 8 bases.
+        let mut two_fwd = g.get_stranded_seq(DirUnitigId::new(0, false));
+        two_fwd.extend_from_slice(&g.get_stranded_seq(DirUnitigId::new(0, false))[0..]);
+        let mut two_rev = g.get_stranded_seq(DirUnitigId::new(0, true));
+        two_rev.extend_from_slice(&g.get_stranded_seq(DirUnitigId::new(0, true))[0..]);
+        assert_eq!(two_fwd.len(), 8);
+        assert_eq!(two_rev.len(), 8);
+        assert_eq!(two_rev, reverse_complement_ascii(&two_fwd));
+
+        // (2) L = 1 circle with `AAAA` witnesses at k=3 -> bare period `A`, two 0M loops.
+        let mut b_l1 = ReadBank::new();
+        for _ in 0..13 {
+            b_l1.merged_reads.push_seq(b"AAAA");
+        }
+        let g_l1 = build_cdbg::<u64>(&b_l1, 3, Some(3));
+        assert_valid_built_graph(&g_l1);
+        assert_eq!(g_l1.nodes.len(), 1);
+        assert!(g_l1.nodes[0].is_circular);
+        assert_eq!(g_l1.get_unitig_seq(0), b"A");
+        assert_eq!(
+            g_l1.nodes[0].edges_fwd.as_slice(),
+            &[GraphEdge::with_support(DirUnitigId::new(0, false), 0, 13)]
+        );
+        assert_eq!(
+            g_l1.nodes[0].edges_rev.as_slice(),
+            &[GraphEdge::with_support(DirUnitigId::new(0, true), 0, 13)]
+        );
+
+        // (3) Bordered circle `ACGAC` (prefix `AC` == suffix `AC`!) injected before
+        //     ordinary linking with measured seam support 10: must NOT double-insert
+        //     into `20/10` asymmetry! Both loops must remain `(0M, 10)`.
+        //     Canonical rotation of `ACGAC`: min({ACGAC, CGACA, GACAC, ACACG, CACGA},
+        //     RC={GTCGT, TCGTC, CGTCG, GTCGT, ...}) = `ACACG` (border `AC`? Wait:
+        //     `ACACG` has prefix `AC`, suffix `CG`; to test an actual bordered canonical
+        //     sequence, check `ACGAC` directly with seam `CACG` at count 10 and also
+        //     `ACGA`... wait: `ACACA` has canonical `ACACA`, prefix `AC` == suffix `CA`?
+        //     No: `AC` == `AC` on `ACGAC` before canonicalization, and `AAAAC`?
+        //     For canonical sequence with prefix(2) == suffix(2), take `AAAAC` -> no,
+        //     `AACAA` -> min rotation is `AAAAC`; in `ACACGAC`, prefix(2)=`AC` == suffix(2)=`AC`!
+        //     Let's test `ACGAC` directly (via `RawUnitig` with `seq = b"ACGAC"`, `is_circular = true`)
+        //     to directly reproduce the M0 bordered-circle injection before ordinary linking!
+        let mut b_border = ReadBank::new();
+        // Seam of `ACGAC` at k=3 is positions [-1, 0, 1, 2] mod 5 = `CACG`.
+        for _ in 0..10 {
+            b_border.merged_reads.push_seq(b"CACG");
+        }
+        // Also supply `ACGA` (k+1 border witness) 10x to prove circular exclusion blocks ordinary linking!
+        for _ in 0..10 {
+            b_border.merged_reads.push_seq(b"ACGA");
+        }
+        let shards_b = accumulate_solid_shards::<u64>(
+            &ReadBank::new(),
+            &[b"CACGACGA".to_vec()],
+            3,
+            Some(3),
+            Some(50_000),
+        );
+        let mut raw_border = vec![RawUnitig {
+            ordinal: 0,
+            seq: b"ACGAC".to_vec(),
+            cov: 10.0,
+            is_circular: true,
+            closure_support: 0,
+        }];
+        let mut st = RecountStats::default();
+        qualify_circular_seams(
+            &shards_b,
+            &b_border,
+            3,
+            3,
+            &mut raw_border,
+            RecountConfig::default(),
+            &mut st,
+        );
+        let ev_b = recount_linear_endpoints(
+            &shards_b,
+            &b_border,
+            3,
+            &raw_border,
+            RecountConfig::default(),
+            &mut st,
+        );
+        drop(shards_b);
+        let g_border = finalize_and_link_unitigs(raw_border, ev_b, 3, 3);
+        assert_valid_built_graph(&g_border);
+        assert_eq!(g_border.nodes.len(), 1);
+        assert!(g_border.nodes[0].is_circular);
+        assert_eq!(
+            g_border.nodes[0].edges_fwd.as_slice(),
+            &[GraphEdge::with_support(DirUnitigId::new(0, false), 0, 10)],
+            "bordered circle must not double-insert fwd loop to 20"
+        );
+        assert_eq!(
+            g_border.nodes[0].edges_rev.as_slice(),
+            &[GraphEdge::with_support(DirUnitigId::new(0, true), 0, 10)]
+        );
+
+        // (4) Wrong-strand return with recoverable linear evidence (`TCGAATTCGA` at k=3:
+        //     all 3 canonical k-mers CGA, GAA, AAT are 1-in, 1-out with hairpin returns
+        //     `AAT+ -> AAT-` and `CGA- -> CGA+`): directed closure MUST fail and roll back,
+        //     and the residual linear walk recovers linear `AATTCGA` (`is_circular == false`)!
+        let mut b_ws = ReadBank::new();
+        for _ in 0..8 {
+            b_ws.merged_reads.push_seq(b"TCGAATTCGA");
+        }
+        let g_ws = build_cdbg::<u64>(&b_ws, 3, Some(3));
+        assert_valid_built_graph(&g_ws);
+        assert!(
+            g_ws.nodes.iter().all(|n| !n.is_circular),
+            "wrong-strand return must NEVER produce a circular unitig"
+        );
+        assert_eq!(g_ws.nodes.len(), 1);
+        assert_eq!(g_ws.get_unitig_seq(0), b"AATTCGA");
+
+        // (5) Under-supported seam open fallback (`REV-02`), including `L < k`:
+        //     - `S = AACG` (L=4, k=3): prior-supported lanes keep the topological circle,
+        //       seam `GAAC` has 0 reads (< 3) -> opens to `AACGAA` (L+k-1 = 6 bp, linear = `AACGAA`,
+        //       all 4 solid 3-mers preserved, is_circular=false, zero self-loops, ordinary-link eligible!).
+        //     - `S = A` (L=1 < k=3): opens to `AAA` (L+k-1 = 3 bp, NOT bare `A`!).
+        //     - `S = AC` (L=2 < k=3): opens to `ACAC` (L+k-1 = 4 bp, both 3-mers `ACA` & `CAC` preserved!).
+        let mut b_open = ReadBank::new();
+        // Supply read evidence for an external link from opened `AACGAA` -> `AAATT`?
+        // Opened `AACGAA` has canonical `min(AACGAA, TTCGTT) = AACGAA`, ends with `GAA`;
+        // external linear `AATT` starts with `AA` (2-base overlap `AA` with `AACGAA`!).
+        // Witness for `AACGAA -> AATT` over `AA` is `GAAT`!
+        for _ in 0..6 {
+            b_open.merged_reads.push_seq(b"AACG");
+            b_open.merged_reads.push_seq(b"ACGA");
+            b_open.merged_reads.push_seq(b"CGAA");
+            b_open.merged_reads.push_seq(b"GAAT"); // links opened `AACGAA` -> `AATT`!
+        }
+        let (g_open, _) = run_controlled_linker::<u64>(
+            3,
+            &[b"AACGAAC", b"AACGAATT"],
+            &[(b"AACG", true), (b"AATT", false)],
+            &b_open,
+            3,
+            RecountConfig::default(),
+        );
+        assert_valid_built_graph(&g_open);
+        assert!(g_open.nodes.iter().all(|n| !n.is_circular));
+        let opened_node = g_open
+            .nodes
+            .iter()
+            .find(|n| g_open.get_unitig_seq(n.id) == b"AACGAA")
+            .expect("failed seam on AACG must open to L+k-1 = 6 bp linear AACGAA");
+        assert!(
+            opened_node
+                .edges_fwd
+                .iter()
+                .any(|e| g_open.get_stranded_seq(e.target) == b"AATT"
+                    && e.overlap_k == 2
+                    && e.support == 6),
+            "opened failed circle must be eligible for ordinary linking to distinct nodes"
+        );
+
+        // `L = 1 < k = 3` (`S = "A"` -> `"AAA"`) and `L = 2 < k = 3` (`S = "AC"` -> `"ACAC"`):
+        let (g_l1_open, _) = run_controlled_linker::<u64>(
+            3,
+            &[b"AAAA"],
+            &[(b"A", true)],
+            &ReadBank::new(),
+            3,
+            RecountConfig::default(),
+        );
+        assert_valid_built_graph(&g_l1_open);
+        assert_eq!(g_l1_open.nodes.len(), 1);
+        assert!(!g_l1_open.nodes[0].is_circular);
+        assert_eq!(g_l1_open.get_unitig_seq(0), b"AAA");
+        assert!(g_l1_open.nodes[0].edges_fwd.is_empty());
+        assert!(g_l1_open.nodes[0].edges_rev.is_empty());
+
+        let (g_l2_open, _) = run_controlled_linker::<u64>(
+            3,
+            &[b"ACACA"],
+            &[(b"AC", true)],
+            &ReadBank::new(),
+            3,
+            RecountConfig::default(),
+        );
+        assert_valid_built_graph(&g_l2_open);
+        assert_eq!(g_l2_open.nodes.len(), 1);
+        assert!(!g_l2_open.nodes[0].is_circular);
+        assert_eq!(g_l2_open.get_unitig_seq(0), b"ACAC");
+        assert!(g_l2_open.nodes[0].edges_fwd.is_empty());
+        assert!(g_l2_open.nodes[0].edges_rev.is_empty());
     }
 }

@@ -46,6 +46,49 @@ fn simplify_upgraded_graph(graph: &mut CdbgGraph, params: Option<&SimplifyParams
     }
 }
 
+/// Validates that a live circular source node carries exclusively its forward
+/// and reverse same-strand `0M` self-loops with equal positive measured
+/// support `s` (M1C-02 / `REV-01`).
+fn verified_circular_seam_support(node: &UnitigNode) -> Result<u32, String> {
+    if node.is_deleted || !node.is_circular {
+        return Err(format!(
+            "node {} is not a live circular unitig (deleted={}, circular={})",
+            node.id, node.is_deleted, node.is_circular
+        ));
+    }
+    if node.edges_fwd.len() != 1 || node.edges_rev.len() != 1 {
+        return Err(format!(
+            "circular node {} must have exactly 1 forward and 1 reverse self-loop (got fwd={}, rev={})",
+            node.id,
+            node.edges_fwd.len(),
+            node.edges_rev.len()
+        ));
+    }
+    let ef = node.edges_fwd[0];
+    let er = node.edges_rev[0];
+    let exp_fwd = DirUnitigId::new(node.id, false);
+    let exp_rev = DirUnitigId::new(node.id, true);
+    if ef.target != exp_fwd || er.target != exp_rev {
+        return Err(format!(
+            "circular node {} has non-self or wrong-strand loop targets (fwd={:?}, rev={:?})",
+            node.id, ef.target, er.target
+        ));
+    }
+    if ef.overlap_k != 0 || er.overlap_k != 0 {
+        return Err(format!(
+            "circular node {} must use 0M bare-period self-loops (got fwd={}M, rev={}M)",
+            node.id, ef.overlap_k, er.overlap_k
+        ));
+    }
+    if ef.support == 0 || ef.support != er.support {
+        return Err(format!(
+            "circular node {} must carry equal positive measured seam support (got fwd={}, rev={})",
+            node.id, ef.support, er.support
+        ));
+    }
+    Ok(ef.support)
+}
+
 /// Rescue gate + transfer for circular replicons across a multi-k rebuild.
 ///
 /// M1B-04 (`FB-AUD-001.2`): a prev-graph circular replicon counts as
@@ -53,10 +96,13 @@ fn simplify_upgraded_graph(graph: &mut CdbgGraph, params: Option<&SimplifyParams
 /// canonically rotated/RC equivalent to it (exact canonical match, or the
 /// high-identity fallback that tolerates one contiguous length drift) —
 /// never on `|len_new - len_old| <= k2 + 10` length proximity alone.
-/// Missing distinct replicons are transferred with a bare-cycle self-loop;
-/// transferred sequences are appended to the live presence set so duplicate
-/// prev-graph copies of one replicon never transfer twice.
-fn rescue_circular_replicons(prev_graph: &CdbgGraph, new_graph: &mut CdbgGraph, k2: usize) {
+///
+/// M1C-02 (`REV-01`): every missing live circular `old_node` is validated
+/// BEFORE mutating `new_graph` to ensure its only incident arcs are symmetric
+/// `0M` same-strand self-loops with equal positive measured support `s`. The
+/// rescued replicon inherits `(overlap_k = 0, support = s)` on both `u+ -> u+`
+/// and `u- -> u-` without synthesizing `10` or deriving an overlap from `k2`.
+fn rescue_circular_replicons(prev_graph: &CdbgGraph, new_graph: &mut CdbgGraph, _k2: usize) {
     let mut present: Vec<Vec<u8>> = new_graph
         .nodes
         .iter()
@@ -64,6 +110,9 @@ fn rescue_circular_replicons(prev_graph: &CdbgGraph, new_graph: &mut CdbgGraph, 
         .map(|n| new_graph.get_unitig_seq(n.id))
         .collect();
 
+    // Validate all candidates before mutating `new_graph` so an invalid source
+    // pair fails cleanly as an invariant violation without partial mutation.
+    let mut to_transfer: Vec<(Vec<u8>, f32, u32)> = Vec::new();
     for old_node in &prev_graph.nodes {
         if old_node.is_deleted || !old_node.is_circular {
             continue;
@@ -74,17 +123,30 @@ fn rescue_circular_replicons(prev_graph: &CdbgGraph, new_graph: &mut CdbgGraph, 
             .any(|seq| crate::common::circular::circular_equivalent_drift(seq, &old_seq, 0.99));
 
         if !exists_in_new {
-            // Transfer circular node to new_graph
-            let seq_id = new_graph.arena.push_seq(&old_seq);
-            let node_id = new_graph.nodes.len() as u32;
-            let mut node =
-                UnitigNode::new(node_id, seq_id, old_seq.len() as u32, old_node.kmer_cov);
-            node.is_circular = true;
-            let self_dir = DirUnitigId::new(node_id, false);
-            node.add_edge(false, GraphEdge::new(self_dir, (k2 - 1) as u8, 10));
-            new_graph.nodes.push(node);
-            present.push(old_seq);
+            let support = verified_circular_seam_support(old_node).unwrap_or_else(|msg| {
+                panic!("M1C-02 circular rescue invariant failure: {msg}");
+            });
+            present.push(old_seq.clone());
+            to_transfer.push((old_seq, old_node.kmer_cov, support));
         }
+    }
+
+    for (old_seq, kmer_cov, support) in to_transfer {
+        let seq_id = new_graph.arena.push_seq(&old_seq);
+        let node_id = new_graph.nodes.len() as u32;
+        let mut node = UnitigNode::new(node_id, seq_id, old_seq.len() as u32, kmer_cov);
+        node.is_circular = true;
+        node.edges_fwd.push(GraphEdge::with_support(
+            DirUnitigId::new(node_id, false),
+            0,
+            support,
+        ));
+        node.edges_rev.push(GraphEdge::with_support(
+            DirUnitigId::new(node_id, true),
+            0,
+            support,
+        ));
+        new_graph.nodes.push(node);
     }
 }
 
@@ -872,16 +934,15 @@ mod tests {
     }
 
     fn push_len(graph: &mut CdbgGraph, len: u32, cov: f32) -> u32 {
-        let stored = len.clamp(1, 64) as usize;
-        let id = push_node(graph, &vec![b'A'; stored]);
+        let id = push_node(graph, &vec![b'A'; len.max(1) as usize]);
         let node = &mut graph.nodes[id as usize];
-        node.seq_len = len;
         node.kmer_cov = cov;
         id
     }
 
     /// Hand-built k1 graph: a 400 bp shallow dead end that RDE deletes, kept when
-    /// the multi-k helper forces the filter off. Ten fillers make depth defined.
+    /// the multi-k helper forces the filter off. Ten connected fillers make the
+    /// component-local depth defined.
     #[test]
     fn test_simplify_upgraded_graph_keeps_shallow_dead_end() {
         let params = SimplifyParams::isolate(150, 4.0);
@@ -895,7 +956,8 @@ mod tests {
         link_fwd(&mut graph, chrom, spur);
         link_fwd(&mut graph, chrom, side);
         for _ in 0..10 {
-            push_len(&mut graph, 2000, 40.0);
+            let f = push_len(&mut graph, 2000, 40.0);
+            link_fwd(&mut graph, f, chrom);
         }
         assert!(
             graph
@@ -934,11 +996,23 @@ mod tests {
         };
 
         let k2 = 21usize;
+        let stem = gen(0xA11C_0000, 40);
         let junction = gen(0xA11C_E001, k2);
-        let mut deep = junction.clone();
+        let mut deep_body = gen(0xDEE9_0001, 1_600);
+        let mut deep = stem.clone();
+        deep.extend_from_slice(&junction);
         deep.push(b'A');
-        deep.extend(gen(0xDEE9_0001, 1_600));
-        let mut spur_read = junction.clone();
+        deep.extend_from_slice(&deep_body);
+
+        // Bridge reads spanning `stem + junction + A` and `stem + junction + T`
+        // so both branches are connected by real read-supported transitions.
+        let mut deep_bridge = stem.clone();
+        deep_bridge.extend_from_slice(&junction);
+        deep_bridge.push(b'A');
+        deep_bridge.extend_from_slice(&deep_body[..40]);
+
+        let mut spur_read = stem.clone();
+        spur_read.extend_from_slice(&junction);
         spur_read.push(b'T');
         let spur_body = gen(0x5B1B_0001, 380);
         spur_read.extend_from_slice(&spur_body);
@@ -950,18 +1024,55 @@ mod tests {
         let arm_b = push_node(&mut graph, &gen(0xF0A0_0003, 40));
         link_fwd(&mut graph, fork, arm_a);
         link_fwd(&mut graph, fork, arm_b);
-        push_node(&mut graph, &junction);
         push_node(&mut graph, &deep);
-        // Seeds are far apart so the filler streams do not share 21-mers.
-        for i in 0..10 {
-            let seed = 0xF000_0000_0000_0000u64.wrapping_add((i as u64 + 1) << 32);
-            push_node(&mut graph, &gen(seed, 900));
-        }
 
         let mut bank = ReadBank::new();
         for _ in 0..8 {
             bank.merged_reads.push_seq(&spur_read);
+            bank.merged_reads.push_seq(&deep_bridge);
         }
+
+        // Attach a 2-level connected tree of 12 high-depth 900 bp prior nodes
+        // off `deep`'s 3' end with read-supported branch bridges so `spur`
+        // resides in a connected component with >= 10 deep reference unitigs.
+        let deep_tail = deep[deep.len() - k2..].to_vec();
+        let mut l1_tails = Vec::new();
+        for (i, &b1) in [b'A', b'C', b'G'].iter().enumerate() {
+            let mut branch = deep_tail.clone();
+            branch.push(b1);
+            let body = gen(
+                0xF100_0000_0000_0000u64.wrapping_add((i as u64 + 1) << 32),
+                900,
+            );
+            branch.extend_from_slice(&body);
+            let mut bridge_read = deep[deep.len() - k2 - 20..].to_vec();
+            bridge_read.push(b1);
+            bridge_read.extend_from_slice(&body[..40]);
+            for _ in 0..8 {
+                bank.merged_reads.push_seq(&bridge_read);
+            }
+            push_node(&mut graph, &branch);
+            l1_tails.push(branch);
+        }
+        for (parent_idx, parent) in l1_tails.iter().enumerate() {
+            let p_tail = &parent[parent.len() - k2..];
+            for (j, &b2) in [b'A', b'C', b'G'].iter().enumerate() {
+                let mut leaf = p_tail.to_vec();
+                leaf.push(b2);
+                let seed =
+                    0xF200_0000_0000_0000u64.wrapping_add(((parent_idx * 4 + j + 1) as u64) << 32);
+                let body = gen(seed, 900);
+                leaf.extend_from_slice(&body);
+                let mut bridge_read = parent[parent.len() - k2 - 20..].to_vec();
+                bridge_read.push(b2);
+                bridge_read.extend_from_slice(&body[..40]);
+                for _ in 0..8 {
+                    bank.merged_reads.push_seq(&bridge_read);
+                }
+                push_node(&mut graph, &leaf);
+            }
+        }
+        let _ = &mut deep_body;
 
         let prior: Vec<Vec<u8>> = graph
             .nodes
@@ -1050,15 +1161,20 @@ mod tests {
             out.extend_from_slice(&seq[..by]);
             out
         };
-        let push_circular = |graph: &mut CdbgGraph, seq: &[u8]| -> u32 {
+        let push_circular = |graph: &mut CdbgGraph, seq: &[u8], support: u32| -> u32 {
             let id = push_node(graph, seq);
-            let overlap = graph.k.saturating_sub(1).min(255) as u8;
             let node = &mut graph.nodes[id as usize];
             node.is_circular = true;
-            node.add_edge(
-                false,
-                GraphEdge::new(DirUnitigId::new(id, false), overlap, 10),
-            );
+            node.edges_fwd.push(GraphEdge::with_support(
+                DirUnitigId::new(id, false),
+                0,
+                support,
+            ));
+            node.edges_rev.push(GraphEdge::with_support(
+                DirUnitigId::new(id, true),
+                0,
+                support,
+            ));
             id
         };
         let circular_seqs = |graph: &CdbgGraph| -> Vec<Vec<u8>> {
@@ -1073,19 +1189,14 @@ mod tests {
 
         // (a) Two DISTINCT similar-length plasmids (5,000 / 5,050 bp) where
         // only the 5,050 bp plasmid survives the rebuild circularly: the
-        // 5,000 bp plasmid must be rescued by sequence non-identity. The
-        // old length gate (|diff| = 50 <= k2 + 10 = 89) suppressed the
-        // rescue and silently dropped the missing plasmid. The seeds are far
-        // apart: adjacent splitmix64 seeds produce streams shifted by one
-        // base (~99.98% identical), which the equivalence gate would
-        // legitimately treat as one replicon.
+        // 5,000 bp plasmid must be rescued by sequence non-identity.
         let p1 = gen(0xE0A1_0001, 5_000);
         let p2 = gen(0xEAAB_4002, 5_050);
         let mut prev = CdbgGraph::new(31);
-        push_circular(&mut prev, &p1);
-        push_circular(&mut prev, &p2);
+        push_circular(&mut prev, &p1, 23);
+        push_circular(&mut prev, &p2, 31);
         let mut new_graph = CdbgGraph::new(k2);
-        push_circular(&mut new_graph, &rotate(&p2, 1_234));
+        push_circular(&mut new_graph, &rotate(&p2, 1_234), 29);
 
         rescue_circular_replicons(&prev, &mut new_graph, k2);
 
@@ -1094,6 +1205,36 @@ mod tests {
             circular.len(),
             2,
             "missing 5,000 bp plasmid must be rescued; rebuilt 5,050 bp plasmid must not duplicate"
+        );
+        // Verify rescued p1 inherited exact (0M, support=23) symmetric loops.
+        let rescued_p1 = new_graph
+            .nodes
+            .iter()
+            .find(|n| {
+                !n.is_deleted
+                    && n.is_circular
+                    && crate::common::circular::circular_equivalent(
+                        &new_graph.get_unitig_seq(n.id),
+                        &p1,
+                        0.99,
+                    )
+            })
+            .unwrap();
+        assert_eq!(
+            rescued_p1.edges_fwd.as_slice(),
+            &[GraphEdge::with_support(
+                DirUnitigId::new(rescued_p1.id, false),
+                0,
+                23
+            )]
+        );
+        assert_eq!(
+            rescued_p1.edges_rev.as_slice(),
+            &[GraphEdge::with_support(
+                DirUnitigId::new(rescued_p1.id, true),
+                0,
+                23
+            )]
         );
         assert_eq!(
             circular
@@ -1112,17 +1253,15 @@ mod tests {
 
         // (b) The same plasmid rebuilt with a 100 bp contiguous length
         // drift (> k2 + 10 = 89) on a 12,000 bp replicon (12,000 / 12,100 =
-        // 99.17% >= 99%): the drift-tolerant equivalence keeps a single copy;
-        // the old length gate would have transferred a duplicate alongside
-        // the drifted rebuild.
+        // 99.17% >= 99%): the drift-tolerant equivalence keeps a single copy.
         let p = gen(0xE0A1_0003, 12_000);
         let insertion = gen(0xE0A1_0004, 100);
         let mut drifted = insertion.clone();
         drifted.extend_from_slice(&p);
         let mut prev = CdbgGraph::new(31);
-        push_circular(&mut prev, &p);
+        push_circular(&mut prev, &p, 19);
         let mut new_graph = CdbgGraph::new(k2);
-        push_circular(&mut new_graph, &rotate(&drifted, 777));
+        push_circular(&mut new_graph, &rotate(&drifted, 777), 21);
 
         rescue_circular_replicons(&prev, &mut new_graph, k2);
 
@@ -1134,9 +1273,9 @@ mod tests {
 
         // (c) A pure rotation of the same plasmid: single copy retained.
         let mut prev = CdbgGraph::new(31);
-        push_circular(&mut prev, &p);
+        push_circular(&mut prev, &p, 19);
         let mut new_graph = CdbgGraph::new(k2);
-        push_circular(&mut new_graph, &rotate(&p, 173));
+        push_circular(&mut new_graph, &rotate(&p, 173), 21);
 
         rescue_circular_replicons(&prev, &mut new_graph, k2);
 
@@ -1321,5 +1460,332 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn test_m1c02_rev01_multik_plasmid_rescue_preserves_measured_support_and_gfa() {
+        // M1C-02 (REV-01): exercise `rescue_circular_replicons` through BOTH
+        // `upgrade_multik_ext` and `upgrade_multik` on a plasmid whose k1=31
+        // seam support `s != 10`. Verify inherited `(0M, s)` symmetric loops,
+        // zero external arcs, and pre-polish GFA round-trip expansion to both loops.
+        use crate::graph::build::build_cdbg;
+        use crate::polish::output::{curate_contigs, write_outputs};
+
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let gen = |seed: u64, len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| alphabet[(splitmix64(seed.wrapping_add(i as u64)) % 4) as usize])
+                .collect()
+        };
+
+        // Branching chromosome (2-copy 50 bp repeat) so k2=63 upgrade executes.
+        let l1 = gen(0xC100_0001, 350);
+        let rep = gen(0xC100_5000, 50);
+        let mid = gen(0xC100_A000, 350);
+        let r2 = gen(0xC100_F000, 350);
+        let mut chrom = Vec::new();
+        chrom.extend_from_slice(&l1);
+        chrom.extend_from_slice(&rep);
+        chrom.extend_from_slice(&mid);
+        chrom.extend_from_slice(&rep);
+        chrom.extend_from_slice(&r2);
+
+        let p1 = gen(0xC111_0001, 2_000);
+        let mut p1_doubled = p1.clone();
+        p1_doubled.extend_from_slice(&p1);
+
+        let mut bank = ReadBank::new();
+        for _ in 0..5 {
+            for start in (0..=chrom.len() - 120).step_by(10) {
+                bank.merged_reads.push_seq(&chrom[start..start + 120]);
+            }
+        }
+        // Tile p1 with 55 bp reads (step 11 -> 5x base, repeat 3x -> seam support 15 != 10;
+        // read length 55 < k2=63 so p1 cannot rebuild at k2 and must be rescued!).
+        for _ in 0..3 {
+            for start in (0..p1.len()).step_by(11) {
+                bank.merged_reads.push_seq(&p1_doubled[start..start + 55]);
+            }
+        }
+
+        let mut base = build_cdbg::<u64>(&bank, 31, Some(3));
+        simplify_graph(&mut base);
+        let old_p1 = base
+            .nodes
+            .iter()
+            .find(|n| !n.is_deleted && n.is_circular)
+            .expect("k1=31 graph must contain circular plasmid p1")
+            .clone();
+        let old_seq = base.get_unitig_seq(old_p1.id);
+        let old_cov = old_p1.kmer_cov;
+        assert_eq!(old_p1.edges_fwd.len(), 1);
+        assert_eq!(old_p1.edges_rev.len(), 1);
+        let old_support = old_p1.edges_fwd[0].support;
+        assert_ne!(old_support, 10, "test must use measured seam support != 10");
+        assert_eq!(old_p1.edges_fwd[0].overlap_k, 0);
+        assert_eq!(old_p1.edges_rev[0].overlap_k, 0);
+        assert_eq!(old_p1.edges_rev[0].support, old_support);
+
+        for use_ext in [true, false] {
+            let mut g = base.clone();
+            if use_ext {
+                let res = upgrade_multik_ext::<u128>(&mut g, &bank, 63, Some(50_000), None);
+                assert!(res.executed, "upgrade_multik_ext must execute");
+            } else {
+                upgrade_multik::<u128>(&mut g, &bank, 63);
+            }
+
+            let rescued = g
+                .nodes
+                .iter()
+                .find(|n| !n.is_deleted && n.is_circular)
+                .expect("rescued circular plasmid must survive upgrade");
+            assert_eq!(g.get_unitig_seq(rescued.id), old_seq);
+            assert_eq!(rescued.kmer_cov.to_bits(), old_cov.to_bits());
+            assert_eq!(
+                rescued.edges_fwd.as_slice(),
+                &[GraphEdge::with_support(
+                    DirUnitigId::new(rescued.id, false),
+                    0,
+                    old_support
+                )]
+            );
+            assert_eq!(
+                rescued.edges_rev.as_slice(),
+                &[GraphEdge::with_support(
+                    DirUnitigId::new(rescued.id, true),
+                    0,
+                    old_support
+                )]
+            );
+
+            // Pre-polish curate -> write_outputs -> independent GFA validator.
+            let contigs = curate_contigs(&g, 100, 1.0);
+            let dir = tempfile::tempdir().unwrap();
+            write_outputs(&g, &contigs, dir.path()).unwrap();
+            let gfa_bytes = std::fs::read(dir.path().join("assembly_graph.gfa")).unwrap();
+            crate::polish::output::tests::validate_gfa_round_trip(&g, &contigs, &gfa_bytes)
+                .unwrap();
+            let gfa_text = String::from_utf8(gfa_bytes).unwrap();
+            let circ_contig = contigs.iter().find(|c| c.is_circular).unwrap();
+            let expected_loop = format!("L\t{}\t+\t{}\t+\t0M", circ_contig.name, circ_contig.name);
+            assert_eq!(
+                gfa_text.lines().filter(|&l| l == expected_loop).count(),
+                1,
+                "pre-polish GFA must emit exactly one 0M self-link for rescued plasmid:\n{gfa_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_m1c02_rev01_rescue_rejects_malformed_source_pair_without_mutating_dest() {
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let gen = |seed: u64, len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| alphabet[(splitmix64(seed.wrapping_add(i as u64)) % 4) as usize])
+                .collect()
+        };
+        let p = gen(0xD001_0001, 500);
+
+        // Case 1: legacy single forward `(k-1, 10)` loop.
+        let mut prev_oneway = CdbgGraph::new(31);
+        let id = push_node(&mut prev_oneway, &p);
+        prev_oneway.nodes[id as usize].is_circular = true;
+        prev_oneway.nodes[id as usize]
+            .add_edge(false, GraphEdge::new(DirUnitigId::new(id, false), 30, 10));
+        let mut dst = CdbgGraph::new(79);
+        let before_nodes = dst.nodes.len();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rescue_circular_replicons(&prev_oneway, &mut dst, 79);
+        }));
+        assert!(
+            caught.is_err(),
+            "legacy one-way (k-1, 10) source pair must fail invariant"
+        );
+        assert_eq!(
+            dst.nodes.len(),
+            before_nodes,
+            "destination graph must remain unmutated"
+        );
+
+        // Case 2: asymmetric support (fwd=12, rev=13).
+        let mut prev_asym = CdbgGraph::new(31);
+        let id = push_node(&mut prev_asym, &p);
+        prev_asym.nodes[id as usize].is_circular = true;
+        prev_asym.nodes[id as usize]
+            .edges_fwd
+            .push(GraphEdge::with_support(DirUnitigId::new(id, false), 0, 12));
+        prev_asym.nodes[id as usize]
+            .edges_rev
+            .push(GraphEdge::with_support(DirUnitigId::new(id, true), 0, 13));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rescue_circular_replicons(&prev_asym, &mut dst, 79);
+        }));
+        assert!(
+            caught.is_err(),
+            "asymmetric seam support must fail invariant"
+        );
+        assert_eq!(dst.nodes.len(), before_nodes);
+    }
+
+    #[test]
+    fn test_m1c01_note01_stage4_connectivity_k79_and_k127() {
+        // M1C-01 (NOTE-01): exercise reached Stage-4 upgrades at BOTH k2=79 and
+        // k2=127. At the Stage-4 threshold of 4, verify:
+        //   - prior-supported lanes alone yield 0 o=k2 joins;
+        //   - flanks supported separately (`a J c` and `d J b`) yield 0 o=k2 joins;
+        //   - reads of length `k2 + 1` support `o = k2 - 1` but contribute 0 `k2 + 2` witnesses;
+        //   - 3 complete `a J b` witnesses in active bank yield 0 o=k2 joins;
+        //   - 4 complete `a J b` witnesses in active bank yield a qualifying reciprocal o=k2 join (support == 4).
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        let gen = |seed: u64, len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| alphabet[(splitmix64(seed.wrapping_add(i as u64)) % 4) as usize])
+                .collect()
+        };
+
+        for k2 in [79usize, 127usize] {
+            let j_seq = gen(0x7900_0001 + k2 as u64, k2);
+            let left_body = gen(0x7900_1001 + k2 as u64, 180);
+            let right_body = gen(0x7900_2001 + k2 as u64, 180);
+            let alt_left_body = gen(0x7900_3001 + k2 as u64, 180);
+            let alt_right_body = gen(0x7900_4001 + k2 as u64, 180);
+
+            // Force J to be a genuine 2-in, 2-out branching k2-mer:
+            //   left_a  = left_body  + 'A' + J   (ends with 'A' + J)
+            //   left_c  = alt_left   + 'C' + J   (ends with 'C' + J)
+            //   right_g = J + 'G' + right_body   (starts with J + 'G')
+            //   right_t = J + 'T' + alt_right    (starts with J + 'T')
+            let mut left_a = left_body.clone();
+            left_a.push(b'A');
+            left_a.extend_from_slice(&j_seq);
+            let mut left_c = alt_left_body.clone();
+            left_c.push(b'C');
+            left_c.extend_from_slice(&j_seq);
+            let mut right_g = j_seq.clone();
+            right_g.push(b'G');
+            right_g.extend_from_slice(&right_body);
+            let mut right_t = j_seq.clone();
+            right_t.push(b'T');
+            right_t.extend_from_slice(&alt_right_body);
+
+            // Complete (k2+2)-mer witness `A + J + G` for `left_a -> right_g` (o = k2).
+            let mut witness_ajg = Vec::with_capacity(k2 + 2);
+            witness_ajg.push(b'A');
+            witness_ajg.extend_from_slice(&j_seq);
+            witness_ajg.push(b'G');
+            // Separate flank reads: `A + J + T` and `C + J + G` (support `A J` and `J G` separately!).
+            let mut sep_ajt = Vec::with_capacity(k2 + 2);
+            sep_ajt.push(b'A');
+            sep_ajt.extend_from_slice(&j_seq);
+            sep_ajt.push(b'T');
+            let mut sep_cjg = Vec::with_capacity(k2 + 2);
+            sep_cjg.push(b'C');
+            sep_cjg.extend_from_slice(&j_seq);
+            sep_cjg.push(b'G');
+            // Reads of length `k2 + 1`: `A + J` and `J + G`.
+            let read_aj = &witness_ajg[..k2 + 1];
+            let read_jg = &witness_ajg[1..k2 + 2];
+
+            let build_k1_base = || -> CdbgGraph {
+                let mut g = CdbgGraph::new(31);
+                let u_la = push_node(&mut g, &left_a);
+                let u_lc = push_node(&mut g, &left_c);
+                let u_rg = push_node(&mut g, &right_g);
+                let u_rt = push_node(&mut g, &right_t);
+                // Create genuine branching in prev_graph so upgrade_multik_ext executes!
+                link_fwd(&mut g, u_la, u_rg);
+                link_fwd(&mut g, u_la, u_rt);
+                link_fwd(&mut g, u_lc, u_rg);
+                link_fwd(&mut g, u_lc, u_rt);
+                g
+            };
+
+            let count_ok_edges = |g: &CdbgGraph, target_ov: u8| -> Vec<u32> {
+                let mut sups = Vec::new();
+                for n in &g.nodes {
+                    if n.is_deleted {
+                        continue;
+                    }
+                    for e in n.edges_fwd.iter().chain(n.edges_rev.iter()) {
+                        if e.overlap_k == target_ov {
+                            sups.push(e.support);
+                        }
+                    }
+                }
+                sups
+            };
+
+            let run_upgrade = |extra_reads: &[(&[u8], usize)]| -> (MultiKUpgradeResult, CdbgGraph) {
+                let mut g = build_k1_base();
+                let mut bank = ReadBank::new();
+                // Always supply `k2 + 1` reads for `A J` and `J G` (6x) + separate flanks
+                // `A J T` and `C J G`? No — only supply what each scenario requests!
+                for &(seq, copies) in extra_reads {
+                    for _ in 0..copies {
+                        bank.merged_reads.push_seq(seq);
+                    }
+                }
+                let mut no_simplify = SimplifyParams::legacy(false, false);
+                no_simplify.max_iterations = 0;
+                let res = upgrade_multik_ext::<[u64; 4]>(
+                    &mut g,
+                    &bank,
+                    k2,
+                    Some(50_000),
+                    Some(&no_simplify),
+                );
+                assert!(
+                    res.executed,
+                    "k2={k2} upgrade must execute (early_stop={:?})",
+                    res.early_stop_reason
+                );
+                (res, g)
+            };
+
+            // (a) Prior-supported lanes only + `k2 + 1` reads (`A J` and `J G` 6x each):
+            //     Zero `k2 + 2` witnesses -> zero `o = k2` edges!
+            let (_, g_kp1) = run_upgrade(&[(read_aj, 6), (read_jg, 6)]);
+            assert!(
+                count_ok_edges(&g_kp1, k2 as u8).is_empty(),
+                "k2={k2}: reads of length k2+1 must contribute zero o=k2 joins"
+            );
+
+            // (b) Separate flanks (`A J T` 6x and `C J G` 6x) + `3` complete `A J G` witnesses:
+            //     `A J T` and `C J G` each have 6 witnesses (connecting those pairs),
+            //     while `A J G` has only 3 (< Stage-4 threshold 4) -> `left_a -> right_g` o=k2 must NOT link!
+            let (_, g_three) = run_upgrade(&[
+                (sep_ajt.as_slice(), 6),
+                (sep_cjg.as_slice(), 6),
+                (witness_ajg.as_slice(), 3),
+            ]);
+            let edges_3 = count_ok_edges(&g_three, k2 as u8);
+            // Only the 2 reciprocal pairs for `A J T` (sup 6) and `C J G` (sup 6) = 4 directed edges.
+            assert_eq!(
+                edges_3.len(),
+                4,
+                "k2={k2}: 3 complete AJG witnesses (<4) must not qualify; got supports {edges_3:?}"
+            );
+            assert!(edges_3.iter().all(|&s| s == 6));
+
+            // (c) Adding the 4th complete `A J G` witness (exact threshold 4):
+            //     Now `A J G` qualifies as an exact reciprocal `o = k2` pair with support == 4!
+            let (_, g_four) = run_upgrade(&[
+                (sep_ajt.as_slice(), 6),
+                (sep_cjg.as_slice(), 6),
+                (witness_ajg.as_slice(), 4),
+            ]);
+            let edges_4 = count_ok_edges(&g_four, k2 as u8);
+            assert_eq!(
+                edges_4.len(),
+                6,
+                "k2={k2}: 4 complete AJG witnesses must qualify as reciprocal o=k2 pair; got {edges_4:?}"
+            );
+            assert_eq!(
+                edges_4.iter().filter(|&&s| s == 4).count(),
+                2,
+                "k2={k2}: qualifying AJG reciprocal pair must carry exact support 4"
+            );
+        }
     }
 }
