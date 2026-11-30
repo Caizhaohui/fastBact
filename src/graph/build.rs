@@ -77,7 +77,7 @@ pub const ADAPTIVE_MIN_TRANS_COV_FLOOR: u16 = 2;
 /// Maximum adaptive solid transition threshold (caps high-depth error filtering
 /// at 5x so real 5x–11x Illumina AT/GC dropouts and low-copy plasmids are never
 /// pruned at 100x–150x sequencing depth).
-pub const ADAPTIVE_MIN_TRANS_COV_CEIL: u16 = 5;
+pub const ADAPTIVE_MIN_TRANS_COV_CEIL: u16 = 4;
 /// Upper bound on the initial sequencing-error descent walk (`err_end`) so
 /// low-depth chromosomal peaks (3x–9x, e.g. at k=127) are never stepped past
 /// onto a higher-copy plasmid peak.
@@ -6869,7 +6869,7 @@ mod tests {
         //   (b) bounded `err_end` walk never walks past a low-depth 3x-9x
         //       chromosomal distribution onto a high-copy plasmid peak
         //       (CS-SA01_30x/50x/100x at k=127).
-        assert_eq!(ADAPTIVE_MIN_TRANS_COV_CEIL, 5);
+        assert_eq!(ADAPTIVE_MIN_TRANS_COV_CEIL, 4);
 
         let make_peak_hist = |mode: usize, valley_at: usize| -> [u64; KMER_HIST_MAX + 1] {
             let mut hist = [0u64; KMER_HIST_MAX + 1];
@@ -6892,24 +6892,24 @@ mod tests {
         assert_eq!(est_mode20.min_trans_cov, 2, "30x mode=20: {:?}", est_mode20);
 
         let est_mode40 = derive_adaptive_min_trans_cov_from_hist(&make_peak_hist(40, 6), 0, 1);
-        assert_eq!(est_mode40.min_trans_cov, 5, "50x mode=40: {:?}", est_mode40);
+        assert_eq!(est_mode40.min_trans_cov, 4, "50x mode=40: {:?}", est_mode40);
 
         let est_mode55 = derive_adaptive_min_trans_cov_from_hist(&make_peak_hist(55, 6), 0, 1);
         assert_eq!(
-            est_mode55.min_trans_cov, 5,
-            "mode=55 must yield min_trans_cov=5: {:?}",
+            est_mode55.min_trans_cov, 4,
+            "mode=55 must yield min_trans_cov=4: {:?}",
             est_mode55
         );
 
         let est_mode60 = derive_adaptive_min_trans_cov_from_hist(&make_peak_hist(60, 6), 0, 1);
         assert_eq!(
-            est_mode60.min_trans_cov, 5,
+            est_mode60.min_trans_cov, 4,
             "60x-80x mode=60: {:?}",
             est_mode60
         );
 
         let est_mode80 = derive_adaptive_min_trans_cov_from_hist(&make_peak_hist(80, 7), 0, 1);
-        assert_eq!(est_mode80.min_trans_cov, 5, "80x mode=80: {:?}", est_mode80);
+        assert_eq!(est_mode80.min_trans_cov, 4, "80x mode=80: {:?}", est_mode80);
 
         // CS-BS01 (mode=100) and CS-SE01 (mode=150): capped at 5, never 11..12.
         let est_bs01 = derive_adaptive_min_trans_cov_from_hist(&make_peak_hist(100, 9), 0, 1);
