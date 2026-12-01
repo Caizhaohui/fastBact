@@ -258,6 +258,14 @@ fn check_multik_read_length_guard(bank: &ReadBank, k2: usize) -> Option<&'static
 /// (and carries higher per-k-mer error probability), so genuine chromosomal
 /// `k2`-mer depth is `<= k1`-mer depth. Capping prevents a high-copy plasmid
 /// peak at `k2` from ever escalating `min_trans_cov(k2)` above the `k1` stage.
+///
+/// M1R (CS-BS01/CS-SE01) verification: the cap is a pure `min(raw, prev)`, so
+/// it can only LOWER the k2 threshold relative to the raw adaptive estimate
+/// and never raises it — it cannot itself over-prune k2. The k2 over-pruning
+/// root cause was `recount_linear_endpoints` counting only `active_bank`
+/// reads (junctions whose reads were stripped by `filter_active_reads`
+/// dropped to 0 witnesses); that is fixed in `build.rs` by counting
+/// prior-contig junction witnesses alongside the reads.
 #[inline]
 fn cap_multik_min_trans_cov(raw_min_trans_cov: u16, prev_min_trans_cov: Option<u16>) -> u16 {
     match prev_min_trans_cov {

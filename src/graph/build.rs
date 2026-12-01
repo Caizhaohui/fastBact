@@ -74,9 +74,12 @@ pub struct PriorContig<'a> {
 pub const KMER_HIST_MAX: usize = 512;
 /// Minimum adaptive solid transition threshold (`min_trans_cov(k)` floor).
 pub const ADAPTIVE_MIN_TRANS_COV_FLOOR: u16 = 2;
-/// Maximum adaptive solid transition threshold (caps high-depth error filtering
-/// at 5x so real 5x–11x Illumina AT/GC dropouts and low-copy plasmids are never
-/// pruned at 100x–150x sequencing depth).
+/// Maximum adaptive solid transition threshold (caps high-depth error
+/// filtering at 4x so real 5x–11x Illumina AT/GC dropouts and low-copy
+/// plasmids are never pruned at 100x–150x sequencing depth). Verified by the
+/// M1R review: kept at 4 (lowering to 3 would panic `clamp` for `mode >= 120`
+/// where `depth_floor = mode/30` already exceeds 3, and would weaken the
+/// committed 100x–150x error-filtering calibration).
 pub const ADAPTIVE_MIN_TRANS_COV_CEIL: u16 = 4;
 /// Upper bound on the initial sequencing-error descent walk (`err_end`) so
 /// low-depth chromosomal peaks (3x–9x, e.g. at k=127) are never stepped past
@@ -87,7 +90,7 @@ const ADAPTIVE_ERR_END_MAX: usize = 6;
 /// k-mer coverage histogram (`M1D-02` / `FB-AUD-009.1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdaptiveThresholdEstimate {
-    /// Derived adaptive `min_trans_cov(k)`, bounded in `[2, 5]`.
+    /// Derived adaptive `min_trans_cov(k)`, bounded in `[2, 4]`.
     pub min_trans_cov: u16,
     /// Primary genomic k-mer coverage mode estimated from the read histogram (0 if none).
     pub genomic_mode: u16,
@@ -1139,13 +1142,13 @@ impl<K: KmerInt> Drop for SampleFlushGuard<'_, K> {
 /// k-mer coverage histogram (`hist[c]` = distinct canonical k-mers observed `c`
 /// times, `overflow` = distinct k-mers observed `> KMER_HIST_MAX` times).
 ///
-/// Bounded to `[ADAPTIVE_MIN_TRANS_COV_FLOOR (2), ADAPTIVE_MIN_TRANS_COV_CEIL (5)]`:
+/// Bounded to `[ADAPTIVE_MIN_TRANS_COV_FLOOR (2), ADAPTIVE_MIN_TRANS_COV_CEIL (4)]`:
 /// - At low to moderate sequencing depth (~30x–50x, k-mer mode ~18–47), the
 ///   depth band keeps `min_trans_cov = 2` so coverage valleys do not fragment
 ///   the graph.
 /// - At higher depth (60x–150x+), the cutoff tracks the first error-to-genome
-///   histogram valley clamped to `[(mode/30).clamp(2, 4), (mode/16).clamp(2, 5)]`,
-///   giving `3–4` at 60x–80x (k-mer mode ~48–79) and `4–5` at 100x–150x (filtering
+///   histogram valley clamped to `[(mode/30).clamp(2, 4), (mode/8).clamp(2, 4)]`,
+///   giving `3–4` at 60x–80x (k-mer mode ~48–79) and `4` at 100x–150x (filtering
 ///   recurrent sequencing errors without pruning genuine 5x–11x Illumina AT/GC
 ///   coverage dropouts or low-copy plasmids).
 pub fn derive_adaptive_min_trans_cov_from_hist(
@@ -1452,8 +1455,13 @@ fn accumulate_solid_shards_internal<K: KmerInt>(
             est.sampled_kmers,
             est.sample_stride
         );
-        let gate_u8 = (est.min_trans_cov as u8).min(15);
-        (gate_u8, est.min_trans_cov)
+        // M1R (CS-BS01/CS-SE01 regression recovery): pair admission keeps the
+        // historical solid floor (`t_solid = ADAPTIVE_MIN_TRANS_COV_FLOOR`)
+        // instead of tracking the adaptive `min_trans_cov`, restoring the
+        // pre-M1D-02 `target_solid_cov.unwrap_or(2)` semantics so
+        // low-coverage transitions are never starved before edge/unitig
+        // pruning applies the adaptive threshold (`gate`/`min_trans_cov`).
+        (ADAPTIVE_MIN_TRANS_COV_FLOOR as u8, est.min_trans_cov)
     };
     // CMS counters saturate at 15, so a higher gate cannot see a larger count.
     let gate = (min_trans_cov as u8).min(15);
@@ -2148,6 +2156,7 @@ impl Drop for WorkerBufGuard<'_> {
 /// `Vec` capacities across every phase of the batch.
 fn count_witness_batch<K: KmerInt, F: FnMut(u32, u8, u32)>(
     bank: &ReadBank,
+    prior_contigs: &[PriorContig<'_>],
     k: usize,
     mut requests: Vec<WitnessRequest<K>>,
     caller_live_bytes: usize,
@@ -2402,6 +2411,18 @@ fn count_witness_batch<K: KmerInt, F: FnMut(u32, u8, u32)>(
             }
         }
         peak_bytes = peak_bytes.max(phase2_tables_bytes.saturating_add(oversized_peak));
+    }
+
+    // M1R (CS-BS01/CS-SE01 regression recovery): scan prior contigs as
+    // additional (k + 1)-mer / (k + 2)-mer junction witnesses. At the multi-k
+    // stage `filter_active_reads` strips junction-spanning reads from
+    // `active_bank`; the prior contigs still traverse those junctions, so
+    // each occurrence of a witness inside a prior contig restores one unit
+    // of the pre-filter support and the junction is not falsely dropped.
+    // Prior-contig slices are caller-owned memory (scanned in place, never
+    // copied), so the bounded M1C-01 recount workspace is unchanged.
+    for prior in prior_contigs {
+        scan_seq(prior.seq, 0);
     }
 
     drop(prefix16);
@@ -2868,8 +2889,11 @@ fn qualify_circular_seams<K: KmerInt>(
             vec_allocated_bytes(pending_indices).saturating_add(vec_allocated_bytes(&counts));
         if !batch_reqs.is_empty() {
             let reqs = std::mem::take(batch_reqs);
+            // M1R: seam qualification stays read-only (bank); prior-contig
+            // witness scanning is scoped to `recount_linear_endpoints`.
             let (uniq, batch_peak) = count_witness_batch(
                 bank,
+                &[],
                 k,
                 reqs,
                 caller_live,
@@ -3003,9 +3027,15 @@ fn emit_linear_endpoint_requests<K: KmerInt>(
 /// Phase B (while `shards` are live): recount all lane-verified endpoint
 /// witnesses for linear unitigs in bounded batches (<= 16 MiB) and persist
 /// ordinal-indexed 16-slot `u32` rows across `drop(shards)`.
+///
+/// M1R (CS-BS01/CS-SE01 regression recovery): when prior contigs are passed
+/// (as in `build_cdbg_with_prior_contigs_ext`), they are scanned as junction
+/// witnesses alongside `bank`, so junctions whose reads were filtered out of
+/// `active_bank` by `filter_active_reads` are not falsely dropped.
 fn recount_linear_endpoints<K: KmerInt>(
     shards: &[SortedSolidKmerShard<K>],
     bank: &ReadBank,
+    prior_contigs: &[PriorContig<'_>],
     k: usize,
     raw_unitigs: &[RawUnitig],
     cfg: RecountConfig,
@@ -3051,6 +3081,7 @@ fn recount_linear_endpoints<K: KmerInt>(
             let reqs = std::mem::take(batch_reqs);
             let (uniq, batch_peak) = count_witness_batch(
                 bank,
+                prior_contigs,
                 k,
                 reqs,
                 caller_live,
@@ -3099,6 +3130,7 @@ fn recount_linear_endpoints<K: KmerInt>(
             for chunk in scratch_unitig_reqs.chunks(max_reqs) {
                 let (uniq, batch_peak) = count_witness_batch(
                     bank,
+                    prior_contigs,
                     k,
                     chunk.to_vec(),
                     caller_live,
@@ -3543,6 +3575,7 @@ fn build_cdbg_with_recount_config<K: KmerInt>(
     let evidence = recount_linear_endpoints(
         &shards,
         bank,
+        contigs,
         k,
         &raw_unitigs,
         recount_cfg,
@@ -4447,8 +4480,9 @@ mod tests {
             (t.min(15), t as u16)
         } else {
             let est = estimate_adaptive_min_trans_cov::<K>(bank, k);
-            let gate_u8 = (est.min_trans_cov as u8).min(15);
-            (gate_u8, est.min_trans_cov)
+            // M1R: mirror production - pair admission stays on the solid
+            // floor instead of tracking the adaptive `min_trans_cov`.
+            (ADAPTIVE_MIN_TRANS_COV_FLOOR as u8, est.min_trans_cov)
         };
         let cms_prior_reps = (min_trans_cov as u8).min(15).max(t_solid).min(15);
         for c in contigs {
@@ -5493,7 +5527,8 @@ mod tests {
             cfg,
             &mut stats,
         );
-        let evidence = recount_linear_endpoints(&shards, bank, k, &raw_unitigs, cfg, &mut stats);
+        let evidence =
+            recount_linear_endpoints(&shards, bank, &[], k, &raw_unitigs, cfg, &mut stats);
         drop(shards);
         let graph = finalize_and_link_unitigs(raw_unitigs, evidence, k, min_trans_cov);
         (graph, stats)
@@ -5844,6 +5879,129 @@ mod tests {
     }
 
     #[test]
+    fn test_m1r_prior_contig_witnesses_preserve_filtered_junction_links() {
+        // M1R (CS-BS01/CS-SE01 regression recovery): at the multi-k stage
+        // `filter_active_reads` strips junction-spanning reads from
+        // `active_bank`. `recount_linear_endpoints` must then count the
+        // (k+1)-mer junction witnesses from the prior contigs so
+        // `finalize_and_link_unitigs` preserves the junction link instead of
+        // falsely dropping it (support 0 from the filtered bank).
+        let k = 3usize;
+        let min_trans_cov = 2u16;
+
+        // Shard priors realize the solid junction lane `TAA -> AAC` (plus its
+        // `CTA -> TAA` / `GTA -> TAA` flanks); each prior contig contains the
+        // witness (k+1)-mer `TAAC` exactly once, so the two priors supply
+        // exactly `min_trans_cov` witnesses with zero surviving reads.
+        let prior_vecs: Vec<Vec<u8>> = vec![b"CTAACGT".to_vec(), b"GTAACGT".to_vec()];
+        let priors: Vec<PriorContig<'_>> = prior_vecs
+            .iter()
+            .map(|s| PriorContig {
+                seq: s.as_slice(),
+                prior_cov: Some(20.0),
+            })
+            .collect();
+        let empty = ReadBank::new();
+        let shards = accumulate_solid_shards::<u64>(
+            &empty,
+            &prior_vecs,
+            k,
+            Some(min_trans_cov as u8),
+            Some(50_000),
+        );
+
+        let make_raw_unitigs = || {
+            [(b"CTAA".as_slice(), false), (b"AACGT".as_slice(), false)]
+                .iter()
+                .enumerate()
+                .map(|(ordinal, &(seq, is_circ))| RawUnitig {
+                    ordinal,
+                    seq: if is_circ {
+                        canonicalize_circular_seq(seq)
+                    } else {
+                        canonicalize_linear_seq(seq.to_vec())
+                    },
+                    cov: 20.0,
+                    is_circular: is_circ,
+                    is_prior_contig: false,
+                    closure_support: 0,
+                })
+                .collect::<Vec<RawUnitig>>()
+        };
+
+        // The filtered active bank keeps only reads that do NOT span the
+        // TAA|AAC junction: none contains the witness `TAAC` or its RC `GTTA`.
+        let mut active_bank = ReadBank::new();
+        active_bank.merged_reads.push_seq(b"CCCAA");
+        active_bank.pe_forward.push_seq(b"TTTGG");
+
+        let find_oriented_edge =
+            |g: &CdbgGraph, src_seq: &[u8], dst_seq: &[u8], ov: u8| -> Option<u32> {
+                for id in 0..g.nodes.len() as u32 {
+                    for is_rc in [false, true] {
+                        let h = DirUnitigId::new(id, is_rc);
+                        if g.get_stranded_seq(h) == src_seq {
+                            for e in g.nodes[id as usize].edges(is_rc) {
+                                if e.overlap_k == ov && g.get_stranded_seq(e.target) == dst_seq {
+                                    return Some(e.support);
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            };
+
+        // With prior-contig witnesses counted, the `CTAA -> AACGT`
+        // (o = k - 1) junction link survives with support == 2: one witness
+        // per prior contig, zero from the filtered bank.
+        let mut stats = RecountStats::default();
+        let ev_prior = recount_linear_endpoints(
+            &shards,
+            &active_bank,
+            &priors,
+            k,
+            &make_raw_unitigs(),
+            RecountConfig::default(),
+            &mut stats,
+        );
+        // Regression contrast (pre-M1R behavior): without prior-contig
+        // witnesses the same junction is falsely dropped (count 0 < 2).
+        let ev_noprior = recount_linear_endpoints(
+            &shards,
+            &active_bank,
+            &[],
+            k,
+            &make_raw_unitigs(),
+            RecountConfig::default(),
+            &mut stats,
+        );
+        drop(shards);
+
+        let g_prior = finalize_and_link_unitigs(make_raw_unitigs(), ev_prior, k, min_trans_cov);
+        assert_valid_built_graph(&g_prior);
+        assert_eq!(
+            find_oriented_edge(&g_prior, b"CTAA", b"AACGT", 2),
+            Some(2),
+            "prior-contig witnesses must preserve the filtered junction link"
+        );
+        // Reciprocal (reverse-strand) view of the same link.
+        assert_eq!(
+            find_oriented_edge(&g_prior, b"ACGTT", b"TTAG", 2),
+            Some(2),
+            "reciprocal prior-supported junction arc must carry the same support"
+        );
+
+        let g_noprior = finalize_and_link_unitigs(make_raw_unitigs(), ev_noprior, k, min_trans_cov);
+        assert_valid_built_graph(&g_noprior);
+        assert_eq!(
+            find_oriented_edge(&g_noprior, b"CTAA", b"AACGT", 2),
+            None,
+            "pre-M1R recount (reads only) must drop the filtered junction"
+        );
+    }
+
+    #[test]
     #[should_panic(expected = "injected I/O error")]
     fn test_m1c01_rev03_scratch_io_failure_panics_visibly() {
         let mut bank = ReadBank::new();
@@ -5984,6 +6142,7 @@ mod tests {
         let ev_b = recount_linear_endpoints(
             &shards_b,
             &b_border,
+            &[],
             3,
             &raw_border,
             RecountConfig::default(),
@@ -6329,6 +6488,7 @@ mod tests {
             let mut ev_inline = recount_linear_endpoints(
                 &lin_shards,
                 &bank,
+                &[],
                 k,
                 &lin_inline,
                 cfg,
@@ -6379,6 +6539,7 @@ mod tests {
             let mut ev_scratch = recount_linear_endpoints(
                 &lin_shards,
                 &bank,
+                &[],
                 k,
                 &lin_scratch,
                 cfg,
@@ -6614,7 +6775,7 @@ mod tests {
             }];
             let mut lin_stats = RecountStats::default();
             let mut ev =
-                recount_linear_endpoints(&shards, &bank, k, &lin_unitigs, cfg, &mut lin_stats);
+                recount_linear_endpoints(&shards, &bank, &[], k, &lin_unitigs, cfg, &mut lin_stats);
             assert_eq!(lin_stats.linear_batches, 1);
             assert!(
                 lin_stats.peak_workspace_bytes <= cfg.workspace_cap_bytes,

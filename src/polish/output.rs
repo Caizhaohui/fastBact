@@ -1417,4 +1417,195 @@ pub(crate) mod tests {
             "M1C-05 GFA repair must leave contigs.fa SHA-256 byte-identical"
         );
     }
+
+    #[test]
+    fn test_m1r_polish_preserves_linked_overlap_bytes_in_gfa_and_fasta() {
+        // M1R regression (post-polish FASTA/GFA overlap-byte disagreement):
+        // `PolisherState::apply_consensus` must freeze each node's incident
+        // `overlap_k` prefix/suffix regions (max overlap over `edges_rev` on
+        // the left, `edges_fwd` on the right), so after `polish_stage` every
+        // L-edge emitted by `write_gfa` still has 100% byte-identical
+        // `overlap_k` suffix/prefix bytes between the emitted contigs.fa
+        // sequences and the GFA S-segments.
+        use crate::common::bitseq::ReadBank;
+        use crate::polish::consensus::polish_stage;
+        use std::collections::BTreeMap;
+
+        fn alt(x: u8) -> u8 {
+            match x {
+                b'A' => b'C',
+                b'C' => b'G',
+                b'G' => b'T',
+                _ => b'A',
+            }
+        }
+
+        let k = 31usize;
+        let a = gen_seq(0x6D1A_0001, 200);
+        // B repeats A's last k - 1 bases (o = k - 1 link A -> B).
+        let mut b: Vec<u8> = a[200 - (k - 1)..].to_vec();
+        b.extend_from_slice(&gen_seq(0x6D1B_0002, 200 - (k - 1)));
+        // C repeats B's last k bases (o = k link B -> C).
+        let mut c: Vec<u8> = b[200 - k..].to_vec();
+        c.extend_from_slice(&gen_seq(0x6D1C_0003, 201 - k));
+        assert_eq!(b.len(), 200);
+        assert_eq!(c.len(), 201);
+        assert_eq!(&b[..k - 1], &a[200 - (k - 1)..]);
+        assert_eq!(&c[..k], &b[200 - k..]);
+
+        let mut graph = CdbgGraph::new(k);
+        let a_id = push_linear(&mut graph, &a);
+        let b_id = push_linear(&mut graph, &b);
+        let c_id = push_linear(&mut graph, &c);
+        // Install reciprocal arcs exactly as `finalize_and_link_unitigs`
+        // does: A -> B with o = k - 1 and B -> C with o = k.
+        graph.nodes[a_id as usize]
+            .edges_fwd
+            .push(GraphEdge::with_support(
+                DirUnitigId::new(b_id, false),
+                (k - 1) as u8,
+                9,
+            ));
+        graph.nodes[b_id as usize]
+            .edges_rev
+            .push(GraphEdge::with_support(
+                DirUnitigId::new(a_id, true),
+                (k - 1) as u8,
+                9,
+            ));
+        graph.nodes[b_id as usize]
+            .edges_fwd
+            .push(GraphEdge::with_support(
+                DirUnitigId::new(c_id, false),
+                k as u8,
+                7,
+            ));
+        graph.nodes[c_id as usize]
+            .edges_rev
+            .push(GraphEdge::with_support(
+                DirUnitigId::new(b_id, true),
+                k as u8,
+                7,
+            ));
+
+        // Pile up 6x (>= MIN_POLISH_COV = 5) alt-allele votes at:
+        // - B[10], strictly inside B's frozen left overlap (k - 1 = 30): the
+        //   unfrozen consensus would rewrite it and break the A/B overlap
+        //   bytes (the pre-M1R disagreement);
+        // - B[120], strictly interior: the consensus edit must still apply.
+        let mut bank = ReadBank::new();
+        let mut left_read = b[..100].to_vec();
+        left_read[10] = alt(b[10]);
+        for _ in 0..6 {
+            bank.merged_reads.push_seq(&left_read);
+        }
+        let mut mid_read = b[50..200].to_vec();
+        mid_read[120 - 50] = alt(b[120]);
+        for _ in 0..6 {
+            bank.merged_reads.push_seq(&mid_read);
+        }
+
+        let stats = polish_stage(&mut graph, &bank, 100);
+        assert_eq!(
+            stats.bases_modified, 1,
+            "the interior SNV at B[120] must still be consensus-corrected"
+        );
+        let polished_b = graph.get_unitig_seq(b_id);
+        assert_eq!(
+            &polished_b[..k - 1],
+            &b[..k - 1],
+            "B's left overlap prefix must stay frozen byte-for-byte"
+        );
+        assert_eq!(
+            &polished_b[polished_b.len() - k..],
+            &b[b.len() - k..],
+            "B's right overlap suffix must stay frozen byte-for-byte"
+        );
+        assert_eq!(graph.get_unitig_seq(a_id), a, "A must be unchanged");
+        assert_eq!(graph.get_unitig_seq(c_id), c, "C must be unchanged");
+        assert_eq!(
+            &polished_b[120..121],
+            &[alt(b[120])],
+            "the interior SNV at B[120] must be corrected to the read allele"
+        );
+
+        // Emit outputs and verify every L-edge's overlap bytes match 100%.
+        let contigs = curate_contigs(&graph, 100, 1.0);
+        assert_eq!(contigs.len(), 3, "all three linked contigs must survive");
+        let dir = tempfile::tempdir().unwrap();
+        write_outputs(&graph, &contigs, dir.path()).unwrap();
+
+        // Parse contigs.fa into name -> sequence.
+        let fasta = std::fs::read_to_string(dir.path().join("contigs.fa")).unwrap();
+        let mut fa_seqs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut current: Option<(String, Vec<u8>)> = None;
+        for line in fasta.lines() {
+            if let Some(header) = line.strip_prefix('>') {
+                if let Some((name, seq)) = current.take() {
+                    fa_seqs.insert(name, seq);
+                }
+                let name = header.split_whitespace().next().unwrap().to_string();
+                current = Some((name, Vec::new()));
+            } else if let Some((_, seq)) = current.as_mut() {
+                seq.extend_from_slice(line.as_bytes());
+            }
+        }
+        if let Some((name, seq)) = current.take() {
+            fa_seqs.insert(name, seq);
+        }
+        assert_eq!(fa_seqs.len(), 3);
+
+        // Parse assembly_graph.gfa: each S-segment must be byte-identical to
+        // the contigs.fa sequence, and every L-edge's oriented suffix/prefix
+        // overlap must match byte-for-byte.
+        let rc = crate::common::bitseq::reverse_complement_ascii;
+        let orient = |seq: &[u8], sign: &str| -> Vec<u8> {
+            if sign == "-" {
+                rc(seq)
+            } else {
+                seq.to_vec()
+            }
+        };
+        let gfa = std::fs::read_to_string(dir.path().join("assembly_graph.gfa")).unwrap();
+        let mut s_seqs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut l_lines = 0usize;
+        for line in gfa.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields[0] {
+                "S" => {
+                    let name = fields[1];
+                    let seq = fields[2].as_bytes();
+                    assert_eq!(
+                        seq,
+                        fa_seqs[name].as_slice(),
+                        "GFA S-segment '{name}' must be byte-identical to contigs.fa"
+                    );
+                    s_seqs.insert(name.to_string(), seq.to_vec());
+                }
+                "L" => {
+                    l_lines += 1;
+                    let (from, from_sign, to, to_sign) =
+                        (fields[1], fields[2], fields[3], fields[4]);
+                    let ov: usize = fields[5].strip_suffix('M').unwrap().parse().unwrap();
+                    let from_seq = orient(&s_seqs[from], from_sign);
+                    let to_seq = orient(&s_seqs[to], to_sign);
+                    assert_eq!(
+                        &from_seq[from_seq.len() - ov..],
+                        &to_seq[..ov],
+                        "L-edge {from}{from_sign} -> {to}{to_sign} ({ov}M) overlap bytes must be 100% identical"
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            l_lines, 2,
+            "both installed links must be emitted as L-edges"
+        );
+
+        // Full independent round-trip validation (includes the oriented
+        // suffix/prefix overlap-byte check over every L-edge).
+        let gfa_bytes = std::fs::read(dir.path().join("assembly_graph.gfa")).unwrap();
+        validate_gfa_round_trip(&graph, &contigs, &gfa_bytes).unwrap();
+    }
 }

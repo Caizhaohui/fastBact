@@ -450,10 +450,35 @@ impl PolisherState {
             if seq.is_empty() {
                 continue;
             }
+            // M1R (post-polish FASTA/GFA overlap-byte disagreement): linked
+            // unitigs share exact `overlap_k`-byte suffix/prefix overlaps.
+            // Consensus edits inside those regions would make the two sides
+            // disagree, so each node freezes the first
+            // `max(edges_rev.overlap_k)` bases (its prefix overlaps: edges
+            // outgoing from the reverse strand leave the 3' end of RC(seq),
+            // i.e. the 5' end of the forward sequence) and the last
+            // `max(edges_fwd.overlap_k)` bases (its suffix overlaps: edges
+            // outgoing from the forward strand leave the 3' end of the
+            // forward sequence). Edits apply only strictly interior to
+            // `[max_overlap_left, len - max_overlap_right]`.
+            let node = &graph.nodes[id];
+            let max_overlap_left: usize = node
+                .edges_rev
+                .iter()
+                .map(|e| e.overlap_k as usize)
+                .max()
+                .unwrap_or(0);
+            let max_overlap_right: usize = node
+                .edges_fwd
+                .iter()
+                .map(|e| e.overlap_k as usize)
+                .max()
+                .unwrap_or(0);
+            let interior_end = seq.len().saturating_sub(max_overlap_right);
             let mut modified = false;
-            for (pos, base) in seq.iter_mut().enumerate() {
-                if let Some(polished_base) = resolve_consensus_base(*base, pileup[pos]) {
-                    *base = polished_base;
+            for pos in max_overlap_left..interior_end {
+                if let Some(polished_base) = resolve_consensus_base(seq[pos], pileup[pos]) {
+                    seq[pos] = polished_base;
                     modified = true;
                     stats.bases_modified += 1;
                 }
