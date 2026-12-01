@@ -264,8 +264,9 @@ fn check_multik_read_length_guard(bank: &ReadBank, k2: usize) -> Option<&'static
 /// and never raises it — it cannot itself over-prune k2. The k2 over-pruning
 /// root cause was `recount_linear_endpoints` counting only `active_bank`
 /// reads (junctions whose reads were stripped by `filter_active_reads`
-/// dropped to 0 witnesses); that is fixed in `build.rs` by counting
-/// prior-contig junction witnesses alongside the reads.
+/// dropped to 0 witnesses); that is fixed in `build.rs` by recounting
+/// linear endpoint witnesses against the unfiltered `ReadBank`
+/// (`recount_bank`) while shards are built from the filtered `active_bank`.
 #[inline]
 fn cap_multik_min_trans_cov(raw_min_trans_cov: u16, prev_min_trans_cov: Option<u16>) -> u16 {
     match prev_min_trans_cov {
@@ -408,12 +409,18 @@ pub fn upgrade_multik_ext<K2: KmerInt>(
     let cms_width = CountMinSketch::width_for_genome_size(est_g);
     let cms_allocated_bytes = CountMinSketch::allocated_bytes_for_genome_size(est_g);
 
+    // M1R Repair 1 (CS-BS01/CS-SE01): shards are built from `active_bank`
+    // (filtered) plus prior contigs, but linear endpoint witnesses are
+    // recounted against the unfiltered `bank` so junction-spanning reads
+    // stripped by `filter_active_reads` keep their true measured read
+    // support. Prior contigs are never counted as votes.
     let mut new_graph = build_cdbg_with_prior_contigs_ext::<K2>(
         &active_bank,
         &prior_contigs,
         k2,
         Some(adaptive_min_cov),
         Some(est_g),
+        Some(bank),
     );
     simplify_upgraded_graph(&mut new_graph, simplify_params);
 
@@ -539,12 +546,16 @@ pub fn upgrade_multik_legacy<K2: KmerInt>(
     let cms_width = CountMinSketch::width_for_genome_size(legacy_est_g);
     let cms_allocated_bytes = CountMinSketch::allocated_bytes_for_genome_size(legacy_est_g);
 
+    // M1R Repair 1 (CS-BS01/CS-SE01): recount linear endpoint witnesses
+    // against the unfiltered `bank` (true measured read support) while
+    // building shards from the filtered `active_bank` (see upgrade_multik).
     let mut new_graph = build_cdbg_with_prior_contigs_ext::<K2>(
         &active_bank,
         &prior_contigs,
         k2,
         Some(adaptive_min_cov),
         Some(legacy_est_g),
+        Some(bank),
     );
     simplify_upgraded_graph(&mut new_graph, simplify_params);
 
@@ -1302,7 +1313,7 @@ mod tests {
             .collect();
         let active = filter_active_reads(&bank, &graph);
         let mut raw =
-            build_cdbg_with_prior_contigs_ext::<u64>(&active, &prior, k2, None, Some(50_000));
+            build_cdbg_with_prior_contigs_ext::<u64>(&active, &prior, k2, None, Some(50_000), None);
         let non_circular = raw
             .nodes
             .iter()
