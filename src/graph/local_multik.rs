@@ -275,6 +275,38 @@ fn cap_multik_min_trans_cov(raw_min_trans_cov: u16, prev_min_trans_cov: Option<u
     }
 }
 
+/// Selects the effective `min_trans_cov(k2)` for a multi-k upgrade stage
+/// (`M1R-03`): the ONE shared threshold policy used by both
+/// `upgrade_multik_ext` and `upgrade_multik_legacy`.
+///
+/// The raw adaptive estimate is first capped to `<= prev_min_trans_cov`
+/// ([`cap_multik_min_trans_cov`]). Then — only when `k2 >= 127` and the prev
+/// stage recorded a positive threshold — the capped value is floored at
+/// `prev.min(4)`.
+///
+/// Why the `k2 >= 127` floor: a read of length `L` witnesses only
+/// `L - k + 1` k-mers, so at `k = 127` on PE150 reads (`L = 150`) each read
+/// contributes 24 k-mers versus 120 at `k = 31` — a ~5x per-k-mer depth
+/// collapse that drags the k=127 histogram mode down until the adaptive
+/// `mode / 8` ceiling bottoms out at 2. On high-depth runs the k1 stage
+/// recorded `prev >= 4` and noise rejection still requires `>= 4` solid
+/// witnesses, so flooring at `prev.min(4)` restores that without ever
+/// exceeding the k1 threshold. On 30x runs the k1 stage recorded `prev < 4`,
+/// the floor equals `prev`, the capped estimate is already `<= prev`, and
+/// calibrated 2-3 thresholds are preserved unchanged.
+#[inline]
+fn select_effective_multik_min_trans_cov(
+    k2: usize,
+    raw_min_trans_cov: u16,
+    prev_min_trans_cov: Option<u16>,
+) -> u16 {
+    let capped = cap_multik_min_trans_cov(raw_min_trans_cov, prev_min_trans_cov);
+    match prev_min_trans_cov {
+        Some(prev) if k2 >= 127 && prev > 0 => capped.max(prev.min(4)),
+        _ => capped,
+    }
+}
+
 /// Upgrades an existing cDBG graph from k1 to k2 with explicit genome size propagation.
 ///
 /// `simplify_params` is applied to the rebuilt graph. `None` keeps `simplify_graph`.
@@ -364,11 +396,14 @@ pub fn upgrade_multik_ext<K2: KmerInt>(
     //    (before `filter_active_reads` strips single-copy chromosome interiors,
     //    which would otherwise skew the k-mer histogram toward high-copy
     //    circular plasmids, multi-copy repeats, and tapered boundary windows),
-    //    capped to `<= prev_graph.min_trans_cov()` since `k2`-mer depth <= `k1`.
+    //    capped to `<= prev_graph.min_trans_cov()` since `k2`-mer depth <= `k1`,
+    //    then floored at `prev.min(4)` when `k2 >= 127` (`M1R-03`: PE150
+    //    `(L - k + 1)`-mer depth collapse; see
+    //    `select_effective_multik_min_trans_cov`).
     let adaptive_est = estimate_adaptive_min_trans_cov::<K2>(bank, k2);
     let prev_min_trans_cov = prev_graph.min_trans_cov();
     let effective_min_trans_cov =
-        cap_multik_min_trans_cov(adaptive_est.min_trans_cov, prev_min_trans_cov);
+        select_effective_multik_min_trans_cov(k2, adaptive_est.min_trans_cov, prev_min_trans_cov);
     let adaptive_min_cov = effective_min_trans_cov.min(u8::MAX as u16) as u8;
     eprintln!(
         "[DIAG_MULTIK_ADAPTIVE] k2={} min_trans_cov={} raw_min_trans_cov={} prev_min_trans_cov={:?} mode={} valley={} sampled={} stride=1/{}",
@@ -528,8 +563,13 @@ pub fn upgrade_multik_legacy<K2: KmerInt>(
         .collect();
 
     let adaptive_est = estimate_adaptive_min_trans_cov::<K2>(bank, k2);
-    let effective_min_trans_cov =
-        cap_multik_min_trans_cov(adaptive_est.min_trans_cov, prev_graph.min_trans_cov());
+    // M1R-03: shared threshold policy with `upgrade_multik_ext` (cap to prev,
+    // then `prev.min(4)` floor at `k2 >= 127`).
+    let effective_min_trans_cov = select_effective_multik_min_trans_cov(
+        k2,
+        adaptive_est.min_trans_cov,
+        prev_graph.min_trans_cov(),
+    );
     let adaptive_min_cov = effective_min_trans_cov.min(u8::MAX as u16) as u8;
     let active_bank = filter_active_reads(bank, prev_graph);
 
@@ -2376,5 +2416,65 @@ mod tests {
             Some(2),
             "upgrade_multik_legacy must cap k2 min_trans_cov to prev_graph's 2"
         );
+    }
+
+    #[test]
+    fn test_m1r03_select_effective_min_trans_cov_k63_returns_capped() {
+        // M1R-03: below k2 = 127 the selection is EXACTLY the legacy cap —
+        // the floor must never raise a k2 threshold on ordinary stages.
+        let raw = 2u16;
+        assert_eq!(select_effective_multik_min_trans_cov(63, raw, None), 2);
+        assert_eq!(select_effective_multik_min_trans_cov(63, raw, Some(0)), 2);
+        assert_eq!(select_effective_multik_min_trans_cov(63, raw, Some(2)), 2);
+        assert_eq!(select_effective_multik_min_trans_cov(63, raw, Some(3)), 2);
+        assert_eq!(select_effective_multik_min_trans_cov(63, raw, Some(4)), 2);
+        assert_eq!(select_effective_multik_min_trans_cov(63, raw, Some(5)), 2);
+
+        // For every raw/prev combination (including raw above prev) the
+        // selector equals the raw cap, at k2 = 63 and at the k2 = 126
+        // boundary just below the 127 floor.
+        for raw in [1u16, 2, 3, 4, 5, 8] {
+            for prev in [
+                None,
+                Some(0u16),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(9),
+            ] {
+                for k2 in [63usize, 126] {
+                    assert_eq!(
+                        select_effective_multik_min_trans_cov(k2, raw, prev),
+                        cap_multik_min_trans_cov(raw, prev),
+                        "k2={k2} raw={raw} prev={prev:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_m1r03_select_effective_min_trans_cov_k127_floors_at_prev_min_4() {
+        // M1R-03: at k2 >= 127 the (L - k + 1) depth collapse on PE150 drags
+        // the raw adaptive estimate to 2, so a positive prev threshold floors
+        // the effective threshold at prev.min(4): 2 for None/Some(0)/Some(2),
+        // 3 for Some(3), 4 for Some(4)/Some(5).
+        let raw = 2u16;
+        assert_eq!(select_effective_multik_min_trans_cov(127, raw, None), 2);
+        assert_eq!(select_effective_multik_min_trans_cov(127, raw, Some(0)), 2);
+        assert_eq!(select_effective_multik_min_trans_cov(127, raw, Some(2)), 2);
+        assert_eq!(select_effective_multik_min_trans_cov(127, raw, Some(3)), 3);
+        assert_eq!(select_effective_multik_min_trans_cov(127, raw, Some(4)), 4);
+        assert_eq!(select_effective_multik_min_trans_cov(127, raw, Some(5)), 4);
+
+        // The floor saturates at 4 even for very high prev thresholds, lifts
+        // raw estimates below 4 up to the floor, and never overrides a capped
+        // value that already exceeds the floor.
+        assert_eq!(select_effective_multik_min_trans_cov(127, 2, Some(9)), 4);
+        assert_eq!(select_effective_multik_min_trans_cov(127, 2, Some(10)), 4);
+        assert_eq!(select_effective_multik_min_trans_cov(127, 1, Some(5)), 4);
+        assert_eq!(select_effective_multik_min_trans_cov(127, 5, Some(9)), 5);
+        assert_eq!(select_effective_multik_min_trans_cov(127, 5, Some(4)), 4);
     }
 }
