@@ -15,6 +15,18 @@
 //! `0e513a3` they fail. Cases F and G lock behavior that already holds:
 //! validation failure must not mutate topology or reject an external neighbor,
 //! and an ordinary unbranched path must still splice exactly.
+//!
+//! AUTH-008.6-SCOPE (task-1531) migration: 008.6 terminal attribution now
+//! applies at every terminal length, so the formerly committing short
+//! convergence-terminals of Cases A–D are split into (1) the untouched
+//! original graph plus an empty `PairLinkMatrix` as a negative control
+//! (`withheld_terminal_bridge == 1`, zero valid/invalid joins, no composite,
+//! `S/R/X` and X's unique sequence preserved), (2) a matched positive control
+//! with a separate 100 bp flank `T` beyond the converged terminal plus
+//! `min_support` qualifying in-window `S -> T` pairs committing the exact
+//! 907 bp composite with X preserved and zero withholds, and (3) an
+//! empty-matrix negative control on the `T`-extended graph. Cases E, F, G,
+//! and both F7-B controls are unchanged.
 
 use fastbact::common::bitseq::reverse_complement_ascii;
 use fastbact::common::sketch::splitmix64;
@@ -156,16 +168,156 @@ fn side_branch_survives(
     (spliced_ok, x_alive, in_graph, in_raw)
 }
 
-/// Case A: S(700) → R(169), with incoming X(100) → R.
-///
-/// S → R is an unbranched terminal join and commits. X's 69 bp prefix is absent
-/// from S and R. Cleanup must not delete X, and raw curation (`min_len = 0`)
-/// must still emit that 69 bp.
-///
-/// ON UNPATCHED CODE THIS FAILS: X is orphaned when R is deleted and Stage 5
-/// removes it.
-#[test]
-fn test_case_a_classic_incoming_side_branch_preserves_unique_sequence() {
+/// AUTH-008.6-SCOPE (task-1531) migration fixture for Cases A–D: the original
+/// incoming-side-branch graph, optionally extended with a separate 100 bp
+/// terminal flank `T` beyond the converged terminal. The original graph under
+/// an empty `PairLinkMatrix` becomes the negative control (the unattributable
+/// crossing is withheld); the flank plus `min_support` qualifying in-window
+/// `S -> T` pairs is the matched positive control.
+struct SideBranchCase {
+    graph: CdbgGraph,
+    s_id: DirUnitigId,
+    /// Converged walk nodes strictly between S and the terminal flank
+    /// (R for A/D, R1 and R2 for B/C).
+    repeat_ids: Vec<DirUnitigId>,
+    x_id: DirUnitigId,
+    /// Flank node beyond the converged terminal (`with_flank` only).
+    t_id: Option<DirUnitigId>,
+    /// Composite the original (un-flanked) graph committed pre-amendment —
+    /// withheld under 008.6 now.
+    original_composite: Vec<u8>,
+    /// Exact composite the flanked positive control must commit.
+    flank_composite: Option<Vec<u8>>,
+    /// X's unique sequence in its stored orientation.
+    x_unique: Vec<u8>,
+    /// Original node count (before any composite is added).
+    node_count: usize,
+}
+
+impl SideBranchCase {
+    fn t(&self) -> DirUnitigId {
+        self.t_id.expect("fixture built without the terminal flank")
+    }
+
+    /// Consumed chain of the positive-control commit: S, the repeat nodes,
+    /// and the flank.
+    fn consumed_ids(&self) -> Vec<u32> {
+        let mut ids = vec![self.s_id.id()];
+        ids.extend(self.repeat_ids.iter().map(|id| id.id()));
+        ids.push(self.t().id());
+        ids
+    }
+}
+
+/// Runs one negative control: exactly one clean terminal-attribution
+/// withhold, zero joins of any kind, no composite node, no deletions, and X
+/// (with its unique sequence) preserved in the graph and raw curation.
+fn assert_side_branch_withheld(case: &mut SideBranchCase, matrix: &PairLinkMatrix) {
+    let x_id = case.x_id.id();
+    let expected_nodes = case.node_count;
+    let original_composite = case.original_composite.clone();
+    let x_unique = case.x_unique.clone();
+    let stats = resolve_repeats_exspander_with_stats(
+        &mut case.graph,
+        matrix,
+        &InsertSizeDist::default(),
+        ExspanderParams::default(),
+    )
+    .expect("repeat resolution failed");
+    assert_eq!(
+        stats.withheld_terminal_bridge, 1,
+        "the unsupported terminal crossing must be withheld exactly once"
+    );
+    assert_eq!(
+        stats.rejected_invalid_joins, 0,
+        "a clean withhold, not a rejection"
+    );
+    assert_eq!(
+        stats.valid_k_joins + stats.valid_k_minus_1_joins + stats.valid_other_joins,
+        0,
+        "no join may commit without attributable support"
+    );
+    assert_eq!(
+        graph_count_active(&case.graph),
+        expected_nodes,
+        "no composite node may be created"
+    );
+    let (spliced_ok, x_alive, in_graph, in_raw) =
+        side_branch_survives(&case.graph, x_id, &x_unique, &original_composite);
+    assert!(
+        !spliced_ok && x_alive && in_graph && in_raw,
+        "negative control: withheld composite present={spliced_ok}, X alive={x_alive}, \
+         X unique in graph={in_graph}, in raw={in_raw}, active=[{}]",
+        active_summary(&case.graph)
+    );
+    assert!(
+        case.graph.nodes.iter().all(|node| !node.is_deleted),
+        "a withhold must not delete any node"
+    );
+}
+
+/// Runs the positive control: the flank bridge carries `min_support`
+/// qualifying in-window pairs, so the exact composite commits, X survives as
+/// a protected neighbor, and nothing is withheld or rejected.
+fn assert_side_branch_committed(
+    case: &mut SideBranchCase,
+    matrix: &PairLinkMatrix,
+    valid_joins: usize,
+) {
+    let x_id = case.x_id.id();
+    let expected_nodes = case.node_count + 1;
+    let flank_composite = case
+        .flank_composite
+        .clone()
+        .expect("fixture built without the terminal flank");
+    let x_unique = case.x_unique.clone();
+    let consumed = case.consumed_ids();
+    let stats = resolve_repeats_exspander_with_stats(
+        &mut case.graph,
+        matrix,
+        &InsertSizeDist::default(),
+        ExspanderParams::default(),
+    )
+    .expect("repeat resolution failed");
+    assert_eq!(
+        stats.withheld_terminal_bridge, 0,
+        "the attributed crossing must not withhold"
+    );
+    assert_eq!(stats.rejected_invalid_joins, 0);
+    assert_eq!(
+        stats.valid_k_joins + stats.valid_k_minus_1_joins + stats.valid_other_joins,
+        valid_joins
+    );
+    assert_eq!(
+        case.graph.nodes.len(),
+        expected_nodes,
+        "exactly one composite"
+    );
+    let (spliced_ok, x_alive, in_graph, in_raw) =
+        side_branch_survives(&case.graph, x_id, &x_unique, &flank_composite);
+    assert!(
+        spliced_ok && x_alive && in_graph && in_raw,
+        "positive control: exact composite present={spliced_ok}, X alive={x_alive}, \
+         X unique in graph={in_graph}, in raw={in_raw}, active=[{}]",
+        active_summary(&case.graph)
+    );
+    for id in consumed {
+        assert!(
+            case.graph.nodes[id as usize].is_deleted,
+            "constituent {id} must be consumed by the composite"
+        );
+    }
+}
+
+fn graph_count_active(graph: &CdbgGraph) -> usize {
+    graph.nodes.iter().filter(|node| !node.is_deleted).count()
+}
+
+/// Case A fixture: S(700) → R(169) with incoming X(100) → R; the optional
+/// flank T(100) sits beyond R with a 31 bp overlap. Separation from S's 3'
+/// end to T's 5' entry is 169 - 31 - 31 = 107, so `S -> T` pairs at offsets
+/// (243, 100) span 243 + 107 + 100 = 450 (the default median).
+fn build_case_a(with_flank: bool) -> SideBranchCase {
     let mut graph = CdbgGraph::new(31);
     let junction = dna(0xA001, 31);
     let mut s_seq = dna(0xA002, 669);
@@ -175,14 +327,6 @@ fn test_case_a_classic_incoming_side_branch_preserves_unique_sequence() {
     let unique = dna(0xA004, 69);
     let mut x_seq = unique.clone();
     x_seq.extend_from_slice(&junction);
-
-    assert_eq!(s_seq.len(), 700);
-    assert_eq!(r_seq.len(), 169);
-    assert_eq!(x_seq.len(), 100);
-    assert_eq!(&s_seq[s_seq.len() - 31..], &r_seq[..31]);
-    assert_eq!(&x_seq[x_seq.len() - 31..], &r_seq[..31]);
-    assert!(!contains(&s_seq, &unique));
-    assert!(!contains(&r_seq, &unique));
     assert_not_homopolymer(&x_seq);
 
     let s_id = add_node(&mut graph, &s_seq);
@@ -192,34 +336,47 @@ fn test_case_a_classic_incoming_side_branch_preserves_unique_sequence() {
     add_edge(&mut graph, x_id, r_id, 31);
     assert_valid_edge(&graph, s_id, r_id, 31);
     assert_valid_edge(&graph, x_id, r_id, 31);
-    assert!(graph.nodes[r_id.id() as usize].edges_fwd.is_empty());
+    if !with_flank {
+        assert!(graph.nodes[r_id.id() as usize].edges_fwd.is_empty());
+    }
 
-    let spliced = splice(&[&s_seq, &r_seq], &[31]);
-    assert_eq!(spliced.len(), 838);
-    assert!(!contains(&spliced, &unique));
+    let (t_id, flank_composite) = if with_flank {
+        let mut t_seq = r_seq[r_seq.len() - 31..].to_vec();
+        t_seq.extend(dna(0xA005, 69));
+        assert_eq!(t_seq.len(), 100);
+        assert!(!contains(&s_seq, &t_seq[31..]));
+        assert!(!contains(&r_seq, &t_seq[31..]));
+        assert!(!contains(&x_seq, &t_seq[31..]));
+        let t_id = add_node(&mut graph, &t_seq);
+        add_edge(&mut graph, r_id, t_id, 31);
+        assert_valid_edge(&graph, r_id, t_id, 31);
+        assert!(graph.nodes[t_id.id() as usize].edges_fwd.is_empty());
+        let composite = splice(&[&s_seq, &r_seq, &t_seq], &[31, 31]);
+        (Some(t_id), Some(composite))
+    } else {
+        (None, None)
+    };
 
-    resolve(
-        &mut graph,
-        &PairLinkMatrix::new(),
-        &InsertSizeDist::default(),
-    );
-
-    let (spliced_ok, x_alive, in_graph, in_raw) =
-        side_branch_survives(&graph, x_id.id(), &unique, &spliced);
-    assert!(
-        spliced_ok && x_alive && in_graph && in_raw,
-        "F5-P1-001 case A RED: S→R spliced={spliced_ok}, X alive={x_alive}, \
-         unique 69 bp in graph={in_graph}, in raw curation={in_raw}, active=[{}]. \
-         Unpatched cleanup deletes the incoming 100 bp branch after R is consumed.",
-        active_summary(&graph)
-    );
+    SideBranchCase {
+        graph,
+        s_id,
+        repeat_ids: vec![r_id],
+        x_id,
+        t_id,
+        original_composite: splice(&[&s_seq, &r_seq], &[31]),
+        flank_composite,
+        x_unique: unique,
+        node_count: if with_flank { 4 } else { 3 },
+    }
 }
 
-/// Case B: S(700) → R1(100) → R2(100), with X(100) → R1.
-///
-/// The side branch enters an intermediate consumed node, not the path sink.
-#[test]
-fn test_case_b_intermediate_incoming_side_branch_preserved() {
+/// Case B fixture: S(700) → R1(100) → R2(100) with incoming X(100) → R1;
+/// the optional flank T(100) sits beyond R2. Separation from S's 3' end to
+/// T's 5' entry is (100 - 31) + (100 - 31) = 138 overlap-adjusted minus the
+/// final 31 bp overlap = 107, so `S -> T` pairs at offsets (243, 100) span
+/// 243 + 107 + 100 = 450 (the M1RF_CASE_A_SCOPE_AMENDMENT.md 450 bp span),
+/// inside the default [250, 700] window.
+fn build_case_b(with_flank: bool) -> SideBranchCase {
     let mut graph = CdbgGraph::new(31);
     let j0 = dna(0xB001, 31);
     let j1 = dna(0xB002, 31);
@@ -252,32 +409,41 @@ fn test_case_b_intermediate_incoming_side_branch_preserved() {
     add_edge(&mut graph, r1_id, r2_id, 31);
     add_edge(&mut graph, x_id, r1_id, 31);
 
-    let spliced = splice(&[&s_seq, &r1_seq, &r2_seq], &[31, 31]);
-    assert_eq!(spliced.len(), 838);
-    assert!(!contains(&spliced, &unique));
+    let (t_id, flank_composite) = if with_flank {
+        let mut t_seq = r2_seq[r2_seq.len() - 31..].to_vec();
+        t_seq.extend(dna(0xB007, 69));
+        assert_eq!(t_seq.len(), 100);
+        assert!(!contains(&s_seq, &t_seq[31..]));
+        assert!(!contains(&r1_seq, &t_seq[31..]));
+        assert!(!contains(&r2_seq, &t_seq[31..]));
+        assert!(!contains(&x_seq, &t_seq[31..]));
+        let t_id = add_node(&mut graph, &t_seq);
+        add_edge(&mut graph, r2_id, t_id, 31);
+        assert_valid_edge(&graph, r2_id, t_id, 31);
+        assert!(graph.nodes[t_id.id() as usize].edges_fwd.is_empty());
+        let composite = splice(&[&s_seq, &r1_seq, &r2_seq, &t_seq], &[31, 31, 31]);
+        (Some(t_id), Some(composite))
+    } else {
+        (None, None)
+    };
 
-    resolve(
-        &mut graph,
-        &PairLinkMatrix::new(),
-        &InsertSizeDist::default(),
-    );
-
-    let (spliced_ok, x_alive, in_graph, in_raw) =
-        side_branch_survives(&graph, x_id.id(), &unique, &spliced);
-    assert!(
-        spliced_ok && x_alive && in_graph && in_raw,
-        "F5-P1-001 case B RED: path spliced={spliced_ok}, X alive={x_alive}, \
-         unique 69 bp in graph={in_graph}, in raw={in_raw}, active=[{}]",
-        active_summary(&graph)
-    );
+    SideBranchCase {
+        graph,
+        s_id,
+        repeat_ids: vec![r1_id, r2_id],
+        x_id,
+        t_id,
+        original_composite: splice(&[&s_seq, &r1_seq, &r2_seq], &[31, 31]),
+        flank_composite,
+        x_unique: unique,
+        node_count: if with_flank { 5 } else { 4 },
+    }
 }
 
-/// Case C: X(100) has forward edges into two different consumed nodes.
-///
-/// Both R1 and R2 start with the same 31-mer, so one suffix of X is a valid
-/// incoming edge to each of them. Consuming the path deletes both targets.
-#[test]
-fn test_case_c_multi_connection_side_branch_preserved() {
+/// Case C fixture: X(100) enters both R1 and R2 of S(700) → R1(100) → R2(100);
+/// the optional flank T(100) sits beyond R2, retaining both X edges. The
+/// `S -> T` bridge separation is 107, so pairs at (243, 100) span 450.
+fn build_case_c(with_flank: bool) -> SideBranchCase {
     let mut graph = CdbgGraph::new(31);
     let junction = dna(0xC001, 31);
     let mut s_seq = dna(0xC002, 669);
@@ -310,32 +476,42 @@ fn test_case_c_multi_connection_side_branch_preserved() {
     assert_valid_edge(&graph, x_id, r1_id, 31);
     assert_valid_edge(&graph, x_id, r2_id, 31);
 
-    let spliced = splice(&[&s_seq, &r1_seq, &r2_seq], &[31, 31]);
-    assert!(!contains(&spliced, &unique));
+    let (t_id, flank_composite) = if with_flank {
+        let mut t_seq = r2_seq[r2_seq.len() - 31..].to_vec();
+        t_seq.extend(dna(0xC006, 69));
+        assert_eq!(t_seq.len(), 100);
+        assert!(!contains(&s_seq, &t_seq[31..]));
+        assert!(!contains(&r1_seq, &t_seq[31..]));
+        assert!(!contains(&r2_seq, &t_seq[31..]));
+        assert!(!contains(&x_seq, &t_seq[31..]));
+        let t_id = add_node(&mut graph, &t_seq);
+        add_edge(&mut graph, r2_id, t_id, 31);
+        assert_valid_edge(&graph, r2_id, t_id, 31);
+        assert!(graph.nodes[t_id.id() as usize].edges_fwd.is_empty());
+        let composite = splice(&[&s_seq, &r1_seq, &r2_seq, &t_seq], &[31, 31, 31]);
+        (Some(t_id), Some(composite))
+    } else {
+        (None, None)
+    };
 
-    resolve(
-        &mut graph,
-        &PairLinkMatrix::new(),
-        &InsertSizeDist::default(),
-    );
-
-    let (spliced_ok, x_alive, in_graph, in_raw) =
-        side_branch_survives(&graph, x_id.id(), &unique, &spliced);
-    assert!(
-        spliced_ok && x_alive && in_graph && in_raw,
-        "F5-P1-001 case C RED: path spliced={spliced_ok}, multi-connected X alive={x_alive}, \
-         unique 69 bp in graph={in_graph}, in raw={in_raw}, active=[{}]",
-        active_summary(&graph)
-    );
+    SideBranchCase {
+        graph,
+        s_id,
+        repeat_ids: vec![r1_id, r2_id],
+        x_id,
+        t_id,
+        original_composite: splice(&[&s_seq, &r1_seq, &r2_seq], &[31, 31]),
+        flank_composite,
+        x_unique: unique,
+        node_count: if with_flank { 5 } else { 4 },
+    }
 }
 
-/// Case D: the incoming branch is stored on the opposite strand.
-///
-/// The node sequence is the reverse complement of the biological branch
-/// `unique 69 bp + R prefix`. The edge leaves `X.twin()` and enters R.
-/// The 69 bp unique to the stored forward sequence must survive curation.
-#[test]
-fn test_case_d_reverse_orientation_side_branch_preserved() {
+/// Case D fixture: the incoming branch is stored on the opposite strand —
+/// X.rc → R(169) with X's stored forward sequence carrying the RC unique
+/// 69 bp; the optional flank T(100) sits beyond R. Pairs at (243, 100)
+/// span 450 on the 107 bp `S -> T` bridge separation.
+fn build_case_d(with_flank: bool) -> SideBranchCase {
     let mut graph = CdbgGraph::new(31);
     let junction = dna(0xD001, 31);
     let mut s_seq = dna(0xD002, 669);
@@ -365,22 +541,146 @@ fn test_case_d_reverse_orientation_side_branch_preserved() {
     assert_valid_edge(&graph, x_id.twin(), r_id, 31);
     assert_valid_edge(&graph, r_id.twin(), x_id, 31);
 
-    let spliced = splice(&[&s_seq, &r_seq], &[31]);
-    assert!(!contains(&spliced, &stored_unique));
+    let (t_id, flank_composite) = if with_flank {
+        let mut t_seq = r_seq[r_seq.len() - 31..].to_vec();
+        t_seq.extend(dna(0xD005, 69));
+        assert_eq!(t_seq.len(), 100);
+        assert!(!contains(&s_seq, &t_seq[31..]));
+        assert!(!contains(&r_seq, &t_seq[31..]));
+        assert!(!contains(&x_seq, &t_seq[31..]));
+        let t_id = add_node(&mut graph, &t_seq);
+        add_edge(&mut graph, r_id, t_id, 31);
+        assert_valid_edge(&graph, r_id, t_id, 31);
+        assert!(graph.nodes[t_id.id() as usize].edges_fwd.is_empty());
+        let composite = splice(&[&s_seq, &r_seq, &t_seq], &[31, 31]);
+        (Some(t_id), Some(composite))
+    } else {
+        (None, None)
+    };
 
-    resolve(
-        &mut graph,
-        &PairLinkMatrix::new(),
-        &InsertSizeDist::default(),
+    SideBranchCase {
+        graph,
+        s_id,
+        repeat_ids: vec![r_id],
+        x_id,
+        t_id,
+        original_composite: splice(&[&s_seq, &r_seq], &[31]),
+        flank_composite,
+        x_unique: stored_unique,
+        node_count: if with_flank { 4 } else { 3 },
+    }
+}
+
+/// Runs the three AUTH-008.6-SCOPE controls for one case: the original
+/// graph with an empty matrix (negative), the flanked graph with
+/// `min_support` qualifying `S -> T` pairs (positive), and the flanked
+/// graph with an empty matrix (negative).
+fn run_side_branch_case_migration(
+    mut negative: SideBranchCase,
+    mut positive: SideBranchCase,
+    mut flanked_negative: SideBranchCase,
+    offsets: (u32, u32),
+    valid_joins: usize,
+) {
+    assert_side_branch_withheld(&mut negative, &PairLinkMatrix::new());
+
+    let mut matrix = PairLinkMatrix::new();
+    add_centered_pairs(
+        &mut matrix,
+        positive.s_id,
+        positive.t(),
+        5,
+        offsets.0,
+        offsets.1,
     );
+    assert_side_branch_committed(&mut positive, &matrix, valid_joins);
 
-    let (spliced_ok, x_alive, in_graph, in_raw) =
-        side_branch_survives(&graph, x_id.id(), &stored_unique, &spliced);
-    assert!(
-        spliced_ok && x_alive && in_graph && in_raw,
-        "F5-P1-001 case D RED: path spliced={spliced_ok}, RC side branch alive={x_alive}, \
-         stored unique 69 bp in graph={in_graph}, in raw={in_raw}, active=[{}]",
-        active_summary(&graph)
+    assert_side_branch_withheld(&mut flanked_negative, &PairLinkMatrix::new());
+}
+
+/// Case A: S(700) → R(169), with incoming X(100) → R.
+///
+/// AUTH-008.6-SCOPE (task-1531) migration: the original graph under an empty
+/// `PairLinkMatrix` is the negative control — 008.6 now applies at every
+/// terminal length, so the unattributable `S → R` crossing into the
+/// converged short terminal is withheld (`withheld_terminal_bridge == 1`,
+/// zero valid/invalid joins, no composite) while `S`, `R`, `X`, and X's
+/// 69 bp unique sequence survive intact. The matched positive control adds
+/// a separate 100 bp flank `T` beyond `R` and 5 (`min_support`) qualifying
+/// in-window `S -> T` pairs (span 450 bp, offsets (243, 100)), which
+/// attribute the crossing and commit the exact 907 bp composite
+/// `S → R → T` with X preserved and zero withholds. The `T`-extended graph
+/// under an empty matrix stays a negative control.
+#[test]
+fn test_case_a_classic_incoming_side_branch_preserves_unique_sequence() {
+    run_side_branch_case_migration(
+        build_case_a(false),
+        build_case_a(true),
+        build_case_a(true),
+        (243, 100),
+        2,
+    );
+}
+
+/// Case B: S(700) → R1(100) → R2(100), with X(100) → R1.
+///
+/// The side branch enters an intermediate consumed node, not the path sink.
+/// Migrated by AUTH-008.6-SCOPE exactly like Case A: the original graph
+/// withholds under an empty matrix; the flank `T` beyond `R2` plus 5
+/// qualifying `S -> T` pairs at offsets (243, 100) (450 bp span, matching
+/// M1RF_CASE_A_SCOPE_AMENDMENT.md and inside the default [250, 700] window
+/// on the 107 bp bridge separation) commits the exact 907 bp composite
+/// `S → R1 → R2 → T` with X preserved; the `T`-extended graph under an
+/// empty matrix withholds.
+#[test]
+fn test_case_b_intermediate_incoming_side_branch_preserved() {
+    run_side_branch_case_migration(
+        build_case_b(false),
+        build_case_b(true),
+        build_case_b(true),
+        (243, 100),
+        3,
+    );
+}
+
+/// Case C: X(100) has forward edges into two different consumed nodes.
+///
+/// Both R1 and R2 start with the same 31-mer, so one suffix of X is a valid
+/// incoming edge to each of them. Consuming the path deletes both targets.
+/// Migrated by AUTH-008.6-SCOPE: the original graph withholds under an
+/// empty matrix; the flank `T` beyond `R2` (both X edges retained) plus 5
+/// qualifying `S -> T` pairs at (243, 100) commits the exact 907 bp
+/// composite `S → R1 → R2 → T`; the `T`-extended graph under an empty
+/// matrix withholds.
+#[test]
+fn test_case_c_multi_connection_side_branch_preserved() {
+    run_side_branch_case_migration(
+        build_case_c(false),
+        build_case_c(true),
+        build_case_c(true),
+        (243, 100),
+        3,
+    );
+}
+
+/// Case D: the incoming branch is stored on the opposite strand.
+///
+/// The node sequence is the reverse complement of the biological branch
+/// `unique 69 bp + R prefix`. The edge leaves `X.twin()` and enters R.
+/// The 69 bp unique to the stored forward sequence must survive curation.
+/// Migrated by AUTH-008.6-SCOPE: the original graph withholds under an
+/// empty matrix; the flank `T` beyond `R` plus 5 qualifying `S -> T` pairs
+/// at (243, 100) commits the exact 907 bp composite `S → R → T` and
+/// preserves X in its stored orientation; the `T`-extended graph under an
+/// empty matrix withholds.
+#[test]
+fn test_case_d_reverse_orientation_side_branch_preserved() {
+    run_side_branch_case_migration(
+        build_case_d(false),
+        build_case_d(true),
+        build_case_d(true),
+        (243, 100),
+        2,
     );
 }
 
@@ -629,6 +929,204 @@ fn test_case_f_validation_failure_is_atomic_for_external_neighbors() {
             .iter()
             .all(|node| graph.get_unitig_seq(node.id) != forbidden));
     }
+}
+
+/// Case F Scenario 1 regression (AUTH-008.6-SCOPE, task-1531): a 008.6
+/// rollback that would hide a reciprocally invalid join vetoes the whole seed,
+/// in BOTH directions.
+///
+/// The 800 bp seed `S` has a valid 600 bp predecessor (`P -> S`) and a
+/// sequence-valid but reciprocally missing forward join (`S -> R1 -> R2`,
+/// where `R1 -> R2` is recorded forward-only). `X -> R2` is a valid
+/// reciprocity-carrying convergence, so `R2` is a genuine 008.6 convergence
+/// terminal: the unattributable crossing is rolled back, and
+/// `walk_rollback_hides_invalid_join` sees that the rollback would discard the
+/// malformed `R1 -> R2` join and rejects it atomically. The backward walk
+/// resolves `P` cleanly, so only the rollback-level rejection flag — not a
+/// raw `rejected_invalid_joins` delta from the candidate scan — can stop
+/// resolution from splicing the otherwise-valid `P + S` prefix past that
+/// refused join. Neither `P+S` nor `S+R1` may commit, and every candidate node
+/// must survive with the topology unchanged.
+#[test]
+fn test_case_f_scenario_1_bidirectional_invalid_join_blocks_seed() {
+    let mut graph = CdbgGraph::new(31);
+    let j_ps = dna(0xF201, 31);
+    let j_sr = dna(0xF202, 31);
+    let j_r = dna(0xF203, 31);
+    assert_ne!(j_ps, j_sr);
+    assert_ne!(j_sr, j_r);
+
+    let mut p_seq = dna(0xF211, 600 - 31);
+    p_seq.extend_from_slice(&j_ps);
+    let mut s_seq = j_ps.clone();
+    s_seq.extend(dna(0xF212, 800 - 2 * 31));
+    s_seq.extend_from_slice(&j_sr);
+    let mut r1_seq = j_sr.clone();
+    r1_seq.extend(dna(0xF213, 169 - 2 * 31));
+    r1_seq.extend_from_slice(&j_r);
+    // R2 starts with R1's suffix, so `R1 -> R2` is sequence-valid, but the
+    // edge is only recorded forward (no reciprocal on R2).
+    let mut r2_seq = j_r.clone();
+    r2_seq.extend(dna(0xF214, 169 - 31));
+    // X converges on R2 with a full reciprocal edge (`X -> R2`).
+    let mut x_seq = dna(0xF215, 69);
+    x_seq.extend_from_slice(&j_r);
+    assert_eq!(
+        (
+            p_seq.len(),
+            s_seq.len(),
+            r1_seq.len(),
+            r2_seq.len(),
+            x_seq.len()
+        ),
+        (600, 800, 169, 169, 100)
+    );
+
+    let p_id = add_node(&mut graph, &p_seq);
+    let s_id = add_node(&mut graph, &s_seq);
+    let r1_id = add_node(&mut graph, &r1_seq);
+    let r2_id = add_node(&mut graph, &r2_seq);
+    let x_id = add_node(&mut graph, &x_seq);
+    add_edge(&mut graph, p_id, s_id, 31);
+    add_edge(&mut graph, s_id, r1_id, 31);
+    add_forward_only(&mut graph, r1_id, r2_id, 31);
+    add_edge(&mut graph, x_id, r2_id, 31);
+    assert_valid_edge(&graph, p_id, s_id, 31);
+    assert_valid_edge(&graph, s_id, r1_id, 31);
+    assert_valid_edge(&graph, r1_id, r2_id, 31);
+    assert!(
+        matches!(
+            resolve_edge_between(&graph, r2_id.twin(), r1_id.twin()),
+            EdgeResolveResult::NoEdge
+        ),
+        "the forward R1 -> R2 join must be missing its reciprocal"
+    );
+    assert_valid_edge(&graph, x_id, r2_id, 31);
+
+    let before = structural_fingerprint(&graph);
+    let stats = resolve_repeats_exspander_with_stats(
+        &mut graph,
+        &PairLinkMatrix::new(),
+        &InsertSizeDist::default(),
+        ExspanderParams::default(),
+    )
+    .expect("repeat resolution failed");
+
+    assert!(
+        stats.rejected_invalid_joins >= 1,
+        "the malformed R1 -> R2 join must be counted as a rejection"
+    );
+    assert_eq!(
+        stats.valid_k_joins + stats.valid_k_minus_1_joins + stats.valid_other_joins,
+        0,
+        "no join may commit when a rollback hid an invalid join"
+    );
+    assert_eq!(
+        graph.nodes.len(),
+        5,
+        "no composite node may be created: neither P+S nor S+R1 may splice"
+    );
+    for (role, id) in [
+        ("predecessor P", p_id),
+        ("seed S", s_id),
+        ("forward step R1", r1_id),
+        ("malformed target R2", r2_id),
+        ("converging rival X", x_id),
+    ] {
+        assert!(
+            !graph.nodes[id.id() as usize].is_deleted,
+            "{role} must survive the aborted seed"
+        );
+    }
+    let p_plus_s = splice(&[&p_seq, &s_seq], &[31]);
+    let s_plus_r1 = splice(&[&s_seq, &r1_seq], &[31]);
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .all(|node| graph.get_unitig_seq(node.id) != p_plus_s),
+        "P+S must not splice while the seed's forward rollback hid an invalid join"
+    );
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .all(|node| graph.get_unitig_seq(node.id) != s_plus_r1),
+        "S+R1 must not splice while the forward rollback hid an invalid join"
+    );
+    assert_eq!(
+        structural_fingerprint(&graph),
+        before,
+        "an atomic seed-level rejection must leave topology untouched"
+    );
+}
+
+/// Companion control for AUTH-008.6-SCOPE (task-1531): an unused malformed
+/// side edge rejected by the ordinary candidate scan must NOT veto the seed.
+///
+/// `S` has a valid `P -> S` predecessor and an extra sequence-invalid
+/// `S -> Bad` side edge. The candidate scan discards `S -> Bad` (counting
+/// `rejected_invalid_joins`) and leaves the backward `P` extension intact, so
+/// the valid `P -> S` splice must still commit. Only a 008.6 rollback over a
+/// discarded invalid join may abandon the seed.
+#[test]
+fn test_unused_malformed_side_edge_does_not_block_valid_splice() {
+    let mut graph = CdbgGraph::new(31);
+    let j_ps = dna(0xF301, 31);
+    assert_ne!(j_ps, dna(0xF302, 31));
+
+    let mut p_seq = dna(0xF311, 600 - 31);
+    p_seq.extend_from_slice(&j_ps);
+    let mut s_seq = j_ps.clone();
+    s_seq.extend(dna(0xF312, 800 - 31));
+    let bad_seq = dna(0xF314, 169);
+    assert_ne!(&bad_seq[..31], &j_ps[..]);
+    assert_eq!((p_seq.len(), s_seq.len(), bad_seq.len()), (600, 800, 169));
+
+    let p_id = add_node(&mut graph, &p_seq);
+    let s_id = add_node(&mut graph, &s_seq);
+    let bad_id = add_node(&mut graph, &bad_seq);
+    add_edge(&mut graph, p_id, s_id, 31);
+    add_edge(&mut graph, s_id, bad_id, 31);
+    assert_valid_edge(&graph, p_id, s_id, 31);
+    assert!(
+        matches!(
+            resolve_edge_between(&graph, s_id, bad_id),
+            EdgeResolveResult::InvalidSequenceOverlap
+        ),
+        "the unused S -> Bad side edge must fail the sequence check"
+    );
+
+    let stats = resolve_repeats_exspander_with_stats(
+        &mut graph,
+        &PairLinkMatrix::new(),
+        &InsertSizeDist::default(),
+        ExspanderParams::default(),
+    )
+    .expect("repeat resolution failed");
+
+    assert!(
+        stats.rejected_invalid_joins >= 1,
+        "the unused S -> Bad side edge must be counted by the candidate scan"
+    );
+    assert!(
+        stats.valid_k_joins + stats.valid_k_minus_1_joins + stats.valid_other_joins >= 1,
+        "the valid P -> S splice must still commit"
+    );
+    let expected = splice(&[&p_seq, &s_seq], &[31]);
+    assert_eq!(expected.len(), 1369);
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .any(|node| !node.is_deleted && graph.get_unitig_seq(node.id) == expected),
+        "the valid P -> S composite must be present; active=[{}]",
+        active_summary(&graph)
+    );
+    assert!(
+        !graph.nodes[bad_id.id() as usize].is_deleted,
+        "the discarded side edge's target must survive the candidate scan"
+    );
 }
 
 /// Case G: an ordinary unbranched path with no side branch still splices exactly.

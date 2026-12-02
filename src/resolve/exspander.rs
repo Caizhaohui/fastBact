@@ -1736,6 +1736,69 @@ fn has_reciprocally_valid_rival(
     false
 }
 
+/// One selected join's reciprocal validity under the exact rules
+/// `validate_and_splice_path` enforces at commit (AUTH-008.6-SCOPE /
+/// task-1531): the directed edge `prev_dir -> edge.target` must resolve —
+/// sequence-verified, support-compared — to this very edge, and the
+/// reciprocal record on the target must resolve to the same overlap and
+/// support. A missing, ambiguous, sequence-mismatched, or
+/// support-inconsistent reciprocal makes the join invalid: the malformed
+/// shape an 008.6 rollback must never silently discard.
+fn join_reciprocally_valid(graph: &CdbgGraph, prev_dir: DirUnitigId, edge: &GraphEdge) -> bool {
+    let target_dir = edge.target;
+    match (
+        resolve_edge_between(graph, prev_dir, target_dir),
+        resolve_edge_between(graph, target_dir.twin(), prev_dir.twin()),
+    ) {
+        (EdgeResolveResult::Valid(selected), EdgeResolveResult::Valid(recip))
+            if selected == *edge
+                && recip.overlap_k == edge.overlap_k
+                && recip.support == edge.support => {}
+        _ => return false,
+    }
+    true
+}
+
+/// FB-AUD-008.6 scope amendment (AUTH-008.6-SCOPE / task-1531): reciprocal
+/// rejection takes precedence over the 008.6 attribution rollback.
+///
+/// An 008.6 rollback would discard the selected dead-end join
+/// `dead_end_from -> dead_edge.target` together with every ext step from
+/// `keep` onward (`ext.drain(keep..)`), hiding those selected joins from
+/// commit-time validation. Before that may happen, each hidden join — the
+/// dead-end edge first, then the entry into `ext[keep]`, `ext[keep + 1]`,
+/// ... — is checked with `join_reciprocally_valid`. Returns true when ANY
+/// hidden join is reciprocally invalid, in which case the walk must abort
+/// via an atomic invalid-join rejection instead of rolling back (and
+/// thereby masking the malformed edge behind an attribution withhold).
+fn walk_rollback_hides_invalid_join(
+    graph: &CdbgGraph,
+    ext: &[PathStep],
+    keep: usize,
+    start_dir: DirUnitigId,
+    dead_end_from: DirUnitigId,
+    dead_edge: &GraphEdge,
+) -> bool {
+    if !join_reciprocally_valid(graph, dead_end_from, dead_edge) {
+        return true;
+    }
+    for (i, step) in ext.iter().enumerate().skip(keep) {
+        let prev_dir = if i == 0 { start_dir } else { ext[i - 1].dir };
+        match step.incoming_edge.as_ref() {
+            Some(edge) => {
+                if !join_reciprocally_valid(graph, prev_dir, edge) {
+                    return true;
+                }
+            }
+            // Non-initial steps always carry their selected incoming edge;
+            // a step without one is malformed and must be rejected, not
+            // hidden by a rollback.
+            None => return true,
+        }
+    }
+    false
+}
+
 /// Admissible pair weights over one candidate route: every node the route
 /// enters — each step at its own anchor separation, plus the endpoint —
 /// counted once per pair at its best in-window weight (F6b). A direct pair
@@ -1935,6 +1998,7 @@ fn extend_one_direction(
     stats: &mut JunctionStats,
     cleanup_protected_nodes: &mut HashSet<u32>,
     consumed_nodes: &HashSet<u32>,
+    rollback_rejected_invalid_join: &mut bool,
 ) -> Vec<PathStep> {
     let mut ext: Vec<PathStep> = Vec::new();
 
@@ -1942,6 +2006,10 @@ fn extend_one_direction(
     // rival lineage at a convergence locus must originate outside the walk,
     // and the seed node in either orientation is part of the walk.
     let start_id = curr_dir.id();
+    // Directed seed of this walk: the predecessor of `ext[0]`, needed by the
+    // 008.6 reciprocal-precedence check (AUTH-008.6-SCOPE) when the rollback
+    // would discard the join that enters `ext[keep]` straight from the seed.
+    let start_dir = curr_dir;
 
     // F23 horizon guard (narrowed Option A): track the walk's most recent long
     // (>= 500 bp) node and the overlap-adjusted distance from its 3' end. When
@@ -2399,19 +2467,15 @@ fn extend_one_direction(
                     break;
                 }
                 // FB-AUD-008.6 terminal attribution (D1 CS-SA01 contig_77),
-                // as amended by the Codex review:
-                // (1) The `target_node.seq_len >= 500` condition below is
-                //     008.6's own "long terminal suffix" definition (the D1
-                //     contract: "crossed a convergence ... into a long
-                //     (>= 500 bp) terminal suffix"), decoupled from 008.5's
-                //     unique-node reuse guard above — it is not 008.5's
-                //     cutoff reused. Short terminals keep the pre-existing
-                //     structural default: the frozen C0-02R
-                //     incoming-side-branch gates A-D commit short
-                //     convergence-terminals and gate F relies on
-                //     validate_and_splice_path to reject a
-                //     broken-reciprocal terminal, so this gate must not
-                //     preempt them.
+                // as amended by the Codex review and the AUTH-008.6-SCOPE
+                // scope amendment (task-1531):
+                // (1) The gate applies identically at EVERY terminal
+                //     length: the former `target_node.seq_len >= 500`
+                //     "long terminal suffix" restriction is removed, so a
+                //     short convergence-terminal (100/169/499 bp, ...) is
+                //     attributed exactly like a >= 500 bp one. 008.5's
+                //     unique-node reuse guard above keeps its own `>= 500`
+                //     cutoff and is untouched by this gate.
                 // (2) Genuine convergence no longer requires rival rows in
                 //     the pair matrix. A convergence locus — a post-anchor
                 //     walk step, or the terminal target itself, whose
@@ -2447,83 +2511,107 @@ fn extend_one_direction(
                 // If the bridge fails, stop before the first unsupported
                 // join — the entry into the shared tract — roll the walk
                 // back to its attributable prefix, and protect the
-                // withheld nodes from orphan cleanup.
+                // withheld nodes from orphan cleanup. Reciprocal rejection
+                // takes precedence over that rollback (task-1531): every
+                // join the rollback would discard is first checked with
+                // the same directed edge selection, sequence, overlap, and
+                // support rules `validate_and_splice_path` enforces at
+                // commit, and a reciprocally invalid join aborts the walk
+                // as an atomic invalid-join rejection instead of hiding
+                // the malformed edge behind the withhold.
                 if let Some(anchor) = unique_anchor {
-                    if target_node.seq_len >= 500 {
-                        let mut walk_ids: SmallVec<[u32; 8]> = SmallVec::new();
-                        walk_ids.push(start_id);
-                        for s in &ext {
-                            walk_ids.push(s.dir.id());
+                    let mut walk_ids: SmallVec<[u32; 8]> = SmallVec::new();
+                    walk_ids.push(start_id);
+                    for s in &ext {
+                        walk_ids.push(s.dir.id());
+                    }
+                    // First genuine convergence locus: an ext index, or
+                    // `ext.len()` when the locus is the compacted
+                    // target.
+                    let mut convergence: Option<usize> = None;
+                    for (i, s) in ext.iter().enumerate().skip(anchor_steps) {
+                        if prov.meta(s.dir.id()).external_context_count(s.dir.is_rc()) != 1
+                            && has_reciprocally_valid_rival(graph, s.dir, &walk_ids, target.id())
+                        {
+                            convergence = Some(i);
+                            break;
                         }
-                        // First genuine convergence locus: an ext index, or
-                        // `ext.len()` when the locus is the compacted
-                        // target.
-                        let mut convergence: Option<usize> = None;
-                        for (i, s) in ext.iter().enumerate().skip(anchor_steps) {
-                            if prov.meta(s.dir.id()).external_context_count(s.dir.is_rc()) != 1
-                                && has_reciprocally_valid_rival(
-                                    graph,
-                                    s.dir,
-                                    &walk_ids,
-                                    target.id(),
-                                )
-                            {
-                                convergence = Some(i);
-                                break;
-                            }
-                        }
-                        // Task-119 (Codex gpt-6.2-sol review): the terminal's
-                        // own convergence is evaluated INDEPENDENTLY of the
-                        // rollback locus. An earlier genuine convergence
-                        // that already fixed the rollback point must not
-                        // hide a compacted convergence-terminal: when the
-                        // terminal itself carries a reciprocally valid rival
-                        // incoming edge, compaction fused that convergence
-                        // and the flank into one node.
-                        let terminal_converged = prov
-                            .meta(target.id())
-                            .external_context_count(target.is_rc())
-                            != 1
-                            && has_reciprocally_valid_rival(graph, target, &walk_ids, target.id());
-                        if convergence.is_none() && terminal_converged {
-                            convergence = Some(ext.len());
-                        }
-                        if let Some(locus) = convergence {
-                            // Everything from the convergence node to the
-                            // terminal flank is the shared tract; steps
-                            // before it stay attributable.
-                            let keep = locus;
-                            let flank_sep = anchor_gap - edge_to_target.overlap_k as i64;
-                            // Task-119: the flank's shared-tract portion is
-                            // keyed off the terminal's own convergence, not
-                            // off the rollback locus, so a double convergence
-                            // with rivals at BOTH an intermediate node and
-                            // the terminal still exposes the compacted
-                            // terminal's shared tract to the
-                            // destination-coordinate check — otherwise the
-                            // walk could count min_support pairs whose mates
-                            // land wholly inside that shared tract as
-                            // distinguishing flank support.
-                            let shared_tract_len = if terminal_converged {
-                                target_node.seq_len
-                            } else {
-                                0
-                            };
-                            let bridge = terminal_bridge_support(
-                                matrix,
+                    }
+                    // Task-119 (Codex gpt-6.2-sol review): the terminal's
+                    // own convergence is evaluated INDEPENDENTLY of the
+                    // rollback locus. An earlier genuine convergence
+                    // that already fixed the rollback point must not
+                    // hide a compacted convergence-terminal: when the
+                    // terminal itself carries a reciprocally valid rival
+                    // incoming edge, compaction fused that convergence
+                    // and the flank into one node.
+                    let terminal_converged = prov
+                        .meta(target.id())
+                        .external_context_count(target.is_rc())
+                        != 1
+                        && has_reciprocally_valid_rival(graph, target, &walk_ids, target.id());
+                    if convergence.is_none() && terminal_converged {
+                        convergence = Some(ext.len());
+                    }
+                    if let Some(locus) = convergence {
+                        // Everything from the convergence node to the
+                        // terminal flank is the shared tract; steps
+                        // before it stay attributable.
+                        let keep = locus;
+                        let flank_sep = anchor_gap - edge_to_target.overlap_k as i64;
+                        // Task-119: the flank's shared-tract portion is
+                        // keyed off the terminal's own convergence, not
+                        // off the rollback locus, so a double convergence
+                        // with rivals at BOTH an intermediate node and
+                        // the terminal still exposes the compacted
+                        // terminal's shared tract to the
+                        // destination-coordinate check — otherwise the
+                        // walk could count min_support pairs whose mates
+                        // land wholly inside that shared tract as
+                        // distinguishing flank support.
+                        let shared_tract_len = if terminal_converged {
+                            target_node.seq_len
+                        } else {
+                            0
+                        };
+                        let bridge = terminal_bridge_support(
+                            matrix,
+                            graph,
+                            prov,
+                            dist,
+                            anchor,
+                            target,
+                            flank_sep,
+                            shared_tract_len,
+                        );
+                        if (bridge as u32) < params.min_support {
+                            // AUTH-008.6-SCOPE (task-1531): check the
+                            // joins the rollback would hide BEFORE any
+                            // attribution decision can discard them.
+                            if walk_rollback_hides_invalid_join(
                                 graph,
-                                prov,
-                                dist,
-                                anchor,
-                                target,
-                                flank_sep,
-                                shared_tract_len,
-                            );
-                            if (bridge as u32) < params.min_support {
-                                stats.withheld_terminal_bridge += 1;
+                                &ext,
+                                keep,
+                                start_dir,
+                                curr_dir,
+                                &edge_to_target,
+                            ) {
+                                stats.rejected_invalid_joins += 1;
+                                *rollback_rejected_invalid_join = true;
+                                // Atomic invalid-join rejection: the
+                                // whole walk is discarded so no partial
+                                // prefix stays committable, this
+                                // call's `used_unique` registrations are
+                                // undone, and every candidate node is
+                                // protected from orphan cleanup.
+                                // External neighbors keep their edges
+                                // and stay eligible for later seeds;
+                                // full `validate_and_splice_path`
+                                // still guards every surviving walk at
+                                // commit.
                                 discard_unattributable_walk(
                                     &mut ext,
-                                    keep,
+                                    0,
                                     used_unique,
                                     &mut inserted_now,
                                     cleanup_protected_nodes,
@@ -2531,6 +2619,16 @@ fn extend_one_direction(
                                 cleanup_protected_nodes.insert(target.id());
                                 break;
                             }
+                            stats.withheld_terminal_bridge += 1;
+                            discard_unattributable_walk(
+                                &mut ext,
+                                keep,
+                                used_unique,
+                                &mut inserted_now,
+                                cleanup_protected_nodes,
+                            );
+                            cleanup_protected_nodes.insert(target.id());
+                            break;
                         }
                     }
                 }
@@ -3366,6 +3464,20 @@ fn execute_repeat_resolution(
         let mut local_used = used_in_path.clone();
         local_used.insert(seed_id);
 
+        // AUTH-008.6-SCOPE (task-1531): invalid-join rejection is seed-level
+        // and symmetric across both walk directions. One direction may stop
+        // at a malformed join while the other direction's prefix is still
+        // structurally valid and would otherwise splice with the seed; the
+        // snapshot lets the seed loop detect that and abandon both prefixes.
+        //
+        // Only a rollback that masks a hidden invalid join through
+        // `walk_rollback_hides_invalid_join` may veto the seed. Candidate-scan
+        // rejections (`InvalidSequenceOverlap` while resolving outgoing
+        // targets) retire just that candidate and must not block a valid
+        // splice along the surviving edge.
+        let mut fwd_rollback_rejected = false;
+        let mut bwd_rollback_rejected = false;
+
         // 1. Extend forward from 3' end
         let fwd_ext = extend_one_direction(
             seed_fwd,
@@ -3378,6 +3490,7 @@ fn execute_repeat_resolution(
             &mut stats,
             &mut cleanup_protected_nodes,
             &consumed_nodes,
+            &mut fwd_rollback_rejected,
         );
 
         // 2. Extend backward from 5' end (forward from seed.twin())
@@ -3392,7 +3505,23 @@ fn execute_repeat_resolution(
             &mut stats,
             &mut cleanup_protected_nodes,
             &consumed_nodes,
+            &mut bwd_rollback_rejected,
         );
+
+        // AUTH-008.6-SCOPE (task-1531): neither direction may splice with the
+        // seed when either walk rolled back over an invalid join. The rejection
+        // may have happened in the direction whose own prefix was discarded,
+        // so committing the other direction's prefix would silently splice the
+        // seed past a join resolution already refused. Protect the seed and
+        // every candidate node from both directions, then abandon the seed
+        // without committing anything; later seeds keep both sides eligible.
+        if fwd_rollback_rejected || bwd_rollback_rejected {
+            cleanup_protected_nodes.insert(seed_id);
+            for step in fwd_ext.iter().chain(bwd_ext.iter()) {
+                cleanup_protected_nodes.insert(step.dir.id());
+            }
+            continue;
+        }
 
         // Construct full path with explicit PathSteps:
         // bwd_ext is reversed and twinned

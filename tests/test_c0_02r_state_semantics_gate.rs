@@ -380,7 +380,15 @@ struct Ce1 {
     sep: i64,
 }
 
-/// S1(900) → R(169), X(300) → R, S2(700) → Q(100) → {X, D(300)}.
+/// S1(900) → R(169) → T(100), X(300) → R, S2(700) → Q(100) → {X, D(300)}.
+///
+/// AUTH-008.6-SCOPE (task-1531): 008.6 applies at every terminal length, so
+/// the setup splice through the converged short terminal R carries a
+/// separate 100 bp flank T plus 5 (`min_support`) qualifying first-seed
+/// `S1 -> T` rows (span 243 + 107 + 100 = 450 on the overlap-adjusted
+/// anchor-to-flank separation 169 - 31 - 31 = 107). S1 commits
+/// `S1 → R → T` (1,107 bp) and consumes R before S2's fork is decided;
+/// all downstream T1/T8 assertions are unchanged.
 fn build_ce1(mirror: bool) -> Ce1 {
     let mut graph = CdbgGraph::new(31);
     let j_sr = junction(0x11_0001);
@@ -390,24 +398,39 @@ fn build_ce1(mirror: bool) -> Ce1 {
 
     let s1 = span_node(&[], 0x11_0101, 900, &j_sr);
     let r = span_node(&j_sr, 0x11_0102, 169, &[]);
+    let r_tail = r[r.len() - OV..].to_vec();
+    let t = span_node(&r_tail, 0x11_0107, 100, &[]);
     let x = span_node(&j_qx, 0x11_0103, 300, &j_sr);
     let s2 = span_node(&[], 0x11_0104, 700, &j_sq);
     let q = span_node(&j_sq, 0x11_0105, 100, &j_qx);
     let d = span_node(&j_qx, 0x11_0106, 300, &[]);
     assert_eq!(
-        (s1.len(), r.len(), x.len(), s2.len(), q.len(), d.len()),
-        (900, 169, 300, 700, 100, 300)
+        (
+            s1.len(),
+            r.len(),
+            t.len(),
+            x.len(),
+            s2.len(),
+            q.len(),
+            d.len()
+        ),
+        (900, 169, 100, 300, 700, 100, 300)
     );
     assert!(x.len() < 500 && d.len() < 500 && q.len() < 500 && r.len() < 500);
+    assert!(!contains(&s1, &t[OV..]));
+    assert!(!contains(&r, &t[OV..]));
+    assert!(!contains(&x, &t[OV..]));
 
     let s1_id = push_bio(&mut graph, &s1, mirror);
     let r_id = push_bio(&mut graph, &r, mirror);
+    let t_id = push_bio(&mut graph, &t, mirror);
     let x_id = push_bio(&mut graph, &x, mirror);
     let s2_id = push_bio(&mut graph, &s2, mirror);
     let q_id = push_bio(&mut graph, &q, mirror);
     let d_id = push_bio(&mut graph, &d, mirror);
     for (from, to) in [
         (s1_id, r_id),
+        (r_id, t_id),
         (x_id, r_id),
         (s2_id, q_id),
         (q_id, x_id),
@@ -428,6 +451,8 @@ fn build_ce1(mirror: bool) -> Ce1 {
     assert_eq!(sep, 38);
     let dist = default_dist();
     let mut matrix = PairLinkMatrix::new();
+    // Setup bridge: S1 -> T rows span 243 + 107 + 100 = 450 (default median).
+    add_pairs_bio(&mut matrix, s1_id, t_id, 5, 243, 100, 900, mirror);
     // 200 + 38 + 212 = 450, the default median. Both reads sit inside the unitig.
     assert!(200 <= s2.len() && 212 <= x.len() && 212 <= d.len());
     add_pairs_bio(&mut matrix, s2_id, x_id, 20, 200, 212, 1_000, mirror);
@@ -452,7 +477,7 @@ fn build_ce1(mirror: bool) -> Ce1 {
         d_dir,
         d_id: d_id.id(),
         x_id: x_id.id(),
-        s1_contig: splice(&[&s1, &r], &[OV]),
+        s1_contig: splice(&[&s1, &r, &t], &[OV, OV]),
         good: splice(&[&s2, &q, &x], &[OV, OV]),
         bad: splice(&[&s2, &q, &d], &[OV, OV]),
         sep,
@@ -474,7 +499,12 @@ struct Ce3 {
     sep: i64,
 }
 
-/// S1(900) → R(169) consumes R. S2(700) → Q(100) → {R, D(300)}.
+/// S1(900) → R(169) → T(100) consumes R. S2(700) → Q(100) → {R, D(300)}.
+///
+/// AUTH-008.6-SCOPE (task-1531): like `build_ce1`, the setup splice through
+/// the converged short terminal carries the separate 100 bp flank T plus 5
+/// qualifying first-seed `S1 -> T` rows (span 450), so S1 commits
+/// `S1 → R → T` (1,107 bp) and consumes R before S2's fork is decided.
 fn build_ce3(mirror: bool) -> Ce3 {
     let mut graph = CdbgGraph::new(31);
     let j_r = junction(0x31_0001);
@@ -483,20 +513,32 @@ fn build_ce3(mirror: bool) -> Ce3 {
 
     let s1 = span_node(&[], 0x31_0101, 900, &j_r);
     let r = span_node(&j_r, 0x31_0102, 169, &[]);
+    let r_tail = r[r.len() - OV..].to_vec();
+    let t = span_node(&r_tail, 0x31_0106, 100, &[]);
     let s2 = span_node(&[], 0x31_0103, 700, &j_sq);
     let q = span_node(&j_sq, 0x31_0104, 100, &j_r);
     let d = span_node(&j_r, 0x31_0105, 300, &[]);
     assert_eq!(
-        (s1.len(), r.len(), s2.len(), q.len(), d.len()),
-        (900, 169, 700, 100, 300)
+        (s1.len(), r.len(), t.len(), s2.len(), q.len(), d.len()),
+        (900, 169, 100, 700, 100, 300)
     );
+    assert!(!contains(&s1, &t[OV..]));
+    assert!(!contains(&r, &t[OV..]));
+    assert!(!contains(&d, &t[OV..]));
 
     let s1_id = push_bio(&mut graph, &s1, mirror);
     let r_id = push_bio(&mut graph, &r, mirror);
+    let t_id = push_bio(&mut graph, &t, mirror);
     let s2_id = push_bio(&mut graph, &s2, mirror);
     let q_id = push_bio(&mut graph, &q, mirror);
     let d_id = push_bio(&mut graph, &d, mirror);
-    for (from, to) in [(s1_id, r_id), (s2_id, q_id), (q_id, r_id), (q_id, d_id)] {
+    for (from, to) in [
+        (s1_id, r_id),
+        (r_id, t_id),
+        (s2_id, q_id),
+        (q_id, r_id),
+        (q_id, d_id),
+    ] {
         link_bio(&mut graph, from, to, OV as u8, mirror);
         assert_valid_edge(&graph, walk(from, mirror), walk(to, mirror), OV as u8);
     }
@@ -507,6 +549,8 @@ fn build_ce3(mirror: bool) -> Ce3 {
     assert!(262 <= s2.len() && 150 <= r.len() && 150 <= d.len());
     let dist = default_dist();
     let mut matrix = PairLinkMatrix::new();
+    // Setup bridge: S1 -> T rows span 243 + 107 + 100 = 450.
+    add_pairs_bio(&mut matrix, s1_id, t_id, 5, 243, 100, 3_900, mirror);
     add_pairs_bio(&mut matrix, s2_id, r_id, 20, 262, 150, 3_000, mirror);
     add_pairs_bio(&mut matrix, s2_id, d_id, 5, 262, 150, 4_000, mirror);
     let anchor = walk(s2_id, mirror);
@@ -534,7 +578,7 @@ fn build_ce3(mirror: bool) -> Ce3 {
         q_id: q_id.id(),
         d_id: d_id.id(),
         r_id: r_id.id(),
-        s1_contig: splice(&[&s1, &r], &[OV]),
+        s1_contig: splice(&[&s1, &r, &t], &[OV, OV]),
         bad: splice(&[&s2, &q, &d], &[OV, OV]),
         sep,
     }
@@ -714,21 +758,28 @@ fn test_t4_ce4_same_exit_shadow_does_not_block() {
 
     let s1 = span_node(&[], 0x41_0101, 900, &j_r);
     let r = span_node(&j_r, 0x41_0102, 169, &[]);
+    let r_tail = r[r.len() - OV..].to_vec();
+    let t = span_node(&r_tail, 0x41_0107, 100, &[]);
     let x = span_node(&j_qx, 0x41_0103, 300, &j_r);
     let s2 = span_node(&[], 0x41_0104, 700, &j_sq);
     let q = span_node(&j_sq, 0x41_0105, 100, &j_qx);
     let d = span_node(&j_qx, 0x41_0106, 300, &[]);
     assert_eq!(x.len(), 300);
     assert!(93 <= r.len() && 212 <= x.len() && 212 <= d.len());
+    assert!(!contains(&s1, &t[OV..]));
+    assert!(!contains(&r, &t[OV..]));
+    assert!(!contains(&x, &t[OV..]));
 
     let s1_id = add_node(&mut graph, &s1);
     let r_id = add_node(&mut graph, &r);
+    let t_id = add_node(&mut graph, &t);
     let x_id = add_node(&mut graph, &x);
     let s2_id = add_node(&mut graph, &s2);
     let q_id = add_node(&mut graph, &q);
     let d_id = add_node(&mut graph, &d);
     for (from, to) in [
         (s1_id, r_id),
+        (r_id, t_id),
         (x_id, r_id),
         (s2_id, q_id),
         (q_id, x_id),
@@ -743,6 +794,11 @@ fn test_t4_ce4_same_exit_shadow_does_not_block() {
     assert_eq!((sep_x, sep_r), (38, 307));
     let dist = default_dist();
     let mut matrix = PairLinkMatrix::new();
+    // AUTH-008.6-SCOPE setup bridge: a separate 100 bp flank T beyond the
+    // converged short terminal R plus 5 qualifying `S1 -> T` rows
+    // (span 243 + 107 + 100 = 450) keeps the setup splice evidence-supported
+    // while leaving the downstream Q fork untouched.
+    add_pairs(&mut matrix, s1_id, t_id, 5, 243, 100, 4_000);
     add_pairs(&mut matrix, s2_id, x_id, 20, 200, 212, 4_100);
     add_pairs(&mut matrix, s2_id, r_id, 18, 50, 93, 4_200);
     add_pairs(&mut matrix, s2_id, d_id, 2, 200, 212, 4_300);
@@ -756,7 +812,7 @@ fn test_t4_ce4_same_exit_shadow_does_not_block() {
     assert!(w_x / w_d >= 2.5);
     assert!(2 < params().min_support);
 
-    let s1_contig = splice(&[&s1, &r], &[OV]);
+    let s1_contig = splice(&[&s1, &r, &t], &[OV, OV]);
     let good = splice(&[&s2, &q, &x], &[OV, OV]);
     let bad = splice(&[&s2, &q, &d], &[OV, OV]);
     assert!(!contains(&good, &r[OV..]));
@@ -862,7 +918,136 @@ fn side_branch_survives(
     (spliced_ok, x_alive, in_graph, in_raw)
 }
 
-fn case_a_incoming_branch_survives() {
+/// AUTH-008.6-SCOPE (task-1531) T6 migration fixture for Cases A–D. Mirrors
+/// `tests/test_c0_02r_incoming_side_branch_gate.rs`: the untouched original
+/// short convergence-terminal graph under an empty matrix must withhold,
+/// while the same graph extended with a separate 100 bp flank `T` plus
+/// `min_support` qualifying `S -> T` pairs commits the exact composite.
+struct T6SideBranchCase {
+    graph: CdbgGraph,
+    s_id: DirUnitigId,
+    repeat_ids: Vec<DirUnitigId>,
+    x_id: DirUnitigId,
+    t_id: Option<DirUnitigId>,
+    withheld_composite: Vec<u8>,
+    flank_composite: Option<Vec<u8>>,
+    x_unique: Vec<u8>,
+    node_count: usize,
+}
+
+impl T6SideBranchCase {
+    fn t(&self) -> DirUnitigId {
+        self.t_id.expect("fixture built without the terminal flank")
+    }
+
+    fn consumed_ids(&self) -> Vec<u32> {
+        let mut ids = vec![self.s_id.id()];
+        ids.extend(self.repeat_ids.iter().map(|id| id.id()));
+        ids.push(self.t().id());
+        ids
+    }
+}
+
+/// Negative control: exactly one clean terminal-attribution withhold, zero
+/// joins of any kind, no composite node, no deletions, and X (with its unique
+/// sequence) preserved in the graph and raw curation.
+fn t6_assert_withheld(case: &mut T6SideBranchCase, matrix: &PairLinkMatrix) {
+    let x_id = case.x_id.id();
+    let expected_nodes = case.node_count;
+    let withheld = case.withheld_composite.clone();
+    let x_unique = case.x_unique.clone();
+    let stats = resolve_repeats_exspander_with_stats(
+        &mut case.graph,
+        matrix,
+        &InsertSizeDist::default(),
+        params(),
+    )
+    .expect("repeat resolution failed");
+    assert_eq!(
+        stats.withheld_terminal_bridge, 1,
+        "the unsupported terminal crossing must be withheld exactly once"
+    );
+    assert_eq!(
+        stats.rejected_invalid_joins, 0,
+        "a clean withhold, not a rejection"
+    );
+    assert_eq!(
+        stats.valid_k_joins + stats.valid_k_minus_1_joins + stats.valid_other_joins,
+        0,
+        "no join may commit without attributable support"
+    );
+    assert_eq!(
+        case.graph.nodes.len(),
+        expected_nodes,
+        "no composite node may be created"
+    );
+    let (spliced_ok, x_alive, in_graph, in_raw) =
+        side_branch_survives(&case.graph, x_id, &x_unique, &withheld);
+    assert!(
+        !spliced_ok && x_alive && in_graph && in_raw,
+        "negative control: withheld composite present={spliced_ok}, X alive={x_alive}, \
+         X unique in graph={in_graph}, in raw={in_raw}, active=[{}]",
+        active_summary(&case.graph)
+    );
+    assert!(
+        case.graph.nodes.iter().all(|node| !node.is_deleted),
+        "a withhold must not delete any node"
+    );
+}
+
+/// Positive control: the flank bridge carries `min_support` qualifying
+/// in-window pairs, so the exact composite commits, X survives as a protected
+/// neighbor, and nothing is withheld or rejected.
+fn t6_assert_committed(case: &mut T6SideBranchCase, matrix: &PairLinkMatrix, valid_joins: usize) {
+    let x_id = case.x_id.id();
+    let expected_nodes = case.node_count + 1;
+    let flank_composite = case
+        .flank_composite
+        .clone()
+        .expect("fixture built without the terminal flank");
+    let x_unique = case.x_unique.clone();
+    let consumed = case.consumed_ids();
+    let stats = resolve_repeats_exspander_with_stats(
+        &mut case.graph,
+        matrix,
+        &InsertSizeDist::default(),
+        params(),
+    )
+    .expect("repeat resolution failed");
+    assert_eq!(
+        stats.withheld_terminal_bridge, 0,
+        "the attributed crossing must not withhold"
+    );
+    assert_eq!(stats.rejected_invalid_joins, 0);
+    assert_eq!(
+        stats.valid_k_joins + stats.valid_k_minus_1_joins + stats.valid_other_joins,
+        valid_joins
+    );
+    assert_eq!(
+        case.graph.nodes.len(),
+        expected_nodes,
+        "exactly one composite"
+    );
+    let (spliced_ok, x_alive, in_graph, in_raw) =
+        side_branch_survives(&case.graph, x_id, &x_unique, &flank_composite);
+    assert!(
+        spliced_ok && x_alive && in_graph && in_raw,
+        "positive control: exact composite present={spliced_ok}, X alive={x_alive}, \
+         X unique in graph={in_graph}, in raw={in_raw}, active=[{}]",
+        active_summary(&case.graph)
+    );
+    for id in consumed {
+        assert!(
+            case.graph.nodes[id as usize].is_deleted,
+            "constituent {id} must be consumed by the composite"
+        );
+    }
+}
+
+/// T6 Case A fixture: S(700) → R(169) with incoming X(100) → R and an
+/// optional separate 100 bp flank T beyond R. `S -> T` rows at offsets
+/// (243, 100) span 243 + 107 + 100 = 450 (the default median).
+fn build_t6_case_a(with_flank: bool) -> T6SideBranchCase {
     let mut graph = CdbgGraph::new(31);
     let junction = dna(0xA001, 31);
     let mut s_seq = dna(0xA002, 669);
@@ -880,26 +1065,50 @@ fn case_a_incoming_branch_survives() {
     let x_id = add_node(&mut graph, &x_seq);
     add_edge(&mut graph, s_id, r_id, 31);
     add_edge(&mut graph, x_id, r_id, 31);
-    let spliced = splice(&[&s_seq, &r_seq], &[31]);
-    resolve(
-        &mut graph,
-        &PairLinkMatrix::new(),
-        &InsertSizeDist::default(),
-    );
-    let (spliced_ok, x_alive, in_graph, in_raw) =
-        side_branch_survives(&graph, x_id.id(), &unique, &spliced);
-    assert!(
-        spliced_ok && x_alive && in_graph && in_raw,
-        "T6 case A: incoming X must survive S→R. spliced={spliced_ok}, X={x_alive}, \
-         graph={in_graph}, raw={in_raw}, active=[{}]",
-        active_summary(&graph)
-    );
+    assert_valid_edge(&graph, s_id, r_id, 31);
+    assert_valid_edge(&graph, x_id, r_id, 31);
+
+    let (t_id, flank_composite) = if with_flank {
+        let mut t_seq = r_seq[r_seq.len() - 31..].to_vec();
+        t_seq.extend(dna(0xA005, 69));
+        assert_eq!(t_seq.len(), 100);
+        assert!(!contains(&s_seq, &t_seq[31..]));
+        assert!(!contains(&r_seq, &t_seq[31..]));
+        assert!(!contains(&x_seq, &t_seq[31..]));
+        let t_id = add_node(&mut graph, &t_seq);
+        add_edge(&mut graph, r_id, t_id, 31);
+        assert_valid_edge(&graph, r_id, t_id, 31);
+        (
+            Some(t_id),
+            Some(splice(&[&s_seq, &r_seq, &t_seq], &[31, 31])),
+        )
+    } else {
+        (None, None)
+    };
+
+    T6SideBranchCase {
+        graph,
+        s_id,
+        repeat_ids: vec![r_id],
+        x_id,
+        t_id,
+        withheld_composite: splice(&[&s_seq, &r_seq], &[31]),
+        flank_composite,
+        x_unique: unique,
+        node_count: if with_flank { 4 } else { 3 },
+    }
 }
 
-fn case_b_intermediate_branch_survives() {
+/// T6 Case B fixture: S(700) → R1(100) → R2(100) with incoming X(100) → R1
+/// and an optional flank T beyond R2. `S -> T` rows at (243, 100) span
+/// 243 + 107 + 100 = 450 (M1RF_CASE_A_SCOPE_AMENDMENT.md), inside the
+/// default [250, 700] window.
+fn build_t6_case_b(with_flank: bool) -> T6SideBranchCase {
     let mut graph = CdbgGraph::new(31);
     let j0 = dna(0xB001, 31);
     let j1 = dna(0xB002, 31);
+    assert_ne!(j0, j1);
+
     let mut s_seq = dna(0xB003, 669);
     s_seq.extend_from_slice(&j0);
     let mut r1_seq = j0.clone();
@@ -914,6 +1123,9 @@ fn case_b_intermediate_branch_survives() {
         (s_seq.len(), r1_seq.len(), r2_seq.len(), x_seq.len()),
         (700, 100, 100, 100)
     );
+    assert!(!contains(&s_seq, &unique));
+    assert!(!contains(&r1_seq, &unique));
+    assert!(!contains(&r2_seq, &unique));
 
     let s_id = add_node(&mut graph, &s_seq);
     let r1_id = add_node(&mut graph, &r1_seq);
@@ -922,23 +1134,42 @@ fn case_b_intermediate_branch_survives() {
     add_edge(&mut graph, s_id, r1_id, 31);
     add_edge(&mut graph, r1_id, r2_id, 31);
     add_edge(&mut graph, x_id, r1_id, 31);
-    let spliced = splice(&[&s_seq, &r1_seq, &r2_seq], &[31, 31]);
-    resolve(
-        &mut graph,
-        &PairLinkMatrix::new(),
-        &InsertSizeDist::default(),
-    );
-    let (spliced_ok, x_alive, in_graph, in_raw) =
-        side_branch_survives(&graph, x_id.id(), &unique, &spliced);
-    assert!(
-        spliced_ok && x_alive && in_graph && in_raw,
-        "T6 case B: intermediate incoming X must survive. spliced={spliced_ok}, X={x_alive}, \
-         graph={in_graph}, raw={in_raw}, active=[{}]",
-        active_summary(&graph)
-    );
+
+    let (t_id, flank_composite) = if with_flank {
+        let mut t_seq = r2_seq[r2_seq.len() - 31..].to_vec();
+        t_seq.extend(dna(0xB007, 69));
+        assert_eq!(t_seq.len(), 100);
+        assert!(!contains(&s_seq, &t_seq[31..]));
+        assert!(!contains(&r1_seq, &t_seq[31..]));
+        assert!(!contains(&r2_seq, &t_seq[31..]));
+        assert!(!contains(&x_seq, &t_seq[31..]));
+        let t_id = add_node(&mut graph, &t_seq);
+        add_edge(&mut graph, r2_id, t_id, 31);
+        assert_valid_edge(&graph, r2_id, t_id, 31);
+        (
+            Some(t_id),
+            Some(splice(&[&s_seq, &r1_seq, &r2_seq, &t_seq], &[31, 31, 31])),
+        )
+    } else {
+        (None, None)
+    };
+
+    T6SideBranchCase {
+        graph,
+        s_id,
+        repeat_ids: vec![r1_id, r2_id],
+        x_id,
+        t_id,
+        withheld_composite: splice(&[&s_seq, &r1_seq, &r2_seq], &[31, 31]),
+        flank_composite,
+        x_unique: unique,
+        node_count: if with_flank { 5 } else { 4 },
+    }
 }
 
-fn case_c_multi_connection_survives() {
+/// T6 Case C fixture: X(100) enters both R1 and R2 of S(700) → R1(100) →
+/// R2(100), with an optional flank T beyond R2 (both X edges retained).
+fn build_t6_case_c(with_flank: bool) -> T6SideBranchCase {
     let mut graph = CdbgGraph::new(31);
     let junction = dna(0xC001, 31);
     let mut s_seq = dna(0xC002, 669);
@@ -951,6 +1182,10 @@ fn case_c_multi_connection_survives() {
     let unique = dna(0xC005, 69);
     let mut x_seq = unique.clone();
     x_seq.extend_from_slice(&junction);
+    assert_eq!(r1_seq.len(), 100);
+    assert_eq!(r2_seq.len(), 100);
+    assert_eq!(x_seq.len(), 100);
+
     let s_id = add_node(&mut graph, &s_seq);
     let r1_id = add_node(&mut graph, &r1_seq);
     let r2_id = add_node(&mut graph, &r2_seq);
@@ -960,23 +1195,44 @@ fn case_c_multi_connection_survives() {
     add_edge(&mut graph, x_id, r1_id, 31);
     add_edge(&mut graph, x_id, r2_id, 31);
     assert_eq!(graph.nodes[x_id.id() as usize].edges_fwd.len(), 2);
-    let spliced = splice(&[&s_seq, &r1_seq, &r2_seq], &[31, 31]);
-    resolve(
-        &mut graph,
-        &PairLinkMatrix::new(),
-        &InsertSizeDist::default(),
-    );
-    let (spliced_ok, x_alive, in_graph, in_raw) =
-        side_branch_survives(&graph, x_id.id(), &unique, &spliced);
-    assert!(
-        spliced_ok && x_alive && in_graph && in_raw,
-        "T6 case C: multi-connected X must survive. spliced={spliced_ok}, X={x_alive}, \
-         graph={in_graph}, raw={in_raw}, active=[{}]",
-        active_summary(&graph)
-    );
+    assert_valid_edge(&graph, x_id, r1_id, 31);
+    assert_valid_edge(&graph, x_id, r2_id, 31);
+
+    let (t_id, flank_composite) = if with_flank {
+        let mut t_seq = r2_seq[r2_seq.len() - 31..].to_vec();
+        t_seq.extend(dna(0xC006, 69));
+        assert_eq!(t_seq.len(), 100);
+        assert!(!contains(&s_seq, &t_seq[31..]));
+        assert!(!contains(&r1_seq, &t_seq[31..]));
+        assert!(!contains(&r2_seq, &t_seq[31..]));
+        assert!(!contains(&x_seq, &t_seq[31..]));
+        let t_id = add_node(&mut graph, &t_seq);
+        add_edge(&mut graph, r2_id, t_id, 31);
+        assert_valid_edge(&graph, r2_id, t_id, 31);
+        (
+            Some(t_id),
+            Some(splice(&[&s_seq, &r1_seq, &r2_seq, &t_seq], &[31, 31, 31])),
+        )
+    } else {
+        (None, None)
+    };
+
+    T6SideBranchCase {
+        graph,
+        s_id,
+        repeat_ids: vec![r1_id, r2_id],
+        x_id,
+        t_id,
+        withheld_composite: splice(&[&s_seq, &r1_seq, &r2_seq], &[31, 31]),
+        flank_composite,
+        x_unique: unique,
+        node_count: if with_flank { 5 } else { 4 },
+    }
 }
 
-fn case_d_reverse_branch_survives() {
+/// T6 Case D fixture: the incoming branch is stored on the opposite strand —
+/// X.rc → R(169) — with an optional flank T beyond R.
+fn build_t6_case_d(with_flank: bool) -> T6SideBranchCase {
     let mut graph = CdbgGraph::new(31);
     let junction = dna(0xD001, 31);
     let mut s_seq = dna(0xD002, 669);
@@ -988,26 +1244,129 @@ fn case_d_reverse_branch_survives() {
     biological.extend_from_slice(&junction);
     let x_seq = reverse_complement_ascii(&biological);
     let stored_unique = x_seq[31..].to_vec();
+    assert_eq!(stored_unique.len(), 69);
+
     let s_id = add_node(&mut graph, &s_seq);
     let r_id = add_node(&mut graph, &r_seq);
     let x_id = add_node(&mut graph, &x_seq);
     add_edge(&mut graph, s_id, r_id, 31);
     add_edge(&mut graph, x_id.twin(), r_id, 31);
+    assert_valid_edge(&graph, s_id, r_id, 31);
     assert_valid_edge(&graph, x_id.twin(), r_id, 31);
-    let spliced = splice(&[&s_seq, &r_seq], &[31]);
-    resolve(
-        &mut graph,
-        &PairLinkMatrix::new(),
-        &InsertSizeDist::default(),
+
+    let (t_id, flank_composite) = if with_flank {
+        let mut t_seq = r_seq[r_seq.len() - 31..].to_vec();
+        t_seq.extend(dna(0xD005, 69));
+        assert_eq!(t_seq.len(), 100);
+        assert!(!contains(&s_seq, &t_seq[31..]));
+        assert!(!contains(&r_seq, &t_seq[31..]));
+        assert!(!contains(&x_seq, &t_seq[31..]));
+        let t_id = add_node(&mut graph, &t_seq);
+        add_edge(&mut graph, r_id, t_id, 31);
+        assert_valid_edge(&graph, r_id, t_id, 31);
+        (
+            Some(t_id),
+            Some(splice(&[&s_seq, &r_seq, &t_seq], &[31, 31])),
+        )
+    } else {
+        (None, None)
+    };
+
+    T6SideBranchCase {
+        graph,
+        s_id,
+        repeat_ids: vec![r_id],
+        x_id,
+        t_id,
+        withheld_composite: splice(&[&s_seq, &r_seq], &[31]),
+        flank_composite,
+        x_unique: stored_unique,
+        node_count: if with_flank { 4 } else { 3 },
+    }
+}
+
+fn case_a_incoming_branch_survives() {
+    let mut negative = build_t6_case_a(false);
+    let mut positive = build_t6_case_a(true);
+    let mut flanked_negative = build_t6_case_a(true);
+    t6_assert_withheld(&mut negative, &PairLinkMatrix::new());
+
+    let mut matrix = PairLinkMatrix::new();
+    add_pairs(
+        &mut matrix,
+        positive.s_id,
+        positive.t(),
+        5,
+        243,
+        100,
+        0x6A00,
     );
-    let (spliced_ok, x_alive, in_graph, in_raw) =
-        side_branch_survives(&graph, x_id.id(), &stored_unique, &spliced);
-    assert!(
-        spliced_ok && x_alive && in_graph && in_raw,
-        "T6 case D: reverse-orientation X must survive. spliced={spliced_ok}, X={x_alive}, \
-         graph={in_graph}, raw={in_raw}, active=[{}]",
-        active_summary(&graph)
+    t6_assert_committed(&mut positive, &matrix, 2);
+
+    t6_assert_withheld(&mut flanked_negative, &PairLinkMatrix::new());
+}
+
+fn case_b_intermediate_branch_survives() {
+    let mut negative = build_t6_case_b(false);
+    let mut positive = build_t6_case_b(true);
+    let mut flanked_negative = build_t6_case_b(true);
+    t6_assert_withheld(&mut negative, &PairLinkMatrix::new());
+
+    let mut matrix = PairLinkMatrix::new();
+    add_pairs(
+        &mut matrix,
+        positive.s_id,
+        positive.t(),
+        5,
+        243,
+        100,
+        0x6B00,
     );
+    t6_assert_committed(&mut positive, &matrix, 3);
+
+    t6_assert_withheld(&mut flanked_negative, &PairLinkMatrix::new());
+}
+
+fn case_c_multi_connection_survives() {
+    let mut negative = build_t6_case_c(false);
+    let mut positive = build_t6_case_c(true);
+    let mut flanked_negative = build_t6_case_c(true);
+    t6_assert_withheld(&mut negative, &PairLinkMatrix::new());
+
+    let mut matrix = PairLinkMatrix::new();
+    add_pairs(
+        &mut matrix,
+        positive.s_id,
+        positive.t(),
+        5,
+        243,
+        100,
+        0x6C00,
+    );
+    t6_assert_committed(&mut positive, &matrix, 3);
+
+    t6_assert_withheld(&mut flanked_negative, &PairLinkMatrix::new());
+}
+
+fn case_d_reverse_branch_survives() {
+    let mut negative = build_t6_case_d(false);
+    let mut positive = build_t6_case_d(true);
+    let mut flanked_negative = build_t6_case_d(true);
+    t6_assert_withheld(&mut negative, &PairLinkMatrix::new());
+
+    let mut matrix = PairLinkMatrix::new();
+    add_pairs(
+        &mut matrix,
+        positive.s_id,
+        positive.t(),
+        5,
+        243,
+        100,
+        0x6D00,
+    );
+    t6_assert_committed(&mut positive, &matrix, 2);
+
+    t6_assert_withheld(&mut flanked_negative, &PairLinkMatrix::new());
 }
 
 fn case_e_cap_preserves_both_frontiers() {
@@ -1730,22 +2089,28 @@ fn test_t12_consumed_chain_respects_separation_budget() {
     ]);
 
     let s1 = span_node(&[], 0xC2_0101, 900, &j_a);
-    let a = span_node(&j_a, 0xC2_0102, 120, &j_ab);
-    let b = span_node(&j_ab, 0xC2_0103, 120, &j_bc);
-    let c = span_node(&j_bc, 0xC2_0104, 120, &j_cf);
+    let a = span_node(&j_a, 0xC2_0102, 80, &j_ab);
+    let b = span_node(&j_ab, 0xC2_0103, 80, &j_bc);
+    let c = span_node(&j_bc, 0xC2_0104, 90, &j_cf);
     let far = span_node(&j_cf, 0xC2_0105, 120, &[]);
     let s2 = span_node(&[], 0xC2_0106, 700, &j_sq);
-    let q = span_node(&j_sq, 0xC2_0107, 100, &j_a);
+    let q = span_node(&j_sq, 0xC2_0107, 210, &j_a);
     let decoy = span_node(&j_a, 0xC2_0108, 300, &[]);
     assert!([a.len(), b.len(), c.len(), far.len(), q.len(), decoy.len()]
         .iter()
         .all(|len| *len < 500));
 
     let sep_a = q.len() as i64 - OV as i64 - OV as i64;
-    let sep_b = assert_budget_transition(sep_a, a.len() as i64, OV as i64, 127);
-    let sep_c = assert_budget_transition(sep_b, b.len() as i64, OV as i64, 216);
+    let sep_b = assert_budget_transition(sep_a, a.len() as i64, OV as i64, 197);
+    let sep_c = assert_budget_transition(sep_b, b.len() as i64, OV as i64, 246);
     let sep_far = assert_budget_transition(sep_c, c.len() as i64, OV as i64, 305);
-    assert_eq!(sep_a, 38);
+    assert_eq!(sep_a, 148);
+    // First seed separation from S1 to Far: (80 - 31) * 2 + (90 - 31) - 31.
+    let sep_s1_far = sep_a - (q.len() as i64 - 2 * OV as i64) - OV as i64
+        + (a.len() as i64 - OV as i64)
+        + (b.len() as i64 - OV as i64)
+        + (c.len() as i64 - OV as i64);
+    assert_eq!(sep_s1_far, 126);
     assert!(sep_c <= MAX_SEP && sep_far > MAX_SEP);
 
     let s1_id = add_node(&mut graph, &s1);
@@ -1772,9 +2137,13 @@ fn test_t12_consumed_chain_respects_separation_budget() {
     assert_eq!(graph.nodes[a_id.id() as usize].edges_fwd.len(), 1);
 
     let mut matrix = PairLinkMatrix::new();
-    // 100 + 38 + 112 = 250, on the insert ceiling.
-    assert!(112 <= decoy.len());
-    add_pairs(&mut matrix, s2_id, d_id, 8, 100, 112, 12_000);
+    // AUTH-008.6-SCOPE setup bridge: 5 qualifying `S1 -> Far` rows at
+    // (62, 62) span 62 + 126 + 62 = 250, on the insert ceiling, so the
+    // consumed chain stays evidence-supported.
+    add_pairs(&mut matrix, s1_id, far_id, 5, 62, 62, 11_900);
+    // 51 + 148 + 51 = 250, on the insert ceiling.
+    assert!(51 <= decoy.len());
+    add_pairs(&mut matrix, s2_id, d_id, 8, 51, 51, 12_000);
     add_pairs(&mut matrix, s2_id, far_id, 20, 40, 40, 12_100);
     let dist = InsertSizeDist {
         median: 250.0,
@@ -1782,6 +2151,7 @@ fn test_t12_consumed_chain_respects_separation_budget() {
         min_insert: 50,
         max_insert: MAX_SEP as usize,
     };
+    assert_score(&matrix, &dist, s1_id, far_id, sep_s1_far, 5);
     assert_score(&matrix, &dist, s2_id, d_id, sep_a, 8);
     let (far_count, _) = score_candidate_path(&matrix, &dist, s2_id, far_id, sep_far);
     assert_eq!(
@@ -1834,6 +2204,8 @@ fn test_t13_shared_prefix_downstream_shadow_blocks_fork() {
 
     let s1 = span_node(&[], 0xD3_0101, 900, &j_r);
     let r = span_node(&j_r, 0xD3_0102, 169, &[]);
+    let r_tail = r[r.len() - OV..].to_vec();
+    let t = span_node(&r_tail, 0xD3_0108, 100, &[]);
     let s2 = span_node(&[], 0xD3_0103, 700, &j_sq);
     let q = span_node(&j_sq, 0xD3_0104, 100, &j_qx);
     let x = span_node(&j_qx, 0xD3_0105, 100, &j_r);
@@ -1841,9 +2213,14 @@ fn test_t13_shared_prefix_downstream_shadow_blocks_fork() {
     let y = span_node(&j_qx, 0xD3_0107, 300, &[]);
     assert_eq!((x.len(), r.len(), d.len(), y.len()), (100, 169, 300, 300));
     assert!(100 <= r.len() && 193 <= d.len() && 212 <= y.len());
+    assert!(!contains(&s1, &t[OV..]));
+    assert!(!contains(&r, &t[OV..]));
+    assert!(!contains(&d, &t[OV..]));
+    assert!(!contains(&y, &t[OV..]));
 
     let s1_id = add_node(&mut graph, &s1);
     let r_id = add_node(&mut graph, &r);
+    let t_id = add_node(&mut graph, &t);
     let s2_id = add_node(&mut graph, &s2);
     let q_id = add_node(&mut graph, &q);
     let x_id = add_node(&mut graph, &x);
@@ -1851,6 +2228,7 @@ fn test_t13_shared_prefix_downstream_shadow_blocks_fork() {
     let y_id = add_node(&mut graph, &y);
     for (from, to) in [
         (s1_id, r_id),
+        (r_id, t_id),
         (s2_id, q_id),
         (q_id, x_id),
         (q_id, y_id),
@@ -1868,6 +2246,10 @@ fn test_t13_shared_prefix_downstream_shadow_blocks_fork() {
     assert_eq!((sep_x, sep_down), (38, 107));
     let dist = default_dist();
     let mut matrix = PairLinkMatrix::new();
+    // AUTH-008.6-SCOPE setup bridge: a separate 100 bp flank T beyond the
+    // converged short terminal R plus 5 qualifying `S1 -> T` rows
+    // (span 243 + 107 + 100 = 450). Downstream spans are unchanged.
+    add_pairs(&mut matrix, s1_id, t_id, 5, 243, 100, 13_000);
     // Downstream span: 243 + 107 + 100 = 450. Y: 200 + 38 + 212 = 450.
     add_pairs(&mut matrix, s2_id, d_id, 20, 243, 100, 13_100);
     add_pairs(&mut matrix, s2_id, r_id, 20, 243, 100, 13_200);
@@ -1881,7 +2263,7 @@ fn test_t13_shared_prefix_downstream_shadow_blocks_fork() {
         "diverging shadow R must be strong enough to block D"
     );
 
-    let s1_contig = splice(&[&s1, &r], &[OV]);
+    let s1_contig = splice(&[&s1, &r, &t], &[OV, OV]);
     let through_d = splice(&[&s2, &q, &x, &d], &[OV, OV, OV]);
     let through_y = splice(&[&s2, &q, &y], &[OV, OV]);
     assert!(!contains(&through_y, &d[OV..]));
@@ -2070,26 +2452,42 @@ fn test_t15_reentry_cleanup_must_not_delete_protected_side_branch() {
     s_seq.extend_from_slice(&junction);
     let mut r_seq = junction.clone();
     r_seq.extend(dna(0xA003, 138));
+    let mut t_seq = r_seq[r_seq.len() - OV..].to_vec();
+    t_seq.extend(dna(0xA005, 69));
     let unique = dna(0xA004, 69);
     let mut x_seq = unique.clone();
     x_seq.extend_from_slice(&junction);
-    assert_eq!((s_seq.len(), r_seq.len(), x_seq.len()), (700, 169, 100));
+    assert_eq!(
+        (s_seq.len(), r_seq.len(), t_seq.len(), x_seq.len()),
+        (700, 169, 100, 100)
+    );
     assert_not_homopolymer(&x_seq);
     assert!(!contains(&s_seq, &unique) && !contains(&r_seq, &unique));
+    assert!(!contains(&s_seq, &t_seq[OV..]));
+    assert!(!contains(&r_seq, &t_seq[OV..]));
+    assert!(!contains(&x_seq, &t_seq[OV..]));
 
     let s_dir = add_node(&mut graph, &s_seq);
     let r_dir = add_node(&mut graph, &r_seq);
+    let t_dir = add_node(&mut graph, &t_seq);
     let x_dir = add_node(&mut graph, &x_seq);
     let s_id = s_dir.id();
     let r_id = r_dir.id();
+    let t_id = t_dir.id();
     let x_id = x_dir.id();
     add_edge(&mut graph, s_dir, r_dir, 31);
+    add_edge(&mut graph, r_dir, t_dir, 31);
     add_edge(&mut graph, x_dir, r_dir, 31);
     assert_valid_edge(&graph, s_dir, r_dir, 31);
+    assert_valid_edge(&graph, r_dir, t_dir, 31);
     assert_valid_edge(&graph, x_dir, r_dir, 31);
-    let spliced = splice(&[&s_seq, &r_seq], &[31]);
+    let spliced = splice(&[&s_seq, &r_seq, &t_seq], &[31, 31]);
 
-    let matrix = PairLinkMatrix::new();
+    // AUTH-008.6-SCOPE setup bridge: a separate 100 bp flank T beyond the
+    // converged short terminal R plus 5 qualifying `S -> T` rows
+    // (span 243 + 107 + 100 = 450) keeps the pass-1 splice supported.
+    let mut matrix = PairLinkMatrix::new();
+    add_pairs(&mut matrix, s_dir, t_dir, 5, 243, 100, 0xA500);
     let dist = InsertSizeDist::default();
     let res1 = resolve_repeats_exspander_with_stats(&mut graph, &matrix, &dist, params());
     assert!(res1.is_ok(), "pass 1 must succeed");
@@ -2098,8 +2496,9 @@ fn test_t15_reentry_cleanup_must_not_delete_protected_side_branch() {
     assert!(
         has_active_seq(&graph, &spliced)
             && graph.nodes[s_id as usize].is_deleted
-            && graph.nodes[r_id as usize].is_deleted,
-        "fixture: pass 1 must commit S→R before the re-entry cleanup check, active=[{}]",
+            && graph.nodes[r_id as usize].is_deleted
+            && graph.nodes[t_id as usize].is_deleted,
+        "fixture: pass 1 must commit S→R→T before the re-entry cleanup check, active=[{}]",
         active_summary(&graph)
     );
     assert!(!graph.nodes[x_id as usize].is_deleted);
