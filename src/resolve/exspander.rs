@@ -3309,6 +3309,12 @@ fn execute_repeat_resolution(
     // O(V + E), read-only over the graph, executed once per resolution.
     let mut prov = ProvenanceTable::analyze(graph, dist.max_insert);
 
+    // AUTH-G5: snapshot pre-resolution connectivity. Post-pass cleanup may
+    // only delete short nodes that lost live incident edges *during*
+    // resolution; short nodes that entered resolution edge-less (native
+    // isolates) must survive untouched.
+    let had_edge_before = collect_connected_node_ids(graph);
+
     // 1. Identify long unique seed unitigs (length >= 500 bp, non-deleted, non-circular)
     let mut seeds: Vec<u32> = (0..n)
         .filter(|&id| {
@@ -3599,13 +3605,31 @@ fn execute_repeat_resolution(
         }
     }
 
-    // Post-exSPAnder Cleanup Phase:
+    // Post-exSPAnder Cleanup Phase (AUTH-G5: provenance-aware orphan cleanup):
     // Defined behavioral contracts:
     // Contract 1: Candidate paths rejected during exploration or validation make ZERO modifications to graph topology.
     // Contract 2: Short unitigs (< 500 bp) involved in rejected candidate paths are protected via `cleanup_protected_nodes`
     //             and MUST NOT be deleted by cleanup, preserving graph connectivity for downstream stages.
-    // Contract 3: Unrelated short unitigs (< 500 bp, non-circular, not protected by `cleanup_protected_nodes` and never incorporated
-    //             into any contig) are safely cleaned up to eliminate orphan sequencing artifacts.
+    // Contract 3: Only short unitigs (< 500 bp, non-circular, not protected, still active) that held at least one live
+    //             incident edge before resolution (`had_edge_before`) and lost all of them during resolution are deleted
+    //             as newly orphaned sequencing residuals; short unitigs that entered resolution edge-less (native
+    //             isolates) survive untouched.
+    cleanup_orphaned_short_nodes(graph, &had_edge_before, &cleanup_protected_nodes);
+
+    // Post-pass composite terminal frontier restoration (`M1D-05` / `FB-AUD-008.3`):
+    // executed strictly after both the seed loop and orphan cleanup so in-pass
+    // Stage-5 path selection and node survival are untouched.
+    restore_composite_terminal_frontiers(graph, &pending_terminal_frontiers, &composite_entry_map);
+
+    stats
+}
+
+/// Collects the ids of all nodes that currently hold at least one live edge.
+///
+/// AUTH-G5 provenance helper: a node is "connected" when it is active and has
+/// an edge (on either strand) whose target also exists and is active. Both
+/// endpoints of every live edge are recorded.
+pub fn collect_connected_node_ids(graph: &CdbgGraph) -> HashSet<u32> {
     let mut connected = HashSet::new();
     for node in graph.nodes.iter().filter(|node| !node.is_deleted) {
         for edge in node.edges_fwd.iter().chain(&node.edges_rev) {
@@ -3619,22 +3643,37 @@ fn execute_repeat_resolution(
             }
         }
     }
+    connected
+}
+
+/// Deletes short unitigs newly orphaned by repeat resolution (AUTH-G5).
+///
+/// A node is deleted iff it is still active, held at least one live incident
+/// edge before resolution (`had_edge_before`), holds no live incident edge
+/// now, is not protected by `cleanup_protected_nodes`, is not circular, and
+/// is shorter than 500 bp. Short nodes that entered resolution edge-less are
+/// native isolates rather than resolution residuals and are preserved.
+/// Returns the number of nodes newly marked deleted.
+pub fn cleanup_orphaned_short_nodes(
+    graph: &mut CdbgGraph,
+    had_edge_before: &HashSet<u32>,
+    cleanup_protected_nodes: &HashSet<u32>,
+) -> usize {
+    let connected = collect_connected_node_ids(graph);
+    let mut deleted = 0usize;
     for node in graph.nodes.iter_mut() {
-        if !node.is_circular
-            && node.seq_len < 500
-            && !cleanup_protected_nodes.contains(&node.id)
+        if !node.is_deleted
+            && had_edge_before.contains(&node.id)
             && !connected.contains(&node.id)
+            && !cleanup_protected_nodes.contains(&node.id)
+            && !node.is_circular
+            && node.seq_len < 500
         {
             node.is_deleted = true;
+            deleted += 1;
         }
     }
-
-    // Post-pass composite terminal frontier restoration (`M1D-05` / `FB-AUD-008.3`):
-    // executed strictly after both the seed loop and orphan cleanup so in-pass
-    // Stage-5 path selection and node survival are untouched.
-    restore_composite_terminal_frontiers(graph, &pending_terminal_frontiers, &composite_entry_map);
-
-    stats
+    deleted
 }
 
 /// Resolves repeats in `graph` using paired-end link constraints from `PairLinkMatrix`.
