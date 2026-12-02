@@ -193,12 +193,16 @@ fn rescue_circular_replicons(prev_graph: &CdbgGraph, new_graph: &mut CdbgGraph, 
 ///
 /// - Any `k2` requires at least one read of length `>= k2 + 1` (the minimum
 ///   length needed to witness a `(k2 + 1)`-mer transition; so `k2 = 127`
-///   always skips libraries whose max read length is `<= 127 bp`).
-/// - For `k2 >= 127`, upgrades must not rely solely on short unmerged PE reads
-///   (e.g. 150 bp PE reads with no merged reads, where only `23/150 ≈ 15.3%`
-///   of read bases witness `(k2 + 1)`-mer transitions, `< 25%`, independent of
-///   `prev_graph.k`), while permitting long unmerged libraries (e.g. 251 bp PE
-///   reads) and libraries with merged reads `>= k2 + 1` (`>= 5%` of reads).
+///   always skips libraries whose max read length is `<= 127 bp`, e.g. PE100).
+/// - For `k2 >= 127`, when merged reads `>= k2 + 1` make up `< 5%` of reads
+///   (including none), at least `12.5%` of read bases must witness
+///   `(k2 + 1)`-mer transitions (`long_transitions * 8 >= total_bases`,
+///   independent of `prev_graph.k`). This permits unmerged PE150 libraries
+///   (`23/150 ≈ 15.3% >= 12.5%`) and long unmerged libraries (e.g. 251 bp PE
+///   reads), while still blocking uniform 130 bp reads (`3/130 ≈ 2.3% <
+///   12.5%`) and sparse `>= k2 + 1` bp tails (fewer than `5%` merged reads
+///   and `< 12.5%` transition bases). Libraries whose merged reads `>= k2 + 1`
+///   make up `>= 5%` of reads are permitted without a transition-base check.
 fn check_multik_read_length_guard(bank: &ReadBank, k2: usize) -> Option<&'static str> {
     let min_k2_len = k2 + 1;
 
@@ -235,14 +239,18 @@ fn check_multik_read_length_guard(bank: &ReadBank, k2: usize) -> Option<&'static
         return Some("INSUFFICIENT_READ_LENGTH");
     }
 
+    // M1RV-01 (CS-SE01): `k=127` requires `>= 12.5%` of read bases to witness
+    // `(k2 + 1)`-mer transitions (`long_transitions * 8 >= total_bases`),
+    // permitting unmerged PE150 (`23/150 ≈ 15.3%`) while still blocking
+    // uniform 130 bp reads (`3/130 ≈ 2.3%`) and sparse `>= k2 + 1` bp tails.
     if k2 >= 127 {
         if merged_ge_kp1 == 0 {
-            if total_bases == 0 || long_transitions.saturating_mul(4) < total_bases {
+            if total_bases == 0 || long_transitions.saturating_mul(8) < total_bases {
                 return Some("INSUFFICIENT_LONG_READS_FOR_K127");
             }
         } else if total_reads > 0
             && merged_ge_kp1.saturating_mul(20) < total_reads
-            && long_transitions.saturating_mul(4) < total_bases
+            && long_transitions.saturating_mul(8) < total_bases
         {
             return Some("INSUFFICIENT_LONG_READS_FOR_K127");
         }
@@ -2131,11 +2139,15 @@ mod tests {
 
     #[test]
     fn test_m1d02_k127_schedule_guard_skips_short_and_unmerged_reads() {
-        // M1D-02 (FB-AUD-009.1): `k=127` upgrade must skip when max read length
-        // is `<= 127 bp` (cannot witness a 128-bp transition) or when there are
-        // no merged reads and unmerged PE reads are short (e.g. 150 bp PE, even
-        // when upgrading from `prev_graph.k = 63`), while allowing 251 bp PE
-        // libraries and libraries with merged reads `>= 128 bp`.
+        // M1D-02 (FB-AUD-009.1 / M1RV-01 CS-SE01): `k=127` upgrade must skip
+        // when max read length is `<= 127 bp` (cannot witness a 128-bp
+        // transition) or when fewer than `12.5%` of read bases witness
+        // `(k2 + 1)`-mer transitions: uniform 130 bp PE reads (`3/130 ≈ 2.3%`)
+        // and sparse `>= 128 bp` tails (`< 5%` merged and `< 12.5%`
+        // transition bases) skip, while unmerged PE150 reads
+        // (`23/150 ≈ 15.3% >= 12.5%`, even with `< 5%` merged reads), 251 bp
+        // PE libraries, and libraries with `>= 5%` merged reads `>= 128 bp`
+        // are allowed.
         let alphabet = [b'A', b'C', b'G', b'T'];
         let gen = |mut state: u64, len: usize| -> Vec<u8> {
             (0..len)
@@ -2191,31 +2203,32 @@ mod tests {
         assert!(!res_127.executed);
         assert_eq!(res_127.early_stop_reason, Some("INSUFFICIENT_READ_LENGTH"));
 
-        // (c) 150 bp PE reads with ZERO merged reads from k1=63: must skip k=127.
+        // (c) 150 bp PE reads with ZERO merged reads from k1=63: permitted for
+        //     k=127 (23/150 ≈ 15.3% >= 12.5% transition bases, merged == 0
+        //     branch).
         let mut bank_150_unmerged = ReadBank::new();
         let r150 = gen(0x1270_1500, 150);
         for _ in 0..40 {
             bank_150_unmerged.pe_forward.push_seq(&r150);
             bank_150_unmerged.pe_reverse.push_seq(&r150);
         }
+        assert_eq!(
+            check_multik_read_length_guard(&bank_150_unmerged, 127),
+            None
+        );
         let mut g_150 = make_branching_k63();
         let res_150 =
             upgrade_multik_ext::<[u64; 4]>(&mut g_150, &bank_150_unmerged, 127, Some(50_000), None);
-        assert!(!res_150.executed);
-        assert_eq!(
-            res_150.early_stop_reason,
-            Some("INSUFFICIENT_LONG_READS_FOR_K127")
-        );
-        assert_eq!(g_150.k, 63);
+        assert!(res_150.executed);
+        assert_eq!(res_150.early_stop_reason, None);
+        assert_eq!(g_150.k, 127);
 
         let mut g_150_leg = make_branching_k63();
         let res_150_leg =
             upgrade_multik_legacy::<[u64; 4]>(&mut g_150_leg, &bank_150_unmerged, 127, None);
-        assert!(!res_150_leg.executed);
-        assert_eq!(
-            res_150_leg.early_stop_reason,
-            Some("INSUFFICIENT_LONG_READS_FOR_K127")
-        );
+        assert!(res_150_leg.executed);
+        assert_eq!(res_150_leg.early_stop_reason, None);
+        assert_eq!(g_150_leg.k, 127);
 
         // (d) 251 bp unmerged PE reads (e.g. CS-PA01): allowed for k=127.
         let mut bank_251 = ReadBank::new();
@@ -2233,6 +2246,98 @@ mod tests {
             bank_merged.merged_reads.push_seq(&r220);
         }
         assert_eq!(check_multik_read_length_guard(&bank_merged, 127), None);
+
+        // (f) 150 bp PE reads + < 5% merged reads (1 merged 220 bp read of 81
+        //     total ≈ 1.2%): still permitted for k=127; PE150 transition bases
+        //     (23/150 ≈ 15.3% >= 12.5%) carry the < 5% merged branch alone.
+        let mut bank_150_lt5_merged = ReadBank::new();
+        for _ in 0..40 {
+            bank_150_lt5_merged.pe_forward.push_seq(&r150);
+            bank_150_lt5_merged.pe_reverse.push_seq(&r150);
+        }
+        bank_150_lt5_merged.merged_reads.push_seq(&r220);
+        assert_eq!(
+            check_multik_read_length_guard(&bank_150_lt5_merged, 127),
+            None
+        );
+        let mut g_150_lt5 = make_branching_k63();
+        let res_150_lt5 = upgrade_multik_ext::<[u64; 4]>(
+            &mut g_150_lt5,
+            &bank_150_lt5_merged,
+            127,
+            Some(50_000),
+            None,
+        );
+        assert!(res_150_lt5.executed);
+        assert_eq!(res_150_lt5.early_stop_reason, None);
+        assert_eq!(g_150_lt5.k, 127);
+
+        // (g) Uniform 130 bp unmerged PE reads (3/130 ≈ 2.3% < 12.5%
+        //     transition bases, merged == 0 branch): must skip with
+        //     INSUFFICIENT_LONG_READS_FOR_K127.
+        let mut bank_130 = ReadBank::new();
+        let r130 = gen(0x1270_1300, 130);
+        for _ in 0..40 {
+            bank_130.pe_forward.push_seq(&r130);
+            bank_130.pe_reverse.push_seq(&r130);
+        }
+        assert_eq!(
+            check_multik_read_length_guard(&bank_130, 127),
+            Some("INSUFFICIENT_LONG_READS_FOR_K127")
+        );
+        let mut g_130 = make_branching_k63();
+        let res_130 =
+            upgrade_multik_ext::<[u64; 4]>(&mut g_130, &bank_130, 127, Some(50_000), None);
+        assert!(!res_130.executed);
+        assert_eq!(
+            res_130.early_stop_reason,
+            Some("INSUFFICIENT_LONG_READS_FOR_K127")
+        );
+        assert_eq!(g_130.k, 63);
+
+        let mut g_130_leg = make_branching_k63();
+        let res_130_leg = upgrade_multik_legacy::<[u64; 4]>(&mut g_130_leg, &bank_130, 127, None);
+        assert!(!res_130_leg.executed);
+        assert_eq!(
+            res_130_leg.early_stop_reason,
+            Some("INSUFFICIENT_LONG_READS_FOR_K127")
+        );
+
+        // (h) Sparse 5% 150 bp tail inside a 100 bp PE library with < 5%
+        //     merged reads (739/41660 ≈ 1.8% < 12.5% transition bases, < 5%
+        //     merged branch): must skip with INSUFFICIENT_LONG_READS_FOR_K127.
+        let mut bank_sparse_tail = ReadBank::new();
+        let r100_tail = gen(0x1270_3100, 100);
+        let r150_tail = gen(0x1270_3101, 150);
+        for _ in 0..190 {
+            bank_sparse_tail.pe_forward.push_seq(&r100_tail);
+            bank_sparse_tail.pe_reverse.push_seq(&r100_tail);
+        }
+        for _ in 0..10 {
+            bank_sparse_tail.pe_forward.push_seq(&r150_tail);
+            bank_sparse_tail.pe_reverse.push_seq(&r150_tail);
+        }
+        for _ in 0..3 {
+            bank_sparse_tail.merged_reads.push_seq(&r220);
+        }
+        assert_eq!(
+            check_multik_read_length_guard(&bank_sparse_tail, 127),
+            Some("INSUFFICIENT_LONG_READS_FOR_K127")
+        );
+        let mut g_sparse = make_branching_k63();
+        let res_sparse = upgrade_multik_ext::<[u64; 4]>(
+            &mut g_sparse,
+            &bank_sparse_tail,
+            127,
+            Some(50_000),
+            None,
+        );
+        assert!(!res_sparse.executed);
+        assert_eq!(
+            res_sparse.early_stop_reason,
+            Some("INSUFFICIENT_LONG_READS_FOR_K127")
+        );
+        assert_eq!(g_sparse.k, 63);
     }
 
     #[test]
