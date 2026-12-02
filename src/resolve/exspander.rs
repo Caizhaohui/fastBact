@@ -55,6 +55,21 @@ pub struct JunctionStats {
     pub withheld_no_attributable_anchor: usize,
     /// Breakdown: contaminated branch with no admissible pairs under PAG
     pub withheld_pag_empty: usize,
+    /// FB-AUD-008.6 terminal attribution withholds (D1 `CS-SA01 contig_77`):
+    /// an anchored Case A walk reached a genuine convergence — a post-anchor
+    /// step or the terminal target itself with non-Single external context,
+    /// carrying a reciprocally valid competing incoming edge from outside
+    /// the walk — and could not complete the crossing into its long
+    /// (>= 500 bp) terminal suffix with `min_support` distinct in-window
+    /// pair IDs from the eligible directed anchor to the flank beyond the
+    /// shared tract (the destination-coordinate check rejects mates landing
+    /// wholly inside the shared portion of a compacted
+    /// convergence-terminal). The gate fires even when rival matrix rows are
+    /// absent. The walk is rolled back to its attributable prefix and the
+    /// withheld nodes are protected from cleanup. Counted as its own
+    /// category (not under `withheld_no_unique_anchor`) so existing gate
+    /// counter assertions stay bit-identical.
+    pub withheld_terminal_bridge: usize,
 }
 
 // ==========================================================================
@@ -1564,6 +1579,16 @@ fn shadow_blocks_decision(best: &CandidatePath, shadows: &[CandidatePath], thres
 /// `pooled_suffix_exit` already in exit coordinates as `u1_len - boundary`)
 /// are inadmissible as attributable evidence and are dropped before kernel
 /// weighting.
+///
+/// `flank_shared_len` (FB-AUD-008.6 amendment 2, destination-coordinate
+/// check): the length of the shared-tract portion measured from `node`'s
+/// 5' entry. A row whose mate's 3' end (`dist_u2_entry`) lies at or before
+/// that boundary observes only the shared prefix of the node, not the
+/// distinguishing flank beyond the shared tract, and counts zero: for a
+/// compacted convergence-terminal (the convergence locus and the flank
+/// fused into one node) the whole node is the shared tract, so no row can
+/// confirm the crossing. Zero disables the check (fork-route scoring and
+/// flanks that lie beyond a separate shared tract).
 fn in_window_pair_weights(
     matrix: &PairLinkMatrix,
     dist: &InsertSizeDist,
@@ -1573,6 +1598,7 @@ fn in_window_pair_weights(
     pooled_suffix_exit: Option<u32>,
     anchor_len: u32,
     entry_shadow_reach: u32,
+    flank_shared_len: u32,
 ) -> SmallVec<[(u32, f64); 8]> {
     let mut out: SmallVec<[(u32, f64); 8]> = SmallVec::new();
     let Some(evidences) = matrix.get_evidence(evidence_anchor, node) else {
@@ -1585,6 +1611,9 @@ fn in_window_pair_weights(
             if (ev.dist_u1_exit as u64) <= suffix_exit as u64 {
                 continue;
             }
+        }
+        if flank_shared_len > 0 && (ev.dist_u2_entry as u64) <= flank_shared_len as u64 {
+            continue;
         }
         if entry_shadow_reach > 0 {
             // Coordinate-faithful start p = anchor_len - dist_u1_exit (Sol R2-F1).
@@ -1611,6 +1640,100 @@ fn in_window_pair_weights(
         }
     }
     out
+}
+
+/// FB-AUD-008.6 terminal bridge support (D1 `CS-SA01 contig_77`): counts the
+/// distinct in-window pair IDs keyed from the walk's eligible directed
+/// anchor to the terminal flank at `path_separation` (the overlap-adjusted
+/// distance from the anchor's 3' end to the flank's 5' entry). Applies the
+/// same provenance filters as [`candidate_pair_weights`] — the Astra ruling
+/// (only Single-context anchors may decide, Sol R1-F3), the composite
+/// provenance boundary (MR-2), and entry-shadow reach (Sol R1-F2/R2-F1) —
+/// plus the inclusive insert window over the overlap-adjusted span and the
+/// destination-coordinate check over `shared_tract_len` (amendment 2): the
+/// mate's 3' end must lie strictly beyond the shared-tract portion of the
+/// flank node, so rows landing wholly inside the shared prefix of a
+/// compacted convergence-terminal confirm only the shared tract and count
+/// zero.
+/// Evidence keyed at another incoming locus, at the pooled repeat, or
+/// outside the window counts zero by construction: only rows keyed at this
+/// exact `(anchor, flank)` directed pair are visible to the count.
+fn terminal_bridge_support(
+    matrix: &PairLinkMatrix,
+    graph: &CdbgGraph,
+    prov: &ProvenanceTable,
+    dist: &InsertSizeDist,
+    anchor: DirUnitigId,
+    flank: DirUnitigId,
+    path_separation: i64,
+    shared_tract_len: u32,
+) -> usize {
+    let m = prov.meta(anchor.id());
+    // Astra Ruling: Reject Unknown (0) and Shared (>=2) in deciding-source paths.
+    // Only Single (1) may decide.
+    if m.external_context_count(anchor.is_rc()) != 1 {
+        return 0;
+    }
+    let anchor_len = graph.nodes[anchor.id() as usize].seq_len;
+    let pooled_suffix_exit = m.provenance_boundary.map(|b| anchor_len.saturating_sub(b));
+    let reach = m.entry_shadow_reach(anchor.is_rc());
+    in_window_pair_weights(
+        matrix,
+        dist,
+        anchor,
+        flank,
+        path_separation,
+        pooled_suffix_exit,
+        anchor_len,
+        reach,
+        shared_tract_len,
+    )
+    .len()
+}
+
+/// FB-AUD-008.6 amendment 1: a convergence locus (a post-anchor walk step,
+/// or the terminal target itself, whose external context in the walk
+/// orientation is not Single) is a *genuine* convergence only when it
+/// carries a competing incoming edge from a source outside the walk that is
+/// reciprocally valid: the forward record on the source and the reciprocal
+/// record on the locus both resolve — sequence-verified, support-compared —
+/// to the same overlap and support, exactly the reciprocal contract
+/// `validate_and_splice_path` enforces on every committed join.
+///
+/// This replaces the earlier rival-matrix-row requirement: a rival lineage
+/// is live by its graph edge, not by its evidence rows (weak anchor-only
+/// bridges must still be withheld, Codex AMEND_REQUIRED). A malformed
+/// non-reciprocal edge — e.g. C0-02R cleanup gate g2's competing incoming
+/// edge with inconsistent reciprocal support (10 vs 11) — is not a live
+/// rival lineage and cannot make the convergence genuine; a locus whose
+/// extra contexts collapse into one established lineage (same-lineage
+/// reconvergence, 008.5 primary witness) is never a locus at all because
+/// `external_context_count` stays Single.
+fn has_reciprocally_valid_rival(
+    graph: &CdbgGraph,
+    locus: DirUnitigId,
+    walk_ids: &[u32],
+    target_id: u32,
+) -> bool {
+    let incoming = graph.nodes[locus.id() as usize].edges(locus.twin().is_rc());
+    for e in incoming {
+        let source = e.target.twin();
+        if walk_ids.contains(&source.id()) || source.id() == target_id {
+            continue;
+        }
+        match (
+            resolve_edge_between(graph, source, locus),
+            resolve_edge_between(graph, locus.twin(), source.twin()),
+        ) {
+            (EdgeResolveResult::Valid(fwd), EdgeResolveResult::Valid(rec))
+                if fwd.overlap_k == rec.overlap_k && fwd.support == rec.support =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Admissible pair weights over one candidate route: every node the route
@@ -1663,6 +1786,7 @@ fn candidate_pair_weights(
         pooled_suffix_exit,
         anc_len,
         reach,
+        0,
     ));
     for (&(node, _), &sep) in candidate.steps.iter().zip(candidate.step_seps.iter()) {
         absorb(in_window_pair_weights(
@@ -1674,6 +1798,7 @@ fn candidate_pair_weights(
             pooled_suffix_exit,
             anc_len,
             reach,
+            0,
         ));
     }
     acc
@@ -1812,6 +1937,11 @@ fn extend_one_direction(
     consumed_nodes: &HashSet<u32>,
 ) -> Vec<PathStep> {
     let mut ext: Vec<PathStep> = Vec::new();
+
+    // Undirected id of the walk's seed (the initial `curr_dir`): a 008.6
+    // rival lineage at a convergence locus must originate outside the walk,
+    // and the seed node in either orientation is part of the walk.
+    let start_id = curr_dir.id();
 
     // F23 horizon guard (narrowed Option A): track the walk's most recent long
     // (>= 500 bp) node and the overlap-adjusted distance from its 3' end. When
@@ -2253,7 +2383,160 @@ fn extend_one_direction(
                 curr_dir = target;
                 continue;
             } else {
-                // Dead end at target
+                // Dead end at target: enforce the same physical-ID and
+                // >= 500 bp unique-node guards as unbranched continuations
+                // (FB-AUD-008.5). The terminal arm previously appended the
+                // target unconditionally, so a shared long dead-end reached
+                // by both directions of one seed (or by an earlier seed's
+                // walk) duplicated a >= 500 bp physical ID and the whole
+                // candidate was rejected instead of committing its valid
+                // prefix; a self-reciprocal hairpin or a malformed
+                // non-reciprocal revisit likewise pushed a duplicate.
+                if target.id() == curr_dir.id() || ext.iter().any(|s| s.dir.id() == target.id()) {
+                    break;
+                }
+                if target_node.seq_len >= 500 && used_unique.contains(&target.id()) {
+                    break;
+                }
+                // FB-AUD-008.6 terminal attribution (D1 CS-SA01 contig_77),
+                // as amended by the Codex review:
+                // (1) The `target_node.seq_len >= 500` condition below is
+                //     008.6's own "long terminal suffix" definition (the D1
+                //     contract: "crossed a convergence ... into a long
+                //     (>= 500 bp) terminal suffix"), decoupled from 008.5's
+                //     unique-node reuse guard above — it is not 008.5's
+                //     cutoff reused. Short terminals keep the pre-existing
+                //     structural default: the frozen C0-02R
+                //     incoming-side-branch gates A-D commit short
+                //     convergence-terminals and gate F relies on
+                //     validate_and_splice_path to reject a
+                //     broken-reciprocal terminal, so this gate must not
+                //     preempt them.
+                // (2) Genuine convergence no longer requires rival rows in
+                //     the pair matrix. A convergence locus — a post-anchor
+                //     walk step, or the terminal target itself, whose
+                //     external context in the walk orientation is not
+                //     Single — is genuine when it carries a reciprocally
+                //     valid competing incoming edge from a source outside
+                //     the walk (`has_reciprocally_valid_rival`). A locus
+                //     whose extra contexts collapse into one established
+                //     lineage (same-lineage reconvergence, the 008.5
+                //     primary witness) never becomes a locus at all, and a
+                //     malformed non-reciprocal edge (C0-02R g2: reciprocal
+                //     support 10 vs 11) is not a live rival lineage.
+                // (3) At a genuine convergence the walk must always carry
+                //     >= min_support distinct in-window pair IDs keyed from
+                //     the eligible directed anchor to the terminal flank
+                //     beyond the shared tract — even when rival rows are
+                //     absent and even when the anchor-only support alone is
+                //     below the bar. Rows keyed at another incoming locus
+                //     or at the pooled repeat count zero, and only
+                //     in-window rows on the overlap-adjusted anchor-to-flank
+                //     span count (the same provenance filters as
+                //     `candidate_pair_weights`). The flank's shared-tract
+                //     portion is zero when the flank is a separate node
+                //     beyond the shared tract and the terminal carries no
+                //     rival of its own; when the terminal itself is a
+                //     genuine convergence — compaction fused the
+                //     convergence and the flank into one node, even when an
+                //     earlier intermediate convergence already fixed the
+                //     rollback point (task-119) — the whole node is the
+                //     shared tract, so a mate landing wholly inside it (the
+                //     destination-coordinate check) confirms only the
+                //     shared prefix and counts zero.
+                // If the bridge fails, stop before the first unsupported
+                // join — the entry into the shared tract — roll the walk
+                // back to its attributable prefix, and protect the
+                // withheld nodes from orphan cleanup.
+                if let Some(anchor) = unique_anchor {
+                    if target_node.seq_len >= 500 {
+                        let mut walk_ids: SmallVec<[u32; 8]> = SmallVec::new();
+                        walk_ids.push(start_id);
+                        for s in &ext {
+                            walk_ids.push(s.dir.id());
+                        }
+                        // First genuine convergence locus: an ext index, or
+                        // `ext.len()` when the locus is the compacted
+                        // target.
+                        let mut convergence: Option<usize> = None;
+                        for (i, s) in ext.iter().enumerate().skip(anchor_steps) {
+                            if prov.meta(s.dir.id()).external_context_count(s.dir.is_rc()) != 1
+                                && has_reciprocally_valid_rival(
+                                    graph,
+                                    s.dir,
+                                    &walk_ids,
+                                    target.id(),
+                                )
+                            {
+                                convergence = Some(i);
+                                break;
+                            }
+                        }
+                        // Task-119 (Codex gpt-6.2-sol review): the terminal's
+                        // own convergence is evaluated INDEPENDENTLY of the
+                        // rollback locus. An earlier genuine convergence
+                        // that already fixed the rollback point must not
+                        // hide a compacted convergence-terminal: when the
+                        // terminal itself carries a reciprocally valid rival
+                        // incoming edge, compaction fused that convergence
+                        // and the flank into one node.
+                        let terminal_converged = prov
+                            .meta(target.id())
+                            .external_context_count(target.is_rc())
+                            != 1
+                            && has_reciprocally_valid_rival(graph, target, &walk_ids, target.id());
+                        if convergence.is_none() && terminal_converged {
+                            convergence = Some(ext.len());
+                        }
+                        if let Some(locus) = convergence {
+                            // Everything from the convergence node to the
+                            // terminal flank is the shared tract; steps
+                            // before it stay attributable.
+                            let keep = locus;
+                            let flank_sep = anchor_gap - edge_to_target.overlap_k as i64;
+                            // Task-119: the flank's shared-tract portion is
+                            // keyed off the terminal's own convergence, not
+                            // off the rollback locus, so a double convergence
+                            // with rivals at BOTH an intermediate node and
+                            // the terminal still exposes the compacted
+                            // terminal's shared tract to the
+                            // destination-coordinate check — otherwise the
+                            // walk could count min_support pairs whose mates
+                            // land wholly inside that shared tract as
+                            // distinguishing flank support.
+                            let shared_tract_len = if terminal_converged {
+                                target_node.seq_len
+                            } else {
+                                0
+                            };
+                            let bridge = terminal_bridge_support(
+                                matrix,
+                                graph,
+                                prov,
+                                dist,
+                                anchor,
+                                target,
+                                flank_sep,
+                                shared_tract_len,
+                            );
+                            if (bridge as u32) < params.min_support {
+                                stats.withheld_terminal_bridge += 1;
+                                discard_unattributable_walk(
+                                    &mut ext,
+                                    keep,
+                                    used_unique,
+                                    &mut inserted_now,
+                                    cleanup_protected_nodes,
+                                );
+                                cleanup_protected_nodes.insert(target.id());
+                                break;
+                            }
+                        }
+                    }
+                }
+                if target_node.seq_len >= 500 && used_unique.insert(target.id()) {
+                    inserted_now.push(target.id());
+                }
                 ext.push(PathStep {
                     dir: target,
                     incoming_edge: Some(edge_to_target),
@@ -3370,12 +3653,13 @@ pub fn resolve_repeats_exspander(
         stats.rejected_invalid_joins
     );
     tracing::info!(
-        "[exSPAnder] F23 Horizon/PAG stats: withheld no unique anchor = {} (si2_seed = {}, horizon = {}, no_attr_anchor = {}, pag_empty = {})",
+        "[exSPAnder] F23 Horizon/PAG stats: withheld no unique anchor = {} (si2_seed = {}, horizon = {}, no_attr_anchor = {}, pag_empty = {}, terminal_bridge_008_6 = {})",
         stats.withheld_no_unique_anchor,
         stats.withheld_si2_seed,
         stats.withheld_horizon,
         stats.withheld_no_attributable_anchor,
-        stats.withheld_pag_empty
+        stats.withheld_pag_empty,
+        stats.withheld_terminal_bridge
     );
     Ok(())
 }
