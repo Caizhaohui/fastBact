@@ -3,6 +3,7 @@
 //! Provides exact streaming FASTQ pair/base counting, dual-end pairing integrity checks,
 //! and initial k-mer cardinality profiling via HyperLogLog and Count-Min Sketch.
 
+use crate::common::bitseq::ReadBank;
 use crate::common::kmer::RollingNtHash;
 use crate::common::sketch::{splitmix64, CountMinSketch, HyperLogLog};
 use anyhow::Result;
@@ -180,6 +181,110 @@ pub fn compute_dynamic_kmers(median_len: usize, target_max_k: Option<usize>) -> 
         kmers.dedup();
         kmers
     }
+}
+
+// ---------------------------------------------------------------------------
+// M2.3: post-ingest read-length-aware multi-k scheduling (auto mode only)
+// ---------------------------------------------------------------------------
+
+/// Raw median read length from which the Stage-1 ladder is protected
+/// unconditionally (`PE150`, `PE200`, `PE231`, `PE250`).
+const PROTECTED_RAW_MEDIAN_MIN: usize = 120;
+/// Minimum length of a merged read for it to count as an authentic long-read
+/// transition.
+const MERGED_LONG_READ_MIN_LEN: u32 = 128;
+/// Reciprocal of the minimum long-merged fraction for a library to count as
+/// well merged (`1 / 20 = 5 %`).
+const WELL_MERGED_DENOMINATOR: usize = 20;
+/// Minimum unmerged-PE median length that selects the short-read ladder.
+const SHORT_READ_PE_P50_MIN: usize = 85;
+/// Short-read ladder validated on `SPADES_ECOLI_MC_100X` (`2x100`, Job
+/// `3444374`): the initial graph is built at `k=21` and upgraded
+/// `31 -> 45 -> 55`.
+const SHORT_READ_LADDER: [usize; 4] = [21, 31, 45, 55];
+
+/// Resolves the effective multi-k schedule from the post-ingest read lengths
+/// (M2.3, `auto` mode only).
+///
+/// Stage 1 derives `fallback_kmers` from the *raw* median read length and
+/// assumes 1.6x FLASH merging ([`compute_dynamic_kmers`]). On a `2x100`
+/// library that assumption fails: trimming shortens the unmerged reads to
+/// about 92 bp, only 0.21 % of the pairs merge, and the `k=127` step of
+/// `[31, 63, 127]` is skipped. Building at `k=21` and upgrading
+/// `31 -> 45 -> 55` instead raised GF by `+1.565 pp` and NGA50 by `+35 %`
+/// with 0 misassemblies (Jobs `3437460` vs `3444374`). This helper applies
+/// that bounded rule:
+///
+/// 1. **Protected classes** (`raw_median_len >= 120`): return `fallback_kmers`
+///    unconditionally, so the `PE150`/`PE200`/`PE231`/`PE250` schedules are
+///    preserved bit-identically regardless of downstream trimming.
+/// 2. **Short-read class** (`raw_median_len < 120`), with
+///    `total_pairs = bank.merged_reads.len() + bank.pe_forward.len()`:
+///    - no pairs at all, or no unmerged pairs: return `fallback_kmers`;
+///    - at least 5 % of the pairs merged into reads of `>= 128 bp`: return
+///      `fallback_kmers` (a well-merged library has authentic long-read
+///      transitions);
+///    - otherwise let `pe_p50` be the median of all `pe_forward` and
+///      `pe_reverse` lengths. `pe_p50 >= 85` selects `[21, 31, 45, 55]`;
+///      anything lower returns `fallback_kmers`.
+///
+/// The 5 % test is evaluated in integer form
+/// (`merged_long * 20 >= total_pairs`), which is exact. `pe_p50` is the same
+/// order statistic as the `median_read_len` of [`count_fastx_exact`].
+///
+/// The result is never empty while `fallback_kmers` is non-empty. An explicit
+/// `-k` schedule is honoured verbatim and must never be routed through this
+/// helper.
+pub fn compute_effective_kmers_post_ingest(
+    bank: &ReadBank,
+    raw_median_len: usize,
+    fallback_kmers: &[usize],
+) -> Vec<usize> {
+    // 1. Protected read-length classes: never revised.
+    if raw_median_len >= PROTECTED_RAW_MEDIAN_MIN {
+        return fallback_kmers.to_vec();
+    }
+
+    // 2. Short-read class.
+    let total_pairs = bank.merged_reads.len() + bank.pe_forward.len();
+    if total_pairs == 0 || bank.pe_forward.is_empty() {
+        return fallback_kmers.to_vec();
+    }
+
+    let merged_long = bank
+        .merged_reads
+        .lengths
+        .iter()
+        .filter(|&&l| l >= MERGED_LONG_READ_MIN_LEN)
+        .count();
+    if merged_long * WELL_MERGED_DENOMINATOR >= total_pairs {
+        return fallback_kmers.to_vec();
+    }
+
+    let pe_p50 = pooled_median_len(&bank.pe_forward.lengths, &bank.pe_reverse.lengths);
+    if pe_p50 >= SHORT_READ_PE_P50_MIN {
+        SHORT_READ_LADDER.to_vec()
+    } else {
+        fallback_kmers.to_vec()
+    }
+}
+
+/// Median (p50) of the pooled `forward` and `reverse` read lengths.
+///
+/// Returns the `n.div_ceil(2)`-th smallest length, the order statistic
+/// [`count_fastx_exact`] uses for `median_read_len` (the lower median when
+/// `n` is even), so both medians share one definition. Selection is O(n) and
+/// uses a single transient `4 * n` byte buffer.
+///
+/// # Panics
+/// Panics when both slices are empty; callers must guarantee at least one read.
+fn pooled_median_len(forward: &[u32], reverse: &[u32]) -> usize {
+    let n = forward.len() + reverse.len();
+    let mut lens = Vec::with_capacity(n);
+    lens.extend_from_slice(forward);
+    lens.extend_from_slice(reverse);
+    let (_, median, _) = lens.select_nth_unstable(n.div_ceil(2) - 1);
+    *median as usize
 }
 
 /// Performs exact, zero-bias streaming counting of paired-end FASTQ reads.
@@ -1083,5 +1188,260 @@ mod tests {
         );
         assert!(est.genome_size >= MIN_BACTERIAL_GENOME_BP);
         assert!(est.genome_size <= MAX_BACTERIAL_GENOME_BP);
+    }
+
+    // ------------------------------------------------------------------
+    // M2.3: post-ingest read-length-aware multi-k scheduling
+    // ------------------------------------------------------------------
+
+    /// Stage-1 ladder for a raw `2x100` library (`compute_dynamic_kmers(100, None)`).
+    const PE100_FALLBACK: [usize; 3] = [31, 63, 127];
+    /// The ladder validated in Job `3444374`, pinned literally on purpose.
+    const SHORT_LADDER: [usize; 4] = [21, 31, 45, 55];
+
+    fn acgt(len: usize) -> Vec<u8> {
+        vec![b'A'; len]
+    }
+
+    /// Bank with `merged` merged reads of `merged_len` bp and `pe` unmerged
+    /// pairs (`pe_len` bp in both mates). No I/O.
+    fn bank_with(merged: usize, merged_len: usize, pe: usize, pe_len: usize) -> ReadBank {
+        let mut bank = ReadBank::new();
+        for _ in 0..merged {
+            bank.merged_reads.push_seq(&acgt(merged_len));
+        }
+        for _ in 0..pe {
+            bank.pe_forward.push_seq(&acgt(pe_len));
+            bank.pe_reverse.push_seq(&acgt(pe_len));
+        }
+        bank
+    }
+
+    fn effective(bank: &ReadBank, raw_median_len: usize, fallback: &[usize]) -> Vec<usize> {
+        compute_effective_kmers_post_ingest(bank, raw_median_len, fallback)
+    }
+
+    #[test]
+    fn test_m23_protected_classes_preserve_fallback_regardless_of_trimming() {
+        // Unmerged mates trimmed to 92 bp and no merges: a shape that selects
+        // the short ladder in the short-read class. It must not matter here.
+        let bank = bank_with(0, 0, 200, 92);
+        for raw_median_len in [120usize, 150, 200, 231, 250] {
+            let fallback = compute_dynamic_kmers(raw_median_len, None);
+            assert_eq!(
+                fallback,
+                vec![31, 63, 127],
+                "PE{raw_median_len} Stage-1 ladder"
+            );
+            assert_eq!(
+                effective(&bank, raw_median_len, &fallback),
+                fallback,
+                "raw_median_len={raw_median_len} must preserve the Stage-1 ladder bit-identically"
+            );
+        }
+    }
+
+    #[test]
+    fn test_m23_raw_median_below_120_enters_the_short_read_class() {
+        let bank = bank_with(0, 0, 100, 92);
+        assert_eq!(effective(&bank, 119, &PE100_FALLBACK), SHORT_LADDER);
+        assert_eq!(effective(&bank, 120, &PE100_FALLBACK), PE100_FALLBACK);
+    }
+
+    #[test]
+    fn test_m23_pe100_trimmed_library_selects_the_short_ladder() {
+        // Job 3444374 shape: 2x100, mates trimmed to ~92 bp, fewer than 5 % of
+        // the pairs merged into reads >= 128 bp (9 / 200 = 4.5 %).
+        assert_eq!(
+            effective(&bank_with(9, 180, 191, 92), 100, &PE100_FALLBACK),
+            SHORT_LADDER
+        );
+        // Nothing merged at all.
+        assert_eq!(
+            effective(&bank_with(0, 0, 200, 92), 100, &PE100_FALLBACK),
+            SHORT_LADDER
+        );
+    }
+
+    #[test]
+    fn test_m23_ecoli_mc_shape_reproduces_the_job_3444374_decision() {
+        // SPADES_ECOLI_MC_100X: 4,784 / 2,259,906 pairs merged (0.21 %), mean
+        // effective read length ~92 bp. Scaled down 10x; every merged read is
+        // pessimistically assumed to be >= 128 bp.
+        let bank = bank_with(478, 180, 225_512, 92);
+        assert_eq!(effective(&bank, 100, &PE100_FALLBACK), SHORT_LADDER);
+    }
+
+    #[test]
+    fn test_m23_pe100_well_merged_library_preserves_fallback() {
+        // Exactly 5 % (10 / 200) merged into reads >= 128 bp.
+        assert_eq!(
+            effective(&bank_with(10, 180, 190, 92), 100, &PE100_FALLBACK),
+            PE100_FALLBACK
+        );
+        // Decidedly well merged.
+        assert_eq!(
+            effective(&bank_with(120, 180, 80, 92), 100, &PE100_FALLBACK),
+            PE100_FALLBACK
+        );
+    }
+
+    #[test]
+    fn test_m23_merged_fraction_boundary_is_inclusive() {
+        // 9 / 200 = 4.5 % -> short ladder; 10 / 200 = 5.0 % -> preserved.
+        assert_eq!(
+            effective(&bank_with(9, 180, 191, 92), 100, &PE100_FALLBACK),
+            SHORT_LADDER
+        );
+        assert_eq!(
+            effective(&bank_with(10, 180, 190, 92), 100, &PE100_FALLBACK),
+            PE100_FALLBACK
+        );
+        // Large library: 1 merged pair in 20 is enough, 1 in 21 is not.
+        assert_eq!(
+            effective(&bank_with(5_000, 180, 95_000, 92), 100, &PE100_FALLBACK),
+            PE100_FALLBACK
+        );
+        assert_eq!(
+            effective(&bank_with(4_999, 180, 95_001, 92), 100, &PE100_FALLBACK),
+            SHORT_LADDER
+        );
+    }
+
+    #[test]
+    fn test_m23_only_long_merged_reads_count_towards_the_fraction() {
+        // A fifth of the pairs merged, but below 128 bp: not well merged.
+        assert_eq!(
+            effective(&bank_with(40, 127, 160, 92), 100, &PE100_FALLBACK),
+            SHORT_LADDER
+        );
+        // Exactly 128 bp counts.
+        assert_eq!(
+            effective(&bank_with(40, 128, 160, 92), 100, &PE100_FALLBACK),
+            PE100_FALLBACK
+        );
+    }
+
+    #[test]
+    fn test_m23_empty_bank_or_no_unmerged_pairs_preserves_fallback() {
+        // Nothing ingested at all.
+        assert_eq!(
+            effective(&ReadBank::new(), 100, &PE100_FALLBACK),
+            PE100_FALLBACK
+        );
+        // Every pair merged: there are no unmerged mates to measure pe_p50 from.
+        assert_eq!(
+            effective(&bank_with(50, 180, 0, 0), 100, &PE100_FALLBACK),
+            PE100_FALLBACK
+        );
+        assert_eq!(
+            effective(&bank_with(50, 90, 0, 0), 100, &PE100_FALLBACK),
+            PE100_FALLBACK
+        );
+    }
+
+    #[test]
+    fn test_m23_pe_p50_threshold_is_inclusive() {
+        assert_eq!(
+            effective(&bank_with(0, 0, 100, 85), 100, &PE100_FALLBACK),
+            SHORT_LADDER
+        );
+        assert_eq!(
+            effective(&bank_with(0, 0, 100, 84), 100, &PE100_FALLBACK),
+            PE100_FALLBACK
+        );
+    }
+
+    #[test]
+    fn test_m23_pe_p50_pools_both_mates_as_lower_median() {
+        // 10 mates at 100 bp + 10 mates at 80 bp: n = 20, the 10th smallest is 80.
+        let mut bank = ReadBank::new();
+        for _ in 0..10 {
+            bank.pe_forward.push_seq(&acgt(100));
+            bank.pe_reverse.push_seq(&acgt(80));
+        }
+        assert_eq!(effective(&bank, 100, &PE100_FALLBACK), PE100_FALLBACK);
+        // 11 forward mates at 100 bp + 9 reverse mates at 80 bp: the 10th
+        // smallest is now 100.
+        let mut bank = ReadBank::new();
+        for _ in 0..11 {
+            bank.pe_forward.push_seq(&acgt(100));
+        }
+        for _ in 0..9 {
+            bank.pe_reverse.push_seq(&acgt(80));
+        }
+        assert_eq!(effective(&bank, 100, &PE100_FALLBACK), SHORT_LADDER);
+        // Forward mates only: an odd sample is a valid median too.
+        let mut bank = ReadBank::new();
+        for _ in 0..5 {
+            bank.pe_forward.push_seq(&acgt(92));
+        }
+        assert_eq!(effective(&bank, 100, &PE100_FALLBACK), SHORT_LADDER);
+    }
+
+    #[test]
+    fn test_m23_pe_p50_matches_the_count_fastx_exact_median_definition() -> Result<()> {
+        // Both "medians" must be the same order statistic, otherwise the raw
+        // and post-ingest lengths are not comparable.
+        let mut f1 = NamedTempFile::new()?;
+        let mut f2 = NamedTempFile::new()?;
+        let mut forward_lens = Vec::new();
+        let mut reverse_lens = Vec::new();
+        let r1_lens = [96usize, 91, 88, 99];
+        let r2_lens = [83usize, 92, 90, 85];
+        for i in 0..40 {
+            let (l1, l2) = (r1_lens[i % 4], r2_lens[i % 4]);
+            write_pair(f1.as_file_mut(), f2.as_file_mut(), i, &acgt(l1), &acgt(l2));
+            forward_lens.push(l1 as u32);
+            reverse_lens.push(l2 as u32);
+        }
+        f1.flush()?;
+        f2.flush()?;
+
+        let stats = count_fastx_exact(f1.path(), f2.path())?;
+        assert_eq!(
+            pooled_median_len(&forward_lens, &reverse_lens),
+            stats.median_read_len
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_m23_fallback_is_passed_through_verbatim() {
+        let fallback = [21, 33, 55, 77];
+        assert_eq!(effective(&ReadBank::new(), 100, &fallback), fallback);
+        assert_eq!(
+            effective(&bank_with(10, 180, 190, 92), 100, &fallback),
+            fallback
+        );
+        assert_eq!(
+            effective(&bank_with(0, 0, 10, 60), 100, &fallback),
+            fallback
+        );
+        assert_eq!(
+            effective(&bank_with(0, 0, 10, 92), 150, &fallback),
+            fallback
+        );
+    }
+
+    #[test]
+    fn test_m23_short_ladder_satisfies_the_cli_schedule_invariants() {
+        // The auto path bypasses `parse_and_validate_kmers`, so the ladder must
+        // respect the same bounds M1A-02 enforces for an explicit `-k`. The
+        // production constant is pinned to the approved literal values.
+        assert_eq!(SHORT_READ_LADDER, [21, 31, 45, 55]);
+        let ladder = effective(&bank_with(0, 0, 10, 92), 100, &PE100_FALLBACK);
+        assert_eq!(ladder, SHORT_LADDER);
+        assert!(ladder.iter().all(|&k| k % 2 == 1), "odd: {ladder:?}");
+        assert!(
+            ladder.windows(2).all(|w| w[0] < w[1]),
+            "increasing: {ladder:?}"
+        );
+        assert!(ladder[0] <= crate::cli::MAX_FIRST_K);
+        assert!(ladder.iter().all(|&k| k <= crate::cli::MAX_SUPPORTED_K));
+        assert_eq!(
+            crate::cli::parse_and_validate_kmers("21,31,45,55").unwrap(),
+            ladder
+        );
     }
 }

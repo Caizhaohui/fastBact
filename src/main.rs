@@ -6,7 +6,9 @@ use clap::Parser;
 use fastbact::cli::Cli;
 use fastbact::graph::build::build_cdbg_ext;
 use fastbact::graph::local_multik::{upgrade_multik_ext, upgrade_multik_legacy};
-use fastbact::ingest::estimator::{estimate_genome, EstimatorConfidence};
+use fastbact::ingest::estimator::{
+    compute_effective_kmers_post_ingest, estimate_genome, EstimatorConfidence,
+};
 use fastbact::ingest::trim_merge::ingest_reads_ext_with_seed;
 use fastbact::polish::consensus::polish_stage;
 use fastbact::polish::output::{curate_contigs, write_outputs};
@@ -253,18 +255,23 @@ fn main() -> Result<()> {
     // M1A-02 (FB-AUD-019.1): the schedule is either the validated explicit
     // list or the estimator's "auto" dynamic ladder. Both paths are
     // guaranteed non-empty below.
-    let kmers = if requested_kmers.is_empty() {
-        estimate.kmers
-    } else {
-        requested_kmers
-    };
+    //
+    // M2.3: an explicit `-k` schedule is honoured verbatim. In "auto" mode
+    // the Stage-1 ladder logged here is provisional: `compute_dynamic_kmers`
+    // assumes 1.6x FLASH merging, so the effective schedule is re-resolved
+    // from the post-trim read lengths once Stage 2 returns the ReadBank.
+    let auto_schedule = requested_kmers.is_empty();
     anyhow::ensure!(
-        !kmers.is_empty(),
+        !requested_kmers.is_empty() || !estimate.kmers.is_empty(),
         "no usable multi-k schedule: the estimator's auto schedule is empty"
     );
     info!(
         "Multi-k schedule: {:?} (elapsed: {:.2?})",
-        kmers,
+        if auto_schedule {
+            &estimate.kmers
+        } else {
+            &requested_kmers
+        },
         t_s1.elapsed()
     );
 
@@ -296,7 +303,23 @@ fn main() -> Result<()> {
     );
     info!("-------------------------------");
 
+    // M2.3: in "auto" mode the effective schedule is resolved from the
+    // post-ingest read lengths. An explicit `-k` is honoured verbatim
+    // (M1A-02 invariant) and never passes through the post-ingest rule.
+    let kmers = if auto_schedule {
+        let effective_kmers =
+            compute_effective_kmers_post_ingest(&bank, estimate.median_read_len, &estimate.kmers);
+        info!(
+            "Effective post-ingest multi-k schedule: {:?}",
+            effective_kmers
+        );
+        effective_kmers
+    } else {
+        requested_kmers
+    };
+
     let mut stage_telemetries = Vec::new();
+    // Resolved first k: the explicit k1, or the post-ingest auto k1.
     let k1 = kmers[0];
 
     // If dump_stages is active, prepare directory and initial k-mer telemetry
