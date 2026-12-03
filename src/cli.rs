@@ -118,7 +118,7 @@ pub struct Cli {
     pub min_len: usize,
 
     /// Minimum k-mer coverage depth for contig retention
-    #[arg(long = "min-cov", default_value_t = 2.0)]
+    #[arg(long = "min-cov", default_value_t = 1.0)]
     pub min_cov: f32,
 
     /// Comma-separated list of k-mers (e.g. "31,55,79"), or "auto"
@@ -288,5 +288,28 @@ mod tests {
             err.contains("first k-mer is 63"),
             "error should name the out-of-bound first k-mer: {err}"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // M2.2 (coverage-aware output retention): `--min-cov` default
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_min_cov_default_is_one_point_zero() {
+        // M2.2 contract amendment: the default retention threshold is 1.0
+        // (every active unitig with >= 1x solid k-mer support that passes
+        // the length and homopolymer filters is emitted), replacing the
+        // former 2.0. The behavioral half of this contract is pinned by
+        // `polish::output::tests::test_m2_2_default_min_cov_*`.
+        let required = ["fastBact", "-1", "r1.fq.gz", "-2", "r2.fq.gz"];
+
+        // Omitting --min-cov yields the new default.
+        let cli = Cli::try_parse_from(required).expect("minimal invocation must parse");
+        assert_eq!(cli.min_cov, 1.0, "`--min-cov` must default to 1.0");
+
+        // An explicit value still overrides the default unchanged.
+        let cli = Cli::try_parse_from(required.into_iter().chain(["--min-cov", "2.0"]))
+            .expect("explicit `--min-cov 2.0` must parse");
+        assert_eq!(cli.min_cov, 2.0);
     }
 }

@@ -1608,4 +1608,78 @@ pub(crate) mod tests {
         let gfa_bytes = std::fs::read(dir.path().join("assembly_graph.gfa")).unwrap();
         validate_gfa_round_trip(&graph, &contigs, &gfa_bytes).unwrap();
     }
+
+    #[test]
+    fn test_m2_2_default_min_cov_retains_unitigs_with_cov_in_one_to_two() {
+        // M2.2 (coverage-aware output retention, `--min-cov 1.0`): with the
+        // CLI default, `curate_contigs` must retain every otherwise eligible
+        // unitig whose `kmer_cov` lies in [1.0, 2.0) — exactly the population
+        // the former 2.0 default dropped — while still filtering every unitig
+        // with `kmer_cov < 1.0` (the filter is a strict `<`).
+        use crate::cli::Cli;
+        use clap::Parser;
+        use std::collections::BTreeSet;
+
+        let cli = Cli::try_parse_from(["fastBact", "-1", "r1.fq.gz", "-2", "r2.fq.gz"])
+            .expect("minimal invocation must parse");
+        assert_eq!(cli.min_cov, 1.0, "`--min-cov` must default to 1.0");
+
+        // (kmer_cov, retained at the 1.0 default)
+        let population: [(f32, bool); 6] = [
+            // Retained: inclusive 1.0 boundary up to 1.9.
+            (1.0, true),
+            (1.4, true),
+            (1.9, true),
+            // Filtered: strictly below the threshold, down to the largest
+            // f32 below 1.0.
+            (1.0 - f32::EPSILON, false),
+            (0.5, false),
+            (0.0, false),
+        ];
+
+        let mut graph = CdbgGraph::new(31);
+        let mut expected = Vec::new();
+        for (i, &(cov, retained)) in population.iter().enumerate() {
+            // Far-apart seeds: adjacent splitmix64 seeds yield streams that
+            // are shifts of one another (see the M1B-03 test above).
+            let seq = gen_seq(0x7A2B_0000 + (i as u64) * 0x0100_0000, 1_000);
+            let id = push_linear(&mut graph, &seq);
+            graph.nodes[id as usize].kmer_cov = cov;
+            expected.push((id, cov, retained, seq));
+        }
+
+        let contigs = curate_contigs(&graph, 500, cli.min_cov);
+
+        // Exact set equality: every retained unitig is emitted and no
+        // filtered one is.
+        let kept: BTreeSet<u32> = contigs.iter().map(|c| c.node_id).collect();
+        let want: BTreeSet<u32> = expected
+            .iter()
+            .filter(|(_, _, retained, _)| *retained)
+            .map(|(id, _, _, _)| *id)
+            .collect();
+        assert_eq!(
+            kept, want,
+            "min_cov = 1.0 must retain exactly the kmer_cov >= 1.0 unitigs"
+        );
+
+        // Each emitted contig carries its true k-mer depth and a
+        // byte-identical sequence.
+        for c in &contigs {
+            let (_, cov, _, seq) = expected.iter().find(|e| e.0 == c.node_id).unwrap();
+            assert_eq!(c.cov, *cov, "contig must carry its true k-mer depth");
+            assert_eq!(c.seq, *seq, "contig sequence must be byte-identical");
+            assert_eq!(c.len, 1_000);
+            assert!(!c.is_circular);
+        }
+
+        // Regression guard against the former 2.0 default: the same graph
+        // curated at 2.0 must drop the whole [1.0, 2.0) population, which
+        // is precisely what the new default restores.
+        let legacy = curate_contigs(&graph, 500, 2.0);
+        assert!(
+            legacy.is_empty(),
+            "the former 2.0 default must drop every kmer_cov in [1.0, 2.0)"
+        );
+    }
 }

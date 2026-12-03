@@ -219,7 +219,7 @@ Performance & Resources:
 
 Filtering & Assembly Parameters:
       --min-len <MIN_LEN>       Minimum contig length in final FASTA output (bp) [default: 500]
-      --min-cov <MIN_COV>       Minimum k-mer coverage depth for contig retention [default: 2.0]
+      --min-cov <MIN_COV>       Minimum k-mer coverage depth for contig retention [default: 1.0]
       --genome-size <SIZE>      Explicit expected genome size in base pairs (e.g. 4640000)
 
 Depth & Subsampling Options:
