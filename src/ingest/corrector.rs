@@ -27,8 +27,9 @@ pub const NUM_SHARDS: usize = 64;
 pub const CHUNK_FLUSH_KEYS: usize = 1_000_000;
 
 /// Hard budget constants (bytes) from the M3 Correction Architecture Contract.
-pub const MAX_B1_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_B1_BYTES: usize = 128 * 1024 * 1024;
 pub const CHUNK_BUFFER_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+pub const PASS3_CHUNK_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 pub const WORKER_SCRATCH_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 pub const ALLOCATOR_HEADROOM_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_TABLE_BYTES: usize = 360 * 1024 * 1024;
@@ -39,6 +40,8 @@ const BLOOM_K_HASHES: usize = 5;
 
 /// Estimated bytes per hash table entry (u64 key + u16 value + padding + ctrl).
 const BYTES_PER_TABLE_SLOT: usize = 24;
+/// Exact bytes per compact sorted shard entry (u64 key + u16 count).
+const BYTES_PER_COMPACT_ENTRY: usize = 10;
 
 /// Read error correction operating mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -205,10 +208,98 @@ impl BlockedBloomShard {
     }
 }
 
+/// Compact sorted shard storage (10 B/entry: `Vec<u64>` keys + `Vec<u16>` counts).
+#[derive(Clone, Debug, Default)]
+pub struct CompactShard {
+    keys: Vec<u64>,
+    counts: Vec<u16>,
+}
+
+impl CompactShard {
+    #[inline(always)]
+    fn get(&self, kmer: u64) -> u16 {
+        match self.keys.binary_search(&kmer) {
+            Ok(idx) => self.counts[idx],
+            Err(_) => 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ShardStore {
+    Map(HashMap<u64, u16, FxBuildHasher>),
+    Compact(CompactShard),
+}
+
+impl ShardStore {
+    fn new_map() -> Self {
+        Self::Map(HashMap::with_hasher(FxBuildHasher))
+    }
+
+    fn as_map_mut(&mut self) -> &mut HashMap<u64, u16, FxBuildHasher> {
+        match self {
+            ShardStore::Map(m) => m,
+            ShardStore::Compact(_) => panic!("ShardStore already compacted"),
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, kmer: u64) -> u16 {
+        match self {
+            ShardStore::Map(m) => m.get(&kmer).copied().unwrap_or(0),
+            ShardStore::Compact(c) => c.get(kmer),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            ShardStore::Map(m) => m.len(),
+            ShardStore::Compact(c) => c.keys.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        match self {
+            ShardStore::Map(m) => m.capacity() * BYTES_PER_TABLE_SLOT,
+            ShardStore::Compact(c) => c.keys.capacity() * BYTES_PER_COMPACT_ENTRY,
+        }
+    }
+
+    fn count_trusted(&self, t_solid: u16) -> usize {
+        match self {
+            ShardStore::Map(m) => m.values().filter(|&&c| c >= t_solid).count(),
+            ShardStore::Compact(c) => c.counts.iter().filter(|&&cnt| cnt >= t_solid).count(),
+        }
+    }
+
+    fn compact_in_place(&mut self) {
+        let map = match std::mem::replace(self, ShardStore::Compact(CompactShard::default())) {
+            ShardStore::Map(m) => m,
+            ShardStore::Compact(c) => {
+                *self = ShardStore::Compact(c);
+                return;
+            }
+        };
+        let mut entries: Vec<(u64, u16)> = map.into_iter().filter(|&(_, c)| c >= 2).collect();
+        entries.sort_unstable_by_key(|&(k, _)| k);
+        let mut keys = Vec::with_capacity(entries.len());
+        let mut counts = Vec::with_capacity(entries.len());
+        for (k, c) in entries {
+            keys.push(k);
+            counts.push(c);
+        }
+        *self = ShardStore::Compact(CompactShard { keys, counts });
+    }
+}
+
 /// 64-way sharded exact canonical `u64` k-mer count table.
 #[derive(Clone, Debug)]
 pub struct ShardedKmerTable {
-    shards: Vec<HashMap<u64, u16, FxBuildHasher>>,
+    shards: Vec<ShardStore>,
 }
 
 impl ShardedKmerTable {
@@ -216,7 +307,7 @@ impl ShardedKmerTable {
     pub fn new() -> Self {
         let mut shards = Vec::with_capacity(NUM_SHARDS);
         for _ in 0..NUM_SHARDS {
-            shards.push(HashMap::with_hasher(FxBuildHasher));
+            shards.push(ShardStore::new_map());
         }
         Self { shards }
     }
@@ -232,7 +323,7 @@ impl ShardedKmerTable {
                 map.try_reserve(per_shard)
                     .map_err(|_| "ShardedKmerTable try_reserve failed")?;
             }
-            shards.push(map);
+            shards.push(ShardStore::Map(map));
         }
         Ok(Self { shards })
     }
@@ -247,14 +338,22 @@ impl ShardedKmerTable {
     #[inline(always)]
     pub fn get(&self, kmer: u64) -> u16 {
         let s = Self::shard_idx(kmer);
-        self.shards[s].get(&kmer).copied().unwrap_or(0)
+        self.shards[s].get(kmer)
     }
 
     /// Inserts or updates a k-mer count directly (primarily for unit tests).
     #[inline]
     pub fn insert_for_test(&mut self, kmer: u64, count: u16) {
         let s = Self::shard_idx(kmer);
-        self.shards[s].insert(kmer, count);
+        self.shards[s].as_map_mut().insert(kmer, count);
+    }
+
+    /// Converts all 64 `HashMap` shards in-place into compact sorted `CompactShard`s
+    /// (10 B/entry), keeping `count >= 2` and dropping the `HashMap` allocations.
+    pub fn compact_in_place(&mut self) {
+        self.shards
+            .par_iter_mut()
+            .for_each(|s| s.compact_in_place());
     }
 
     /// Total distinct candidate keys stored across all 64 shards.
@@ -269,17 +368,14 @@ impl ShardedKmerTable {
 
     /// Conservative estimate of allocated table memory in bytes.
     pub fn estimated_bytes(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.capacity() * BYTES_PER_TABLE_SLOT)
-            .sum()
+        self.shards.iter().map(|s| s.estimated_bytes()).sum()
     }
 
     /// Counts distinct k-mers with `count >= t_solid`.
     pub fn count_trusted(&self, t_solid: u16) -> usize {
         self.shards
             .par_iter()
-            .map(|s| s.values().filter(|&&c| c >= t_solid).count())
+            .map(|s| s.count_trusted(t_solid))
             .sum()
     }
 }
@@ -387,8 +483,8 @@ pub fn plan_b1_bytes(
     }
     let remaining_for_b1 = max_incremental_bytes - fixed_overhead;
 
-    // Target ~6 bits per distinct k-mer (0.75 B/k-mer), freeing 96 MiB for ShardedKmerTable.
-    let raw_target = (expected_distinct_kmers as usize).saturating_mul(6) / 8;
+    // Target ~8 bits per distinct k-mer (1.0 B/k-mer) for low B_1 FPR; B_1 is dropped after Pass 1.
+    let raw_target = expected_distinct_kmers as usize;
     let min_b1 = NUM_SHARDS * 64;
     let max_allowed_b1 = MAX_B1_BYTES.min(remaining_for_b1);
     if max_allowed_b1 < min_b1 {
@@ -521,7 +617,8 @@ pub fn build_exact_kmer_table(
             .par_iter_mut()
             .zip(table.shards.par_iter_mut())
             .zip(chunks.par_iter())
-            .for_each(|((b1, map), keys)| {
+            .for_each(|((b1, store), keys)| {
+                let map = store.as_map_mut();
                 for &kmer in keys {
                     if b1.test_and_set(kmer) {
                         map.entry(kmer).or_insert(0);
@@ -550,7 +647,8 @@ pub fn build_exact_kmer_table(
             .shards
             .par_iter_mut()
             .zip(chunks.par_iter())
-            .for_each(|(map, keys)| {
+            .for_each(|(store, keys)| {
+                let map = store.as_map_mut();
                 for &kmer in keys {
                     if let Some(cnt) = map.get_mut(&kmer) {
                         *cnt = cnt.saturating_add(1);
@@ -901,31 +999,32 @@ pub fn correct_read_seq(
     (work, stats)
 }
 
-/// Evaluates all reads in `arena` in parallel chunks and appends corrected reads
-/// into `dest` in exact read-ID order `0..arena.len()`.
-fn correct_arena_parallel(
-    arena: &BitSeqArena,
-    dest: &mut BitSeqArena,
+/// Evaluates all reads in `arena` in parallel chunks of 4,096 reads and
+/// overwrites modified reads in-place via [`BitSeqArena::overwrite_seq`].
+fn correct_arena_in_place(
+    arena: &mut BitSeqArena,
     table: &ShardedKmerTable,
     k: usize,
     t_solid: u16,
     stats: &mut CorrectionStats,
 ) {
-    const ARENA_CHUNK: usize = 512;
+    const ARENA_CHUNK: usize = 4096;
     let n = arena.len();
     for chunk_start in (0..n).step_by(ARENA_CHUNK) {
         let chunk_end = (chunk_start + ARENA_CHUNK).min(n);
-        let results: Vec<(Vec<u8>, ReadEditStats)> = (chunk_start..chunk_end)
+        let results: Vec<(u32, Vec<u8>, ReadEditStats)> = (chunk_start..chunk_end)
             .into_par_iter()
             .map(|id| {
-                let seq = arena.extract_ascii(id as u32);
-                correct_read_seq(&seq, table, k, t_solid)
+                let id_u32 = id as u32;
+                let seq = arena.extract_ascii(id_u32);
+                let (corrected, rstats) = correct_read_seq(&seq, table, k, t_solid);
+                (id_u32, corrected, rstats)
             })
             .collect();
 
-        for (corrected, rstats) in results {
-            dest.push_seq(&corrected);
+        for (id, corrected, rstats) in results {
             if rstats.bases_modified > 0 {
+                arena.overwrite_seq(id, &corrected);
                 stats.reads_modified += 1;
                 stats.bases_modified += rstats.bases_modified;
             }
@@ -936,9 +1035,9 @@ fn correct_arena_parallel(
     }
 }
 
-/// Executes Pass 3 word-safe parallel substitution correction using a pre-built
-/// `ShardedKmerTable`, replacing `bank` atomically only after `ReadBank`
-/// pre-reservation succeeds.
+/// Executes Pass 3 word-safe parallel substitution correction using a frozen
+/// `ShardedKmerTable`, writing length-preserving edits back into `bank` in-place
+/// in bounded 4,096-read chunks (zero `ReadBank` duplication).
 pub fn apply_pass3_correction(
     bank: &mut ReadBank,
     table: &ShardedKmerTable,
@@ -948,9 +1047,8 @@ pub fn apply_pass3_correction(
     stats: &mut CorrectionStats,
 ) -> Result<(), BypassReason> {
     let table_bytes = table.estimated_bytes();
-    let readbank_new_bytes = estimate_readbank_bytes(bank);
     let pass3_budget = table_bytes
-        .saturating_add(readbank_new_bytes)
+        .saturating_add(PASS3_CHUNK_BUFFER_BYTES)
         .saturating_add(WORKER_SCRATCH_BUDGET_BYTES)
         .saturating_add(ALLOCATOR_HEADROOM_BYTES);
 
@@ -958,35 +1056,10 @@ pub fn apply_pass3_correction(
         return Err(BypassReason::ResourceBudget);
     }
 
-    let mut new_bank =
-        ReadBank::try_with_capacity_matching(bank).map_err(|_| BypassReason::ResourceBudget)?;
+    correct_arena_in_place(&mut bank.merged_reads, table, k, t_solid, stats);
+    correct_arena_in_place(&mut bank.pe_forward, table, k, t_solid, stats);
+    correct_arena_in_place(&mut bank.pe_reverse, table, k, t_solid, stats);
 
-    correct_arena_parallel(
-        &bank.merged_reads,
-        &mut new_bank.merged_reads,
-        table,
-        k,
-        t_solid,
-        stats,
-    );
-    correct_arena_parallel(
-        &bank.pe_forward,
-        &mut new_bank.pe_forward,
-        table,
-        k,
-        t_solid,
-        stats,
-    );
-    correct_arena_parallel(
-        &bank.pe_reverse,
-        &mut new_bank.pe_reverse,
-        table,
-        k,
-        t_solid,
-        stats,
-    );
-
-    *bank = new_bank;
     Ok(())
 }
 
@@ -1018,7 +1091,7 @@ pub fn maybe_correct_read_bank(
     stats.t_solid = t_solid;
 
     let expected_distinct = estimate.u_ge_1.max(bank.total_bases() as u64 / 4).max(1);
-    let (table, b1_bytes, b1_fill_ratio, b1_est_fpr) = match build_exact_kmer_table(
+    let (mut table, b1_bytes, b1_fill_ratio, b1_est_fpr) = match build_exact_kmer_table(
         &bank,
         cfg.k_corr,
         expected_distinct,
@@ -1035,15 +1108,19 @@ pub fn maybe_correct_read_bank(
     stats.b1_fill_ratio = b1_fill_ratio;
     stats.b1_est_fpr = b1_est_fpr;
     stats.candidate_kmers = table.len();
-    stats.table_bytes = table.estimated_bytes();
     stats.trusted_kmers = table.count_trusted(t_solid);
 
     // Post-counting spectrum collapse gate.
     let trusted_ratio = stats.trusted_kmers as f64 / stats.candidate_kmers.max(1) as f64;
     if stats.trusted_kmers < cfg.min_trusted_kmers_gate || trusted_ratio < 0.05 {
+        stats.table_bytes = table.estimated_bytes();
         stats.bypass_reason = Some(BypassReason::SpectrumCollapse);
         return (bank, stats);
     }
+
+    // Compact HashMap shards into sorted 10 B/entry arrays (c >= 2) before Pass 3.
+    table.compact_in_place();
+    stats.table_bytes = table.estimated_bytes();
 
     if let Err(reason) = apply_pass3_correction(
         &mut bank,

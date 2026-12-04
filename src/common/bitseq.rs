@@ -288,6 +288,33 @@ impl BitSeqArena {
         id
     }
 
+    /// Overwrites sequence `id` in-place with an equal-length ASCII DNA slice.
+    ///
+    /// Panics if `ascii.len() != self.lengths[id as usize] as usize`.
+    /// Neighboring sequences sharing a `u64` word are left untouched.
+    pub fn overwrite_seq(&mut self, id: u32, ascii: &[u8]) {
+        let seq_len = self.lengths[id as usize] as usize;
+        assert_eq!(
+            ascii.len(),
+            seq_len,
+            "overwrite_seq length mismatch for id {}: got {}, expected {}",
+            id,
+            ascii.len(),
+            seq_len
+        );
+        if seq_len == 0 {
+            return;
+        }
+        let start_pos = self.offsets[id as usize];
+        for (i, &b) in ascii.iter().enumerate() {
+            let gpos = start_pos + i as u64;
+            let word_idx = (gpos >> 5) as usize;
+            let shift = (gpos & 31) << 1;
+            let code = ASCII_TO_2BIT[b as usize] as u64;
+            self.data[word_idx] = (self.data[word_idx] & !(0b11u64 << shift)) | (code << shift);
+        }
+    }
+
     /// Checked append of an ASCII DNA sequence into the 2-bit arena
     /// (M1B-01, `FB-AUD-003.1`).
     ///
@@ -699,5 +726,18 @@ mod tests {
         // Overflow/impossible capacity must return Err instead of panicking
         let err = BitSeqArena::try_with_capacity(usize::MAX / 8, 0);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn test_overwrite_seq_preserves_neighbors() {
+        let mut arena = BitSeqArena::new();
+        let id0 = arena.push_seq(b"AAAAACCCCC");
+        let id1 = arena.push_seq(b"GGGGTTTTAA");
+        let id2 = arena.push_seq(b"ACACACACAC");
+
+        arena.overwrite_seq(id1, b"TTTTGGGGCC");
+        assert_eq!(arena.extract_ascii(id0), b"AAAAACCCCC");
+        assert_eq!(arena.extract_ascii(id1), b"TTTTGGGGCC");
+        assert_eq!(arena.extract_ascii(id2), b"ACACACACAC");
     }
 }
