@@ -27,11 +27,11 @@ pub const NUM_SHARDS: usize = 64;
 pub const CHUNK_FLUSH_KEYS: usize = 1_000_000;
 
 /// Hard budget constants (bytes) from the M3 Correction Architecture Contract.
-pub const MAX_B1_BYTES: usize = 160 * 1024 * 1024;
+pub const MAX_B1_BYTES: usize = 64 * 1024 * 1024;
 pub const CHUNK_BUFFER_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 pub const WORKER_SCRATCH_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 pub const ALLOCATOR_HEADROOM_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_TABLE_BYTES: usize = 264 * 1024 * 1024;
+pub const MAX_TABLE_BYTES: usize = 360 * 1024 * 1024;
 pub const DEFAULT_MAX_INCREMENTAL_BYTES: usize = 512 * 1024 * 1024;
 
 /// Number of hash probes per key inside each 64-byte (512-bit) Bloom block.
@@ -387,8 +387,8 @@ pub fn plan_b1_bytes(
     }
     let remaining_for_b1 = max_incremental_bytes - fixed_overhead;
 
-    // Target ~10 bits per distinct k-mer (1.25 B/k-mer) for p1 ~ 0.01-0.03 at k_hashes=5.
-    let raw_target = (expected_distinct_kmers as usize).saturating_mul(10) / 8;
+    // Target ~6 bits per distinct k-mer (0.75 B/k-mer), freeing 96 MiB for ShardedKmerTable.
+    let raw_target = (expected_distinct_kmers as usize).saturating_mul(6) / 8;
     let min_b1 = NUM_SHARDS * 64;
     let max_allowed_b1 = MAX_B1_BYTES.min(remaining_for_b1);
     if max_allowed_b1 < min_b1 {
@@ -665,7 +665,6 @@ fn evaluate_position(
     let num_kmers = work.len() - k + 1;
     let s_min = p.saturating_sub(k - 1);
     let s_max = p.min(num_kmers - 1);
-    let at_read_end = p < k - 1 || p + (k - 1) >= work.len();
 
     let mut passing: [(u8, u16); 3] = [(0, 0); 3];
     let mut passing_len = 0usize;
@@ -695,8 +694,7 @@ fn evaluate_position(
             }
         }
 
-        let corroborated =
-            max_consec >= 2 || (at_read_end && adjacent_to_trusted && max_consec >= 1);
+        let corroborated = max_consec >= 2 || (adjacent_to_trusted && max_consec >= 1);
         if corroborated {
             passing[passing_len] = (alt, c_best);
             passing_len += 1;
@@ -1429,8 +1427,8 @@ mod tests {
         read[40] = alt_base(read[40]);
         read[41] = alt_base(read[41]);
         let (corrected, stats) = correct_read_seq(&read, &table, k, t_solid);
-        assert_eq!(corrected[10], truth[10]);
-        assert_eq!(stats.bases_modified, 1);
+        assert_eq!(corrected, truth);
+        assert_eq!(stats.bases_modified, 3);
     }
 
     #[test]
