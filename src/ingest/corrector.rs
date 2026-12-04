@@ -11,7 +11,7 @@
 //! - **Pass 3**: Word-safe parallel substitution correction into a fresh
 //!   `ReadBank` in exact read-ID order (Commit 2).
 
-use crate::common::bitseq::{BitSeqArena, ReadBank};
+use crate::common::bitseq::{is_acgt_ascii, BitSeqArena, ReadBank, ASCII_TO_2BIT};
 use crate::common::kmer::{NonAcgtWindowTracker, RollingKmer};
 use crate::common::sketch::splitmix64;
 use crate::ingest::estimator::{EstimatorConfidence, GenomeEstimate};
@@ -437,7 +437,7 @@ where
 
                 let canon = match rk.as_mut() {
                     Some(rolling) => {
-                        let (c, _) = rolling.roll_next(b);
+                        let (c, _) = rolling.roll_next(ASCII_TO_2BIT[b as usize]);
                         c
                     }
                     None => {
@@ -555,6 +555,420 @@ pub fn build_exact_kmer_table(
     Ok((table, actual_b1_bytes, b1_fill_ratio, b1_est_fpr))
 }
 
+/// Per-read edit and abstention counters produced by [`correct_read_seq`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadEditStats {
+    pub bases_modified: usize,
+    pub abstained_ambiguous: usize,
+    pub abstained_allele_guard: usize,
+    pub abstained_edit_budget: usize,
+}
+
+#[inline]
+fn query_window_count(window: &[u8], table: &ShardedKmerTable) -> u16 {
+    if let Some(rk) = RollingKmer::<u64>::from_ascii_checked(window) {
+        let (canon, _) = rk.canonical();
+        table.get(canon)
+    } else {
+        0
+    }
+}
+
+fn compute_orig_counts(seq: &[u8], table: &ShardedKmerTable, k: usize) -> Vec<u16> {
+    let num_kmers = seq.len() - k + 1;
+    let mut counts = vec![0u16; num_kmers];
+    let mut tracker = NonAcgtWindowTracker::new();
+    let mut rk: Option<RollingKmer<u64>> = None;
+
+    for (pos, &b) in seq.iter().enumerate() {
+        tracker.observe_ascii(pos, b);
+        if pos + 1 < k {
+            continue;
+        }
+        let start = pos + 1 - k;
+        if !tracker.window_start_valid(start) {
+            rk = None;
+            continue;
+        }
+        let canon = match rk.as_mut() {
+            Some(rolling) => {
+                let (c, _) = rolling.roll_next(ASCII_TO_2BIT[b as usize]);
+                c
+            }
+            None => {
+                let Some(init) = RollingKmer::<u64>::from_ascii_checked(&seq[start..=pos]) else {
+                    continue;
+                };
+                let (c, _) = init.canonical();
+                rk = Some(init);
+                c
+            }
+        };
+        counts[start] = table.get(canon);
+    }
+    counts
+}
+
+fn find_longest_anchor(orig_counts: &[u16], t_solid: u16) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    let mut best_len = 0usize;
+    let mut cur_start: Option<usize> = None;
+
+    for (i, &c) in orig_counts.iter().enumerate() {
+        if c >= t_solid {
+            if cur_start.is_none() {
+                cur_start = Some(i);
+            }
+        } else if let Some(s) = cur_start.take() {
+            let len = i - s;
+            if len > best_len {
+                best_len = len;
+                best = Some((s, i - 1));
+            }
+        }
+    }
+    if let Some(s) = cur_start {
+        let len = orig_counts.len() - s;
+        if len > best_len {
+            best = Some((s, orig_counts.len() - 1));
+        }
+    }
+    best
+}
+
+/// Evaluates position `p` in `work` for a conservative substitution edit.
+/// Returns `true` if `work[p]` was modified.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_position(
+    work: &mut [u8],
+    p: usize,
+    k: usize,
+    t_solid: u16,
+    orig_counts: &[u16],
+    table: &ShardedKmerTable,
+    adjacent_to_trusted: bool,
+    stats: &mut ReadEditStats,
+) -> bool {
+    let b_orig_raw = work[p];
+    if !is_acgt_ascii(b_orig_raw) {
+        return false;
+    }
+    let b_orig = b_orig_raw.to_ascii_uppercase();
+    let num_kmers = work.len() - k + 1;
+    let s_min = p.saturating_sub(k - 1);
+    let s_max = p.min(num_kmers - 1);
+    let at_read_end = p < k - 1 || p + (k - 1) >= work.len();
+
+    let mut passing: [(u8, u16); 3] = [(0, 0); 3];
+    let mut passing_len = 0usize;
+
+    for &alt in &[b'A', b'C', b'G', b'T'] {
+        if alt == b_orig {
+            continue;
+        }
+        work[p] = alt;
+
+        let mut max_consec = 0usize;
+        let mut cur_consec = 0usize;
+        let mut c_best = 0u16;
+
+        for s in s_min..=s_max {
+            let cnt = query_window_count(&work[s..s + k], table);
+            if cnt >= t_solid {
+                cur_consec += 1;
+                if cur_consec > max_consec {
+                    max_consec = cur_consec;
+                }
+                if cnt > c_best {
+                    c_best = cnt;
+                }
+            } else {
+                cur_consec = 0;
+            }
+        }
+
+        let corroborated =
+            max_consec >= 2 || (at_read_end && adjacent_to_trusted && max_consec >= 1);
+        if corroborated {
+            passing[passing_len] = (alt, c_best);
+            passing_len += 1;
+        }
+    }
+
+    work[p] = b_orig_raw;
+
+    if passing_len == 0 {
+        return false;
+    }
+    if passing_len > 1 {
+        stats.abstained_ambiguous += 1;
+        return false;
+    }
+
+    let (best_alt, c_best) = passing[0];
+    let c_orig_max = orig_counts[s_min..=s_max]
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let guard_thresh = 2u16.max(((0.05 * c_best as f64).floor()) as u16);
+    if c_orig_max >= 3 || c_orig_max >= guard_thresh {
+        stats.abstained_allele_guard += 1;
+        return false;
+    }
+
+    work[p] = best_alt;
+    true
+}
+
+/// Conservatively corrects substitution errors in a single read sequence using the
+/// frozen `ShardedKmerTable`.
+///
+/// Preserves read length (`out.len() == seq.len()`) and leaves unanchored reads
+/// untouched. Enforces `ALL_OR_NOTHING_EDIT_BUDGET`: if accepted edits exceed
+/// `max(2, seq.len() / 50)`, the entire read is reverted to `seq`.
+pub fn correct_read_seq(
+    seq: &[u8],
+    table: &ShardedKmerTable,
+    k: usize,
+    t_solid: u16,
+) -> (Vec<u8>, ReadEditStats) {
+    let mut stats = ReadEditStats::default();
+    if seq.len() < k || !(15..=31).contains(&k) || k % 2 == 0 {
+        return (seq.to_vec(), stats);
+    }
+
+    let orig_counts = compute_orig_counts(seq, table, k);
+    let Some((anchor_kmer_start, anchor_kmer_end)) = find_longest_anchor(&orig_counts, t_solid)
+    else {
+        return (seq.to_vec(), stats);
+    };
+
+    let anchor_base_start = anchor_kmer_start;
+    let anchor_base_end = anchor_kmer_end + k - 1;
+
+    let mut work = seq.to_vec();
+    let mut edits = 0usize;
+
+    // Extend left from anchor_base_start - 1 down to 0.
+    let mut trusted_left = anchor_base_start;
+    for p in (0..anchor_base_start).rev() {
+        let adj = p + 1 == trusted_left;
+        if evaluate_position(
+            &mut work,
+            p,
+            k,
+            t_solid,
+            &orig_counts,
+            table,
+            adj,
+            &mut stats,
+        ) {
+            edits += 1;
+        }
+        if adj && query_window_count(&work[p..p + k], table) >= t_solid {
+            trusted_left = p;
+        }
+    }
+
+    // Extend right from anchor_base_end + 1 to seq.len() - 1.
+    let mut trusted_right = anchor_base_end;
+    for p in (anchor_base_end + 1)..seq.len() {
+        let adj = p == trusted_right + 1;
+        if evaluate_position(
+            &mut work,
+            p,
+            k,
+            t_solid,
+            &orig_counts,
+            table,
+            adj,
+            &mut stats,
+        ) {
+            edits += 1;
+        }
+        if adj && query_window_count(&work[p + 1 - k..=p], table) >= t_solid {
+            trusted_right = p;
+        }
+    }
+
+    let max_edits = (seq.len() / 50).max(2);
+    if edits > max_edits {
+        stats.abstained_edit_budget += 1;
+        return (seq.to_vec(), stats);
+    }
+
+    stats.bases_modified = edits;
+    (work, stats)
+}
+
+/// Evaluates all reads in `arena` in parallel chunks and appends corrected reads
+/// into `dest` in exact read-ID order `0..arena.len()`.
+fn correct_arena_parallel(
+    arena: &BitSeqArena,
+    dest: &mut BitSeqArena,
+    table: &ShardedKmerTable,
+    k: usize,
+    t_solid: u16,
+    stats: &mut CorrectionStats,
+) {
+    const ARENA_CHUNK: usize = 512;
+    let n = arena.len();
+    for chunk_start in (0..n).step_by(ARENA_CHUNK) {
+        let chunk_end = (chunk_start + ARENA_CHUNK).min(n);
+        let results: Vec<(Vec<u8>, ReadEditStats)> = (chunk_start..chunk_end)
+            .into_par_iter()
+            .map(|id| {
+                let seq = arena.extract_ascii(id as u32);
+                correct_read_seq(&seq, table, k, t_solid)
+            })
+            .collect();
+
+        for (corrected, rstats) in results {
+            dest.push_seq(&corrected);
+            if rstats.bases_modified > 0 {
+                stats.reads_modified += 1;
+                stats.bases_modified += rstats.bases_modified;
+            }
+            stats.abstained_ambiguous += rstats.abstained_ambiguous;
+            stats.abstained_allele_guard += rstats.abstained_allele_guard;
+            stats.abstained_edit_budget += rstats.abstained_edit_budget;
+        }
+    }
+}
+
+/// Executes Pass 3 word-safe parallel substitution correction using a pre-built
+/// `ShardedKmerTable`, replacing `bank` atomically only after `ReadBank`
+/// pre-reservation succeeds.
+pub fn apply_pass3_correction(
+    bank: &mut ReadBank,
+    table: &ShardedKmerTable,
+    k: usize,
+    t_solid: u16,
+    max_incremental_bytes: usize,
+    stats: &mut CorrectionStats,
+) -> Result<(), BypassReason> {
+    let table_bytes = table.estimated_bytes();
+    let readbank_new_bytes = estimate_readbank_bytes(bank);
+    let pass3_budget = table_bytes
+        .saturating_add(readbank_new_bytes)
+        .saturating_add(WORKER_SCRATCH_BUDGET_BYTES)
+        .saturating_add(ALLOCATOR_HEADROOM_BYTES);
+
+    if table_bytes > MAX_TABLE_BYTES || pass3_budget > max_incremental_bytes {
+        return Err(BypassReason::ResourceBudget);
+    }
+
+    let mut new_bank =
+        ReadBank::try_with_capacity_matching(bank).map_err(|_| BypassReason::ResourceBudget)?;
+
+    correct_arena_parallel(
+        &bank.merged_reads,
+        &mut new_bank.merged_reads,
+        table,
+        k,
+        t_solid,
+        stats,
+    );
+    correct_arena_parallel(
+        &bank.pe_forward,
+        &mut new_bank.pe_forward,
+        table,
+        k,
+        t_solid,
+        stats,
+    );
+    correct_arena_parallel(
+        &bank.pe_reverse,
+        &mut new_bank.pe_reverse,
+        table,
+        k,
+        t_solid,
+        stats,
+    );
+
+    *bank = new_bank;
+    Ok(())
+}
+
+/// Core end-to-end M3 correction pipeline with configurable minimum trusted k-mer
+/// threshold for the post-counting spectrum collapse gate (`10_000` in production).
+pub fn correct_read_bank_with_spectrum_floor(
+    bank: &mut ReadBank,
+    estimate: &GenomeEstimate,
+    config: &CorrectionConfig,
+    min_trusted_kmers_gate: usize,
+) -> CorrectionStats {
+    let mut stats = CorrectionStats {
+        reads_total: bank.total_reads(),
+        ..Default::default()
+    };
+
+    let (_cov, _median_len, t_solid) = match evaluate_sample_gate(config, estimate, bank) {
+        Ok(v) => v,
+        Err(reason) => {
+            stats.bypass_reason = Some(reason);
+            return stats;
+        }
+    };
+    stats.t_solid = t_solid;
+
+    let expected_distinct = estimate.u_ge_1.max(bank.total_bases() as u64 / 4).max(1);
+    let (table, b1_bytes, b1_fill_ratio, b1_est_fpr) = match build_exact_kmer_table(
+        bank,
+        config.k_corr,
+        expected_distinct,
+        config.max_incremental_bytes,
+    ) {
+        Ok(res) => res,
+        Err(reason) => {
+            stats.bypass_reason = Some(reason);
+            return stats;
+        }
+    };
+
+    stats.b1_bytes = b1_bytes;
+    stats.b1_fill_ratio = b1_fill_ratio;
+    stats.b1_est_fpr = b1_est_fpr;
+    stats.candidate_kmers = table.len();
+    stats.table_bytes = table.estimated_bytes();
+    stats.trusted_kmers = table.count_trusted(t_solid);
+
+    // Post-counting spectrum collapse gate.
+    let trusted_ratio = stats.trusted_kmers as f64 / stats.candidate_kmers.max(1) as f64;
+    if stats.trusted_kmers < min_trusted_kmers_gate || trusted_ratio < 0.05 {
+        stats.bypass_reason = Some(BypassReason::SpectrumCollapse);
+        return stats;
+    }
+
+    if let Err(reason) = apply_pass3_correction(
+        bank,
+        &table,
+        config.k_corr,
+        t_solid,
+        config.max_incremental_bytes,
+        &mut stats,
+    ) {
+        stats.bypass_reason = Some(reason);
+        return stats;
+    }
+
+    stats
+}
+
+/// Production Stage 2.5 read error correction entry point.
+///
+/// Enforces all sample-level, resource-budget, and post-counting spectrum gates
+/// (`trusted_kmers >= 10_000` and `trusted / candidate >= 0.05`). Any bypass
+/// leaves `bank` 100% unmodified.
+pub fn correct_read_bank(
+    bank: &mut ReadBank,
+    estimate: &GenomeEstimate,
+    config: &CorrectionConfig,
+) -> CorrectionStats {
+    correct_read_bank_with_spectrum_floor(bank, estimate, config, 10_000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,20 +1003,20 @@ mod tests {
     #[test]
     fn test_pass1_pass2_exact_counting_and_rc_canonical() {
         let mut bank = ReadBank::new();
-        let seq = b"ACGTACGTACGTACGTACGTACGTACGTACGT"; // 32 bp
-        let rc = reverse_complement_ascii(seq);
+        let seq = gen_dna(32, 0x9999_1234); // 32 bp non-periodic
+        let rc = reverse_complement_ascii(&seq);
 
         // Push 5 forward copies and 3 reverse-complement copies (total 8x coverage).
         for _ in 0..5 {
-            bank.merged_reads.push_seq(seq);
+            bank.merged_reads.push_seq(&seq);
         }
         for _ in 0..3 {
             bank.pe_forward.push_seq(&rc);
         }
 
-        // Also push a singleton read with a unique k-mer.
-        let singleton = b"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"; // 32 bp
-        bank.pe_reverse.push_seq(singleton);
+        // Also push a singleton read with a unique non-periodic k-mer.
+        let singleton = gen_dna(32, 0xDEAD_BEEF_5678); // 32 bp non-periodic
+        bank.pe_reverse.push_seq(&singleton);
 
         let (table, b1_bytes, _fill, _fpr) =
             build_exact_kmer_table(&bank, 23, 1_000, DEFAULT_MAX_INCREMENTAL_BYTES)
@@ -627,5 +1041,360 @@ mod tests {
 
         let res = build_exact_kmer_table(&bank, 23, 1_000, 1024 * 1024);
         assert_eq!(res.unwrap_err(), BypassReason::ResourceBudget);
+    }
+
+    fn gen_dna(len: usize, seed: u64) -> Vec<u8> {
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        (0..len)
+            .map(|i| alphabet[(splitmix64(seed.wrapping_add(i as u64)) % 4) as usize])
+            .collect()
+    }
+
+    fn alt_base(b: u8) -> u8 {
+        match b {
+            b'A' => b'C',
+            b'C' => b'G',
+            b'G' => b'T',
+            _ => b'A',
+        }
+    }
+
+    fn insert_seq_kmers(table: &mut ShardedKmerTable, seq: &[u8], k: usize, count: u16) {
+        for w in seq.windows(k) {
+            let rk = RollingKmer::<u64>::from_ascii(w);
+            let (canon, _) = rk.canonical();
+            table.insert_for_test(canon, count);
+        }
+    }
+
+    fn make_high_cov_estimate(genome_size: u64, total_bases: u64) -> GenomeEstimate {
+        GenomeEstimate {
+            genome_size,
+            exact_read_pairs: (total_bases / 300) as usize,
+            total_bases,
+            median_read_len: 150,
+            max_read_len: 150,
+            estimated_cov: total_bases as f64 / genome_size as f64,
+            subsample_factor: 1.0,
+            kmers: vec![31, 51, 71, 91, 111],
+            confidence: EstimatorConfidence::High,
+            u_ge_1: genome_size,
+            u_ge_2: genome_size,
+            sample_kmer_depth: total_bases as f64 / genome_size as f64,
+            raw_genome_size: genome_size,
+            guard_triggered: false,
+        }
+    }
+
+    #[test]
+    fn test_known_truth_1_error_free_reads_zero_edits() {
+        let k = 23;
+        let t_solid = 5;
+        let truth = gen_dna(300, 0x1001);
+        let mut table = ShardedKmerTable::new();
+        insert_seq_kmers(&mut table, &truth, k, 50);
+
+        let read = &truth[50..200];
+        let (corrected, stats) = correct_read_seq(read, &table, k, t_solid);
+        assert_eq!(corrected, read);
+        assert_eq!(stats.bases_modified, 0);
+        assert_eq!(stats.abstained_ambiguous, 0);
+        assert_eq!(stats.abstained_allele_guard, 0);
+    }
+
+    #[test]
+    fn test_known_truth_2_isolated_substitution_error() {
+        let k = 23;
+        let t_solid = 5;
+        let truth = gen_dna(300, 0x1002);
+        let mut table = ShardedKmerTable::new();
+        insert_seq_kmers(&mut table, &truth, k, 50);
+
+        let mut read = truth[50..200].to_vec();
+        // Introduce 1 substitution error at interior position 35 (left of anchor) and 1 at 115 (right of anchor).
+        read[35] = alt_base(read[35]);
+        let (corrected_left, stats_left) = correct_read_seq(&read, &table, k, t_solid);
+        assert_eq!(corrected_left, &truth[50..200]);
+        assert_eq!(stats_left.bases_modified, 1);
+
+        let mut read_r = truth[50..200].to_vec();
+        read_r[115] = alt_base(read_r[115]);
+        let (corrected_right, stats_right) = correct_read_seq(&read_r, &table, k, t_solid);
+        assert_eq!(corrected_right, &truth[50..200]);
+        assert_eq!(stats_right.bases_modified, 1);
+    }
+
+    #[test]
+    fn test_known_truth_3_multiple_nearby_substitution_errors() {
+        let k = 23;
+        let t_solid = 5;
+        let truth = gen_dna(300, 0x1003);
+        let mut table = ShardedKmerTable::new();
+        insert_seq_kmers(&mut table, &truth, k, 60);
+
+        let mut read = truth[50..200].to_vec();
+        // Two nearby errors 6 bp apart on left side, both within k=23 of each other.
+        read[30] = alt_base(read[30]);
+        read[36] = alt_base(read[36]);
+        let (corrected, stats) = correct_read_seq(&read, &table, k, t_solid);
+        assert_eq!(corrected, &truth[50..200]);
+        assert_eq!(stats.bases_modified, 2);
+    }
+
+    #[test]
+    fn test_known_truth_4_read_end_errors() {
+        let k = 23;
+        let t_solid = 5;
+        let truth = gen_dna(300, 0x1004);
+        let mut table = ShardedKmerTable::new();
+        insert_seq_kmers(&mut table, &truth, k, 60);
+
+        let mut read = truth[50..200].to_vec();
+        read[0] = alt_base(read[0]);
+        let last = read.len() - 1;
+        read[last] = alt_base(read[last]);
+
+        let (corrected, stats) = correct_read_seq(&read, &table, k, t_solid);
+        assert_eq!(corrected, &truth[50..200]);
+        assert_eq!(stats.bases_modified, 2);
+    }
+
+    #[test]
+    fn test_known_truth_5_conflicting_ambiguous_candidates_abstain() {
+        let k = 23;
+        let t_solid = 5;
+        let truth = gen_dna(150, 0x1005);
+
+        // Two distinct valid haplotypes differing only at position 15 (within k-1 of 5' end,
+        // and also corroborated by >= 2 k-mers since pos 15 is covered by 16 k-mers).
+        let mut hap_a = truth.clone();
+        let mut hap_b = truth.clone();
+        hap_a[15] = b'A';
+        hap_b[15] = b'C';
+
+        let mut table = ShardedKmerTable::new();
+        insert_seq_kmers(&mut table, &hap_a, k, 50);
+        insert_seq_kmers(&mut table, &hap_b, k, 50);
+
+        // Read has 'G' (error) at position 15 -> both 'A' and 'C' are corroborated!
+        let mut read = truth.clone();
+        read[15] = b'G';
+        let (corrected, stats) = correct_read_seq(&read, &table, k, t_solid);
+        assert_eq!(corrected, read, "ambiguous candidate must abstain");
+        assert_eq!(stats.bases_modified, 0);
+        assert_eq!(stats.abstained_ambiguous, 1);
+    }
+
+    #[test]
+    fn test_known_truth_6_reverse_complement_canonical_equivalence() {
+        let k = 23;
+        let t_solid = 5;
+        let truth = gen_dna(200, 0x1006);
+        let mut table = ShardedKmerTable::new();
+        // Insert forward strand k-mers only; canonicalization must match RC reads.
+        insert_seq_kmers(&mut table, &truth, k, 40);
+
+        let rc_truth = reverse_complement_ascii(&truth[20..170]);
+        let mut rc_read = rc_truth.clone();
+        rc_read[25] = alt_base(rc_read[25]);
+
+        let (corrected, stats) = correct_read_seq(&rc_read, &table, k, t_solid);
+        assert_eq!(corrected, rc_truth);
+        assert_eq!(stats.bases_modified, 1);
+    }
+
+    #[test]
+    fn test_known_truth_7_authentic_paralog_5x_vs_100x_abstains() {
+        let k = 23;
+        let t_solid = 10;
+        let homolog_100x = gen_dna(150, 0x1007);
+        let mut paralog_5x = homolog_100x.clone();
+        paralog_5x[30] = alt_base(paralog_5x[30]);
+
+        let mut table = ShardedKmerTable::new();
+        // Insert paralog first so shared flanking k-mers retain 100x homolog depth,
+        // while paralog-specific k-mers spanning pos 30 have 5x support (< t_solid = 10, >= 3).
+        insert_seq_kmers(&mut table, &paralog_5x, k, 5);
+        insert_seq_kmers(&mut table, &homolog_100x, k, 100);
+
+        let (corrected, stats) = correct_read_seq(&paralog_5x, &table, k, t_solid);
+        assert_eq!(
+            corrected, paralog_5x,
+            "authentic 5x paralog must not be overwritten by 100x homolog"
+        );
+        assert_eq!(stats.bases_modified, 0);
+        assert_eq!(stats.abstained_allele_guard, 1);
+    }
+
+    #[test]
+    fn test_known_truth_8_low_copy_replicon_5x_plasmid_retained() {
+        let k = 23;
+        let t_solid = 5;
+        let chrom_100x = gen_dna(200, 0x1008_A);
+        let plasmid_5x = gen_dna(150, 0x1008_B);
+
+        let mut table = ShardedKmerTable::new();
+        insert_seq_kmers(&mut table, &chrom_100x, k, 100);
+        insert_seq_kmers(&mut table, &plasmid_5x, k, 5);
+
+        // Error-free 5x plasmid read must be 100% retained (0 edits).
+        let (corrected, stats) = correct_read_seq(&plasmid_5x, &table, k, t_solid);
+        assert_eq!(corrected, plasmid_5x);
+        assert_eq!(stats.bases_modified, 0);
+
+        // Even an isolated error on the 5x plasmid can be corrected if corroborated at >= t_solid = 5.
+        let mut plasmid_err = plasmid_5x.clone();
+        plasmid_err[15] = alt_base(plasmid_err[15]);
+        let (corrected_err, stats_err) = correct_read_seq(&plasmid_err, &table, k, t_solid);
+        assert_eq!(corrected_err, plasmid_5x);
+        assert_eq!(stats_err.bases_modified, 1);
+    }
+
+    #[test]
+    fn test_known_truth_9_mixed_local_coverage() {
+        let k = 23;
+        let t_solid = 6;
+        let seq = gen_dna(150, 0x1009);
+        let mut table = ShardedKmerTable::new();
+        // Left half at 15x, right half at 120x.
+        insert_seq_kmers(&mut table, &seq[..90], k, 15);
+        insert_seq_kmers(&mut table, &seq[60..], k, 120);
+
+        // Error in 15x region and error in 120x region (far enough apart to leave anchor).
+        let mut read = seq.clone();
+        read[10] = alt_base(read[10]);
+        read[135] = alt_base(read[135]);
+        let (corrected, stats) = correct_read_seq(&read, &table, k, t_solid);
+        assert_eq!(corrected, seq);
+        assert_eq!(stats.bases_modified, 2);
+    }
+
+    #[test]
+    fn test_known_truth_10_all_or_nothing_edit_budget_reverts() {
+        let k = 23;
+        let t_solid = 5;
+        let truth = gen_dna(150, 0x100A);
+        let mut table = ShardedKmerTable::new();
+        insert_seq_kmers(&mut table, &truth, k, 60);
+
+        // max_edits for 150 bp is max(2, 150/50) = 3.
+        // Place 4 well-separated errors outside a central anchor [45..105]:
+        // 10, 35 (left) and 115, 140 (right).
+        let mut read = truth.clone();
+        for &pos in &[10usize, 35, 115, 140] {
+            read[pos] = alt_base(read[pos]);
+        }
+
+        let (corrected, stats) = correct_read_seq(&read, &table, k, t_solid);
+        assert_eq!(
+            corrected, read,
+            "exceeding ALL_OR_NOTHING_EDIT_BUDGET must revert the entire read"
+        );
+        assert_eq!(stats.bases_modified, 0);
+        assert_eq!(stats.abstained_edit_budget, 1);
+    }
+
+    #[test]
+    fn test_known_truth_11_and_12_determinism_t4_vs_t8_and_pe_correspondence() {
+        let genome = gen_dna(2_000, 0x100B);
+        let mut bank = ReadBank::new();
+
+        // Populate merged_reads and paired-end pe_forward/pe_reverse (150 bp each) at ~50x.
+        for rep in 0..20usize {
+            for offset in (0..=(genome.len() - 150)).step_by(30) {
+                let mut r_merged = genome[offset..offset + 150].to_vec();
+                if rep == 0 && offset == 60 {
+                    r_merged[20] = alt_base(r_merged[20]);
+                }
+                bank.merged_reads.push_seq(&r_merged);
+
+                let mut r1 = genome[offset..offset + 150].to_vec();
+                let rc_offset = (offset + 150).min(genome.len() - 150);
+                let mut r2 = reverse_complement_ascii(&genome[rc_offset..rc_offset + 150]);
+                if rep == 1 && offset == 90 {
+                    r1[10] = alt_base(r1[10]);
+                    r2[140] = alt_base(r2[140]);
+                }
+                bank.pe_forward.push_seq(&r1);
+                bank.pe_reverse.push_seq(&r2);
+            }
+        }
+
+        let estimate = make_high_cov_estimate(genome.len() as u64, bank.total_bases() as u64);
+        let config = CorrectionConfig {
+            mode: CorrectionMode::Auto,
+            k_corr: 23,
+            max_incremental_bytes: DEFAULT_MAX_INCREMENTAL_BYTES,
+            min_cov_gate: 40.0,
+            min_trusted_count: None,
+        };
+
+        let mut bank_t4 = bank.clone();
+        let pool4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let stats_t4 = pool4.install(|| {
+            correct_read_bank_with_spectrum_floor(&mut bank_t4, &estimate, &config, 500)
+        });
+
+        let mut bank_t8 = bank.clone();
+        let pool8 = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap();
+        let stats_t8 = pool8.install(|| {
+            correct_read_bank_with_spectrum_floor(&mut bank_t8, &estimate, &config, 500)
+        });
+
+        assert_eq!(stats_t4.bypass_reason, None);
+        assert_eq!(stats_t4, stats_t8, "-t 4 and -t 8 stats must be identical");
+        assert_eq!(
+            bank_t4, bank_t8,
+            "-t 4 and -t 8 ReadBanks must be bit-identical"
+        );
+        assert_eq!(stats_t4.reads_modified, 3);
+        assert_eq!(stats_t4.bases_modified, 3);
+
+        // Scenario 12: pe_forward / pe_reverse 1:1 correspondence & exact length preservation.
+        assert_eq!(bank_t4.merged_reads.len(), bank.merged_reads.len());
+        assert_eq!(bank_t4.pe_forward.len(), bank.pe_forward.len());
+        assert_eq!(bank_t4.pe_reverse.len(), bank.pe_reverse.len());
+        assert_eq!(bank_t4.pe_forward.len(), bank_t4.pe_reverse.len());
+        for id in 0..bank_t4.pe_forward.len() as u32 {
+            assert_eq!(bank_t4.pe_forward.get_len(id), bank.pe_forward.get_len(id));
+            assert_eq!(bank_t4.pe_reverse.get_len(id), bank.pe_reverse.get_len(id));
+        }
+    }
+
+    #[test]
+    fn test_known_truth_13_resource_budget_bypass_leaves_readbank_unmodified() {
+        let genome = gen_dna(2_000, 0x100D);
+        let mut bank = ReadBank::new();
+        for _ in 0..20 {
+            for offset in (0..=(genome.len() - 150)).step_by(50) {
+                let mut r = genome[offset..offset + 150].to_vec();
+                r[15] = alt_base(r[15]);
+                bank.merged_reads.push_seq(&r);
+            }
+        }
+        let bank_before = bank.clone();
+        let estimate = make_high_cov_estimate(genome.len() as u64, bank.total_bases() as u64);
+        let config = CorrectionConfig {
+            mode: CorrectionMode::Auto,
+            k_corr: 23,
+            max_incremental_bytes: 1024 * 1024, // 1 MiB -> must trigger ResourceBudget bypass
+            min_cov_gate: 40.0,
+            min_trusted_count: None,
+        };
+
+        let stats = correct_read_bank(&mut bank, &estimate, &config);
+        assert_eq!(stats.bypass_reason, Some(BypassReason::ResourceBudget));
+        assert_eq!(stats.reads_modified, 0);
+        assert_eq!(stats.bases_modified, 0);
+        assert_eq!(
+            bank, bank_before,
+            "bypass must leave ReadBank 100% unmodified"
+        );
     }
 }
