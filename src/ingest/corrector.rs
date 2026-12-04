@@ -27,13 +27,13 @@ pub const NUM_SHARDS: usize = 64;
 pub const CHUNK_FLUSH_KEYS: usize = 1_000_000;
 
 /// Hard budget constants (bytes) from the M3 Correction Architecture Contract.
-pub const MAX_B1_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_B1_BYTES: usize = 96 * 1024 * 1024;
 pub const CHUNK_BUFFER_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 pub const PASS3_CHUNK_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 pub const WORKER_SCRATCH_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 pub const ALLOCATOR_HEADROOM_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_TABLE_BYTES: usize = 360 * 1024 * 1024;
-pub const DEFAULT_MAX_INCREMENTAL_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_TABLE_BYTES: usize = 384 * 1024 * 1024;
+pub const DEFAULT_MAX_INCREMENTAL_BYTES: usize = 640 * 1024 * 1024;
 
 /// Number of hash probes per key inside each 64-byte (512-bit) Bloom block.
 const BLOOM_K_HASHES: usize = 5;
@@ -821,7 +821,7 @@ fn evaluate_position(
         .max()
         .unwrap_or(0);
     let guard_thresh = 2u16.max(((0.10 * c_best as f64).floor()) as u16);
-    if c_orig_min >= 3 || c_orig_max >= guard_thresh {
+    if c_orig_min >= 5 || c_orig_max >= guard_thresh {
         stats.abstained_allele_guard += 1;
         return false;
     }
@@ -851,9 +851,10 @@ fn find_all_anchors(orig_counts: &[u16], t_solid: u16) -> Vec<(usize, usize)> {
 /// Conservatively corrects substitution errors in a single read sequence using the
 /// frozen `ShardedKmerTable`.
 ///
-/// Preserves read length (`out.len() == seq.len()`) and leaves unanchored reads
-/// untouched. Enforces `ALL_OR_NOTHING_EDIT_BUDGET`: if accepted edits exceed
-/// `max(4, seq.len() / 25)`, the entire read is reverted to `seq`.
+/// Preserves read length (`out.len() == seq.len()`). If no trusted k-mer exists
+/// initially, attempts a conservative unanchored seed rescue requiring `>= 2`
+/// consecutive trusted k-mers from a single unique edit. Caps edits per read at
+/// `max(5, seq.len() / 15)` (stopping when reached while keeping verified edits).
 pub fn correct_read_seq(
     seq: &[u8],
     table: &ShardedKmerTable,
@@ -866,34 +867,72 @@ pub fn correct_read_seq(
     }
 
     let orig_counts = compute_orig_counts(seq, table, k);
-    let Some((anchor_kmer_start, anchor_kmer_end)) = find_longest_anchor(&orig_counts, t_solid)
-    else {
-        return (seq.to_vec(), stats);
-    };
-
-    let anchor_base_start = anchor_kmer_start;
-    let anchor_base_end = anchor_kmer_end + k - 1;
-
+    let max_edits = (seq.len() / 15).max(5);
     let mut work = seq.to_vec();
     let mut evaluated = vec![false; seq.len()];
     let mut edits = 0usize;
 
+    let (anchor_kmer_start, anchor_kmer_end, cur_counts) =
+        if let Some((s, e)) = find_longest_anchor(&orig_counts, t_solid) {
+            (s, e, orig_counts.clone())
+        } else {
+            // Unanchored read rescue: scan for a single edit creating >= 2 consecutive
+            // trusted k-mers (`adjacent_to_trusted = false` enforces `max_consec >= 2`).
+            let mut rescued = false;
+            for p in 0..seq.len() {
+                evaluated[p] = true;
+                if evaluate_position(
+                    &mut work,
+                    p,
+                    k,
+                    t_solid,
+                    &orig_counts,
+                    table,
+                    false,
+                    &mut stats,
+                ) {
+                    edits += 1;
+                    rescued = true;
+                    break;
+                }
+            }
+            if !rescued {
+                return (seq.to_vec(), stats);
+            }
+            let cur_counts = compute_orig_counts(&work, table, k);
+            let Some((s, e)) = find_longest_anchor(&cur_counts, t_solid) else {
+                stats.bases_modified = edits;
+                return (work, stats);
+            };
+            (s, e, cur_counts)
+        };
+
+    let anchor_base_start = anchor_kmer_start;
+    let anchor_base_end = anchor_kmer_end + k - 1;
+
     // Pass 1: Extend left from primary anchor_base_start - 1 down to 0.
     let mut trusted_left = anchor_base_start;
     for p in (0..anchor_base_start).rev() {
+        if edits >= max_edits {
+            stats.abstained_edit_budget += 1;
+            stats.bases_modified = edits;
+            return (work, stats);
+        }
         let adj = p + 1 == trusted_left;
-        evaluated[p] = true;
-        if evaluate_position(
-            &mut work,
-            p,
-            k,
-            t_solid,
-            &orig_counts,
-            table,
-            adj,
-            &mut stats,
-        ) {
-            edits += 1;
+        if !evaluated[p] {
+            evaluated[p] = true;
+            if evaluate_position(
+                &mut work,
+                p,
+                k,
+                t_solid,
+                &orig_counts,
+                table,
+                adj,
+                &mut stats,
+            ) {
+                edits += 1;
+            }
         }
         if adj && query_window_count(&work[p..p + k], table) >= t_solid {
             trusted_left = p;
@@ -903,19 +942,26 @@ pub fn correct_read_seq(
     // Pass 1: Extend right from primary anchor_base_end + 1 to seq.len() - 1.
     let mut trusted_right = anchor_base_end;
     for p in (anchor_base_end + 1)..seq.len() {
+        if edits >= max_edits {
+            stats.abstained_edit_budget += 1;
+            stats.bases_modified = edits;
+            return (work, stats);
+        }
         let adj = p == trusted_right + 1;
-        evaluated[p] = true;
-        if evaluate_position(
-            &mut work,
-            p,
-            k,
-            t_solid,
-            &orig_counts,
-            table,
-            adj,
-            &mut stats,
-        ) {
-            edits += 1;
+        if !evaluated[p] {
+            evaluated[p] = true;
+            if evaluate_position(
+                &mut work,
+                p,
+                k,
+                t_solid,
+                &orig_counts,
+                table,
+                adj,
+                &mut stats,
+            ) {
+                edits += 1;
+            }
         }
         if adj && query_window_count(&work[p + 1 - k..=p], table) >= t_solid {
             trusted_right = p;
@@ -924,10 +970,10 @@ pub fn correct_read_seq(
 
     // Pass 2: If any k-mers remain untrusted and secondary anchors exist, extend
     // from each remaining trusted anchor for any not-yet-evaluated positions.
-    let anchors = find_all_anchors(&orig_counts, t_solid);
+    let anchors = find_all_anchors(&cur_counts, t_solid);
     if anchors.len() > 1 {
-        let cur_counts = compute_orig_counts(&work, table, k);
-        let has_untrusted = cur_counts.iter().any(|&c| c < t_solid);
+        let post_counts = compute_orig_counts(&work, table, k);
+        let has_untrusted = post_counts.iter().any(|&c| c < t_solid);
         if has_untrusted {
             for &(ak_start, ak_end) in &anchors {
                 if ak_start == anchor_kmer_start && ak_end == anchor_kmer_end {
@@ -938,6 +984,11 @@ pub fn correct_read_seq(
 
                 let mut t_left = b_start;
                 for p in (0..b_start).rev() {
+                    if edits >= max_edits {
+                        stats.abstained_edit_budget += 1;
+                        stats.bases_modified = edits;
+                        return (work, stats);
+                    }
                     let adj = p + 1 == t_left;
                     if !evaluated[p] {
                         evaluated[p] = true;
@@ -963,6 +1014,11 @@ pub fn correct_read_seq(
 
                 let mut t_right = b_end;
                 for p in (b_end + 1)..seq.len() {
+                    if edits >= max_edits {
+                        stats.abstained_edit_budget += 1;
+                        stats.bases_modified = edits;
+                        return (work, stats);
+                    }
                     let adj = p == t_right + 1;
                     if !evaluated[p] {
                         evaluated[p] = true;
@@ -987,12 +1043,6 @@ pub fn correct_read_seq(
                 }
             }
         }
-    }
-
-    let max_edits = (seq.len() / 25).max(4);
-    if edits > max_edits {
-        stats.abstained_edit_budget += 1;
-        return (seq.to_vec(), stats);
     }
 
     stats.bases_modified = edits;
@@ -1471,21 +1521,38 @@ mod tests {
         let mut table = ShardedKmerTable::new();
         insert_seq_kmers(&mut table, &truth, k, 60);
 
-        // max_edits for 150 bp is max(4, 150/25) = 6.
-        // Place 7 well-separated errors outside a central anchor [60..100]:
-        // 5, 20, 35, 50 (left) and 110, 125, 140 (right).
+        // max_edits for 150 bp is max(5, 150/15) = 10.
+        // Place 11 well-separated errors outside a central anchor [65..95]:
+        // 5, 17, 29, 41, 53, 60 (left) and 100, 110, 120, 130, 140 (right).
         let mut read = truth.clone();
-        for &pos in &[5usize, 20, 35, 50, 110, 125, 140] {
+        for &pos in &[5usize, 17, 29, 41, 53, 60, 100, 110, 120, 130, 140] {
             read[pos] = alt_base(read[pos]);
         }
 
         let (corrected, stats) = correct_read_seq(&read, &table, k, t_solid);
-        assert_eq!(
-            corrected, read,
-            "exceeding ALL_OR_NOTHING_EDIT_BUDGET must revert the entire read"
-        );
-        assert_eq!(stats.bases_modified, 0);
+        assert_eq!(stats.bases_modified, 10, "must stop at max_edits=10");
         assert_eq!(stats.abstained_edit_budget, 1);
+        assert_ne!(corrected, read, "verified edits up to cap must be kept");
+    }
+
+    #[test]
+    fn test_unanchored_read_rescue() {
+        let k = 23;
+        let t_solid = 5;
+        let truth = gen_dna(100, 0x100F);
+        let mut table = ShardedKmerTable::new();
+        insert_seq_kmers(&mut table, &truth, k, 60);
+
+        // Errors spaced < 23 bp apart across the whole 100 bp read (0 trusted 23-mers initially!):
+        // positions 18, 38, 58, 78 -> max gap is 20 bp < 23!
+        let mut read = truth.clone();
+        for &pos in &[18usize, 38, 58, 78] {
+            read[pos] = alt_base(read[pos]);
+        }
+
+        let (corrected, stats) = correct_read_seq(&read, &table, k, t_solid);
+        assert_eq!(corrected, truth);
+        assert_eq!(stats.bases_modified, 4);
     }
 
     #[test]
