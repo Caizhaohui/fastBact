@@ -9,6 +9,8 @@
 //! Compacts sequences into `Vec<u64>` (32 bases per word) with zero per-read
 //! heap allocations.
 
+use std::fmt;
+
 /// 2-bit DNA encoding: A = 0b00, C = 0b01, G = 0b10, T = 0b11
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -112,6 +114,37 @@ pub static TWO_BIT_TO_ASCII: [u8; 4] = [b'A', b'C', b'G', b'T'];
 pub fn is_acgt_ascii(b: u8) -> bool {
     matches!(b, b'A' | b'a' | b'C' | b'c' | b'G' | b'g' | b'T' | b't')
 }
+
+/// Why [`BitSeqArena::overwrite_seq_checked`] refused a writeback.
+/// The arena is never modified when this is returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverwriteSeqError {
+    /// `ascii.len()` differs from the stored length of sequence `id`.
+    LengthMismatch {
+        id: u32,
+        got: usize,
+        expected: usize,
+    },
+    /// `ascii` holds a byte that is not `A/C/G/T` (either case) at `pos`.
+    NonAcgtByte { id: u32, pos: usize, byte: u8 },
+}
+
+impl fmt::Display for OverwriteSeqError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LengthMismatch { id, got, expected } => write!(
+                f,
+                "overwrite_seq_checked length mismatch for id {id}: got {got}, expected {expected}"
+            ),
+            Self::NonAcgtByte { id, pos, byte } => write!(
+                f,
+                "overwrite_seq_checked non-ACGT byte for id {id} at pos {pos}: {byte:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OverwriteSeqError {}
 
 /// Reverse-complements an ASCII DNA slice, allocating a new `Vec<u8>`.
 ///
@@ -288,23 +321,40 @@ impl BitSeqArena {
         id
     }
 
-    /// Overwrites sequence `id` in-place with an equal-length ASCII DNA slice.
+    /// Overwrites sequence `id` in-place with an equal-length ASCII DNA slice, refusing
+    /// anything that is not strictly length-preserving ACGT.
     ///
-    /// Panics if `ascii.len() != self.lengths[id as usize] as usize`.
+    /// Unlike [`BitSeqArena::push_seq`], an ambiguous base is never aliased to `A`
+    /// (M1B-01, `FB-AUD-003.1`): a corrected read may only carry concrete alleles the
+    /// corrector actually decided on, so a non-ACGT byte is an error rather than an `A`.
     /// Neighboring sequences sharing a `u64` word are left untouched.
-    pub fn overwrite_seq(&mut self, id: u32, ascii: &[u8]) {
+    ///
+    /// # Errors
+    /// Returns [`OverwriteSeqError::LengthMismatch`] if `ascii.len()` differs from the
+    /// stored length of `id`, or [`OverwriteSeqError::NonAcgtByte`] for the first byte
+    /// outside `A/C/G/T` (either case). The whole slice is validated before the first
+    /// word is written, so a rejected call leaves the arena unmodified.
+    pub fn overwrite_seq_checked(
+        &mut self,
+        id: u32,
+        ascii: &[u8],
+    ) -> Result<(), OverwriteSeqError> {
         let seq_len = self.lengths[id as usize] as usize;
-        assert_eq!(
-            ascii.len(),
-            seq_len,
-            "overwrite_seq length mismatch for id {}: got {}, expected {}",
-            id,
-            ascii.len(),
-            seq_len
-        );
-        if seq_len == 0 {
-            return;
+        if ascii.len() != seq_len {
+            return Err(OverwriteSeqError::LengthMismatch {
+                id,
+                got: ascii.len(),
+                expected: seq_len,
+            });
         }
+        if let Some(pos) = ascii.iter().position(|&b| !is_acgt_ascii(b)) {
+            return Err(OverwriteSeqError::NonAcgtByte {
+                id,
+                pos,
+                byte: ascii[pos],
+            });
+        }
+
         let start_pos = self.offsets[id as usize];
         for (i, &b) in ascii.iter().enumerate() {
             let gpos = start_pos + i as u64;
@@ -313,6 +363,7 @@ impl BitSeqArena {
             let code = ASCII_TO_2BIT[b as usize] as u64;
             self.data[word_idx] = (self.data[word_idx] & !(0b11u64 << shift)) | (code << shift);
         }
+        Ok(())
     }
 
     /// Checked append of an ASCII DNA sequence into the 2-bit arena
@@ -729,15 +780,69 @@ mod tests {
     }
 
     #[test]
-    fn test_overwrite_seq_preserves_neighbors() {
+    fn test_overwrite_seq_checked_preserves_neighbors() {
         let mut arena = BitSeqArena::new();
         let id0 = arena.push_seq(b"AAAAACCCCC");
         let id1 = arena.push_seq(b"GGGGTTTTAA");
         let id2 = arena.push_seq(b"ACACACACAC");
 
-        arena.overwrite_seq(id1, b"TTTTGGGGCC");
+        // All three reads share one u64 word; lowercase acgt is accepted and packs uppercase.
+        arena
+            .overwrite_seq_checked(id1, b"ttttggggcc")
+            .expect("equal-length ACGT must be written back");
         assert_eq!(arena.extract_ascii(id0), b"AAAAACCCCC");
         assert_eq!(arena.extract_ascii(id1), b"TTTTGGGGCC");
         assert_eq!(arena.extract_ascii(id2), b"ACACACACAC");
+    }
+
+    // ------------------------------------------------------------------
+    // M3 code review of 64befe4: the in-place writeback used by Stage 2.5 must
+    // reject non-ACGT input instead of silently aliasing it to `A`.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_overwrite_seq_checked_rejects_non_acgt_without_mutating() {
+        let mut arena = BitSeqArena::new();
+        let _id0 = arena.push_seq(b"AAAAACCCCC");
+        let id1 = arena.push_seq(b"GGGGTTTTAA");
+        let _id2 = arena.push_seq(b"ACACACACAC");
+        let before = arena.clone();
+
+        // `N`, an IUPAC code, a padding dot, NUL and a gap character are all refused ...
+        for (byte, pos) in [(b'N', 4), (b'R', 4), (b'.', 4), (b'\0', 4), (b'-', 0)] {
+            let mut seq = b"TTTTGGGGCC".to_vec();
+            seq[pos] = byte;
+            assert_eq!(
+                arena.overwrite_seq_checked(id1, &seq),
+                Err(OverwriteSeqError::NonAcgtByte { id: id1, pos, byte }),
+                "{:?} must be rejected instead of aliasing to A",
+                byte as char
+            );
+            // ... atomically: neither the target read nor its word-sharing neighbors change,
+            // even though every byte before `pos` was valid.
+            assert_eq!(
+                arena, before,
+                "a rejected writeback must not touch the arena"
+            );
+        }
+    }
+
+    #[test]
+    fn test_overwrite_seq_checked_rejects_length_mismatch_without_mutating() {
+        let mut arena = BitSeqArena::new();
+        let id = arena.push_seq(b"GGGGTTTTAA");
+        let before = arena.clone();
+
+        for got in [b"TTTTGGGG".as_slice(), b"TTTTGGGGCCA"] {
+            assert_eq!(
+                arena.overwrite_seq_checked(id, got),
+                Err(OverwriteSeqError::LengthMismatch {
+                    id,
+                    got: got.len(),
+                    expected: 10
+                })
+            );
+            assert_eq!(arena, before);
+        }
     }
 }

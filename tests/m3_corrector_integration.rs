@@ -246,16 +246,14 @@ impl SyntheticReads {
         match pattern {
             ErrorPattern::None => Vec::new(),
             ErrorPattern::Start => self.take_free_site(origin, 0..5, 0).into_iter().collect(),
-            ErrorPattern::End => {
-                self.take_free_site(origin, READ_LEN - 5..READ_LEN, 1)
-                    .into_iter()
-                    .collect()
-            }
-            ErrorPattern::Interior => {
-                self.take_free_site(origin, 10..READ_LEN - 10, 2)
-                    .into_iter()
-                    .collect()
-            }
+            ErrorPattern::End => self
+                .take_free_site(origin, READ_LEN - 5..READ_LEN, 1)
+                .into_iter()
+                .collect(),
+            ErrorPattern::Interior => self
+                .take_free_site(origin, 10..READ_LEN - 10, 2)
+                .into_iter()
+                .collect(),
             ErrorPattern::Pair => {
                 // Both errors must land on free sites, so the first position
                 // drives the search and the second (6 bp on) is claimed with it.
@@ -307,11 +305,16 @@ impl SyntheticReads {
                 } else {
                     ErrorPattern::None
                 };
-                self.push(pool, &truth, pattern, Origin {
-                    start: offset,
-                    len: genome.len(),
-                    reverse: false,
-                });
+                self.push(
+                    pool,
+                    &truth,
+                    pattern,
+                    Origin {
+                        start: offset,
+                        len: genome.len(),
+                        reverse: false,
+                    },
+                );
             }
         }
     }
@@ -401,7 +404,12 @@ fn reconcile(reads: &SyntheticReads, corrected: &ReadBank) -> Reconciliation {
         let truth = &reads.truths[idx];
         let before = reads.read_in(&reads.bank, idx);
         let after = reads.read_in(corrected, idx);
-        assert_eq!(after.len(), truth.len(), "read {} length must be preserved", idx);
+        assert_eq!(
+            after.len(),
+            truth.len(),
+            "read {} length must be preserved",
+            idx
+        );
 
         if !reads.injected[idx].is_empty() {
             r.reads_with_errors += 1;
@@ -559,7 +567,10 @@ fn test_mode_gates_off_auto_30x_bypass_50x_apply_on_30x_apply() {
         low.bank.total_bases() as f64 / g as f64,
         high.bank.total_bases() as f64 / g as f64,
     );
-    assert!((29.0..31.0).contains(&cov_low), "30x fixture is {cov_low:.2}x");
+    assert!(
+        (29.0..31.0).contains(&cov_low),
+        "30x fixture is {cov_low:.2}x"
+    );
     assert!(
         (49.0..51.0).contains(&cov_high),
         "50x fixture is {cov_high:.2}x"
@@ -600,19 +611,8 @@ fn test_mode_gates_off_auto_30x_bypass_50x_apply_on_30x_apply() {
     // ... but never an Unreliable one.
     let mut est_unreliable = est_low.clone();
     est_unreliable.confidence = EstimatorConfidence::Unreliable;
-    let (out, stats) = stage_2_5(
-        low.bank.clone(),
-        CorrectionMode::On,
-        &est_unreliable,
-        g,
-        4,
-    );
-    assert_bypassed(
-        &low.bank,
-        &out,
-        &stats,
-        BypassReason::UnreliableConfidence,
-    );
+    let (out, stats) = stage_2_5(low.bank.clone(), CorrectionMode::On, &est_unreliable, g, 4);
+    assert_bypassed(&low.bank, &out, &stats, BypassReason::UnreliableConfidence);
 }
 
 // ---------------------------------------------------------------------------
@@ -861,9 +861,8 @@ fn test_multi_replicon_retention_100x_chrom_5x_plasmid_5x_minority_snp() {
 #[test]
 fn test_cli_read_correction_parses_off_auto_on() {
     let required = ["fastBact", "-1", "r1.fq.gz", "-2", "r2.fq.gz"];
-    let parse = |extra: &[&str]| {
-        Cli::try_parse_from(required.iter().copied().chain(extra.iter().copied()))
-    };
+    let parse =
+        |extra: &[&str]| Cli::try_parse_from(required.iter().copied().chain(extra.iter().copied()));
 
     // Omitting the flag keeps correction off (zero-overhead default).
     let cli = parse(&[]).expect("minimal invocation must parse");
@@ -882,8 +881,7 @@ fn test_cli_read_correction_parses_off_auto_on() {
         assert_eq!(CorrectionMode::from(cli.read_correction), mode);
 
         let joined = format!("--read-correction={text}");
-        let cli = parse(&[joined.as_str()])
-            .unwrap_or_else(|e| panic!("{joined} must parse: {e}"));
+        let cli = parse(&[joined.as_str()]).unwrap_or_else(|e| panic!("{joined} must parse: {e}"));
         assert_eq!(cli.read_correction, arg);
     }
 

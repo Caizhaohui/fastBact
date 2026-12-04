@@ -38,6 +38,11 @@ pub const DEFAULT_MAX_INCREMENTAL_BYTES: usize = 512 * 1024 * 1024;
 /// Per-shard unsorted key threshold before in-place `sort_unstable` + `dedup` in Pass 1.
 const SHARD_DEDUP_THRESHOLD: usize = 65_536;
 
+/// Per-shard pre-allocation of the streaming chunk buffers: an even 1/64 share of
+/// `CHUNK_FLUSH_KEYS` keys plus a small margin. Every shard buffer is shrunk back to this
+/// after a flush, so no shard carries a grown capacity from one chunk into the next.
+const CHUNK_KEYS_PER_SHARD: usize = CHUNK_FLUSH_KEYS / NUM_SHARDS + 64;
+
 /// Number of hash probes per key inside each 64-byte (512-bit) Bloom block.
 const BLOOM_K_HASHES: usize = 5;
 
@@ -520,9 +525,30 @@ pub fn plan_b1_bytes(
     Ok(aligned)
 }
 
+/// Capacity a `Vec<u64>` holds after `try_reserve(additional)`: std's amortized growth doubles
+/// the current capacity, or takes exactly `len + additional` if that is larger, and never
+/// allocates below 4 elements. Lets the Pass 1 budget check size a reservation before the
+/// allocation happens; `test_amortized_capacity_projection_matches_vec_try_reserve` pins this
+/// against the real `Vec`.
+#[inline]
+fn amortized_capacity(capacity: usize, len: usize, additional: usize) -> usize {
+    let required = len.saturating_add(additional);
+    if required > capacity {
+        capacity.saturating_mul(2).max(required).max(4)
+    } else {
+        capacity
+    }
+}
+
 /// Streams canonical `u64` k-mers from `bank` in deterministic read-ID order
 /// (`merged_reads`, `pe_forward`, `pe_reverse`), flushing chunks of up to
-/// `CHUNK_FLUSH_KEYS` keys to `on_chunk`.
+/// `CHUNK_FLUSH_KEYS` keys — or of `CHUNK_BUFFER_BUDGET_BYTES` of reserved buffer,
+/// whichever is reached first — to `on_chunk`.
+///
+/// A chunk whose keys concentrate in a few shards grows only those buffers, so after every
+/// flush each buffer is shrunk back to its `CHUNK_KEYS_PER_SHARD` share: the 64 buffers never
+/// carry capacity over from one chunk to the next and stay within `CHUNK_BUFFER_BUDGET_BYTES`
+/// (contract §2).
 fn stream_bank_kmers_chunked<F>(
     bank: &ReadBank,
     k: usize,
@@ -532,9 +558,12 @@ where
     F: FnMut(&[Vec<u64>]) -> Result<(), BypassReason>,
 {
     let mut shard_chunks: Vec<Vec<u64>> = (0..NUM_SHARDS)
-        .map(|_| Vec::with_capacity(CHUNK_FLUSH_KEYS / NUM_SHARDS + 64))
+        .map(|_| Vec::with_capacity(CHUNK_KEYS_PER_SHARD))
         .collect();
     let mut chunk_keys = 0usize;
+    // Capacity the 64 buffers hold for the chunk in progress, in keys. Buffers only ever grow
+    // between two flushes, so this is maintained in O(1) per pushed key.
+    let mut chunk_reserved_keys = NUM_SHARDS * CHUNK_KEYS_PER_SHARD;
     let mut buf = Vec::with_capacity(512);
 
     let mut push_arena = |arena: &BitSeqArena| -> Result<(), BypassReason> {
@@ -576,15 +605,24 @@ where
                 };
 
                 let shard = ShardedKmerTable::shard_idx(canon);
-                shard_chunks[shard].push(canon);
+                let buffer = &mut shard_chunks[shard];
+                let reserved_before = buffer.capacity();
+                buffer.push(canon);
                 chunk_keys += 1;
+                chunk_reserved_keys += buffer.capacity() - reserved_before;
 
-                if chunk_keys >= CHUNK_FLUSH_KEYS {
+                if chunk_keys >= CHUNK_FLUSH_KEYS
+                    || chunk_reserved_keys * std::mem::size_of::<u64>() >= CHUNK_BUFFER_BUDGET_BYTES
+                {
                     on_chunk(&shard_chunks)?;
                     for v in &mut shard_chunks {
                         v.clear();
+                        if v.capacity() > CHUNK_KEYS_PER_SHARD {
+                            v.shrink_to(CHUNK_KEYS_PER_SHARD);
+                        }
                     }
                     chunk_keys = 0;
+                    chunk_reserved_keys = NUM_SHARDS * CHUNK_KEYS_PER_SHARD;
                 }
             }
         }
@@ -634,6 +672,28 @@ pub fn build_exact_kmer_table(
 
     // Pass 1: Deterministic chunked singleton filtering -> collect candidates in sorted/deduped Vec<u64> (8 B/entry).
     stream_bank_kmers_chunked(bank, k, |chunks| {
+        // Pre-allocation budget check (contract §1.1, §2): size the worst case of this chunk —
+        // every streamed key could register as a candidate — against the budget BEFORE any
+        // shard grows, then reserve exactly that room fallibly, so an allocation failure
+        // bypasses instead of aborting. The pushes below never reallocate.
+        let projected_bytes: usize = shard_vecs
+            .iter()
+            .zip(chunks.iter())
+            .map(|(vec, keys)| {
+                amortized_capacity(vec.capacity(), vec.len(), keys.len())
+                    * std::mem::size_of::<u64>()
+            })
+            .sum();
+        if projected_bytes > MAX_TABLE_BYTES
+            || pass1_overhead.saturating_add(projected_bytes) > max_incremental_bytes
+        {
+            return Err(BypassReason::ResourceBudget);
+        }
+        for (vec, keys) in shard_vecs.iter_mut().zip(chunks.iter()) {
+            vec.try_reserve(keys.len())
+                .map_err(|_| BypassReason::ResourceBudget)?;
+        }
+
         b1_shards
             .par_iter_mut()
             .zip(shard_vecs.par_iter_mut())
@@ -653,6 +713,8 @@ pub fn build_exact_kmer_table(
                 }
             });
 
+        // Confirm the budget on the capacity actually reserved. This equals the projection
+        // above today; it stays as the backstop should std's amortized growth policy change.
         let vec_bytes: usize = shard_vecs
             .iter()
             .map(|v| v.capacity() * std::mem::size_of::<u64>())
@@ -678,28 +740,38 @@ pub fn build_exact_kmer_table(
     // Drop B_1 immediately after Pass 1 completes.
     drop(b1_shards);
 
-    // Finalize CompactShards (10 B/entry) before Pass 2 exact counting.
-    let mut table = ShardedKmerTable {
-        shards: shard_vecs
-            .into_iter()
-            .map(|keys| {
-                let len = keys.len();
-                ShardStore::Compact(CompactShard {
-                    keys,
-                    counts: vec![0u16; len],
-                })
-            })
-            .collect(),
-    };
-
+    // Pass 2 pre-allocation budget check (contract §1.2, §2): the `counts: Vec<u16>` arrays
+    // (`keys.len() * 2` bytes) are added to the key payload already held and checked against
+    // the remaining budget BEFORE anything is allocated.
+    let keys_bytes: usize = shard_vecs
+        .iter()
+        .map(|keys| keys.capacity() * std::mem::size_of::<u64>())
+        .sum();
+    let counts_bytes: usize = shard_vecs
+        .iter()
+        .map(|keys| keys.len() * std::mem::size_of::<u16>())
+        .sum();
+    let table_bytes = keys_bytes.saturating_add(counts_bytes);
     let pass2_overhead =
         CHUNK_BUFFER_BUDGET_BYTES + WORKER_SCRATCH_BUDGET_BYTES + ALLOCATOR_HEADROOM_BYTES;
-    let table_bytes = table.estimated_bytes();
     if table_bytes > MAX_TABLE_BYTES
         || pass2_overhead.saturating_add(table_bytes) > max_incremental_bytes
     {
         return Err(BypassReason::ResourceBudget);
     }
+
+    // Finalize CompactShards (10 B/entry) before Pass 2 exact counting, reserving `counts`
+    // fallibly so an allocation failure bypasses instead of aborting.
+    let mut shards = Vec::with_capacity(NUM_SHARDS);
+    for keys in shard_vecs {
+        let mut counts = Vec::new();
+        counts
+            .try_reserve_exact(keys.len())
+            .map_err(|_| BypassReason::ResourceBudget)?;
+        counts.resize(keys.len(), 0u16);
+        shards.push(ShardStore::Compact(CompactShard { keys, counts }));
+    }
+    let mut table = ShardedKmerTable { shards };
 
     // Pass 2: Deterministic chunked exact counting via binary_search on sorted CompactShards.
     stream_bank_kmers_chunked(bank, k, |chunks| {
@@ -883,8 +955,11 @@ fn evaluate_position(
         .copied()
         .max()
         .unwrap_or(0);
+    // Authentic Variant & Low-Copy Replicon Guard: `c_orig_min >= 5` is unconditional. It
+    // must not be scaled against `c_best` — an original allele supported in every covering
+    // window is authentic whether the alternative sits at 100x or at the `u16::MAX` cap.
     let guard_thresh = 5u16.max(c_best / 5);
-    if (c_orig_min >= 5 && c_orig_min.saturating_mul(20) >= c_best) || c_orig_max >= guard_thresh {
+    if c_orig_min >= 5 || c_orig_max >= guard_thresh {
         stats.abstained_allele_guard += 1;
         return false;
     }
@@ -1112,8 +1187,30 @@ pub fn correct_read_seq(
     (work, stats)
 }
 
-/// Evaluates all reads in `arena` in parallel chunks of 4,096 reads and
-/// overwrites modified reads in-place via [`BitSeqArena::overwrite_seq`].
+/// Maximum number of reads evaluated in one Pass 3 parallel chunk.
+const PASS3_CHUNK_MAX_READS: usize = 4096;
+
+/// Exclusive end of the Pass 3 chunk that starts at `start`: the longest run of reads bounded
+/// by BOTH `PASS3_CHUNK_MAX_READS` reads AND `PASS3_CHUNK_BUFFER_BYTES` of sequence
+/// (contract §1.3). Always advances by at least one read; [`apply_pass3_correction`] refuses
+/// any single read longer than the byte budget before the bank is touched, so a one-read
+/// chunk never exceeds it.
+fn pass3_chunk_end(lengths: &[u32], start: usize) -> usize {
+    let mut end = start;
+    let mut bases = 0usize;
+    while end < lengths.len()
+        && end - start < PASS3_CHUNK_MAX_READS
+        && bases + lengths[end] as usize <= PASS3_CHUNK_BUFFER_BYTES
+    {
+        bases += lengths[end] as usize;
+        end += 1;
+    }
+    end.max(start + 1).min(lengths.len())
+}
+
+/// Evaluates all reads in `arena` in parallel chunks bounded by BOTH
+/// `PASS3_CHUNK_MAX_READS` reads AND `PASS3_CHUNK_BUFFER_BYTES` of sequence, and
+/// overwrites modified reads in-place via [`BitSeqArena::overwrite_seq_checked`].
 fn correct_arena_in_place(
     arena: &mut BitSeqArena,
     table: &ShardedKmerTable,
@@ -1121,10 +1218,10 @@ fn correct_arena_in_place(
     t_solid: u16,
     stats: &mut CorrectionStats,
 ) {
-    const ARENA_CHUNK: usize = 4096;
     let n = arena.len();
-    for chunk_start in (0..n).step_by(ARENA_CHUNK) {
-        let chunk_end = (chunk_start + ARENA_CHUNK).min(n);
+    let mut chunk_start = 0usize;
+    while chunk_start < n {
+        let chunk_end = pass3_chunk_end(&arena.lengths, chunk_start);
         let results: Vec<(u32, Vec<u8>, ReadEditStats)> = (chunk_start..chunk_end)
             .into_par_iter()
             .map(|id| {
@@ -1137,7 +1234,11 @@ fn correct_arena_in_place(
 
         for (id, corrected, rstats) in results {
             if rstats.bases_modified > 0 {
-                arena.overwrite_seq(id, &corrected);
+                // `correct_read_seq` only ever substitutes A/C/G/T into a sequence decoded from
+                // this arena, so a refused writeback is a logic error, never a data condition.
+                arena
+                    .overwrite_seq_checked(id, &corrected)
+                    .unwrap_or_else(|e| panic!("corrected read {id} failed writeback: {e}"));
                 stats.reads_modified += 1;
                 stats.bases_modified += rstats.bases_modified;
             }
@@ -1145,12 +1246,14 @@ fn correct_arena_in_place(
             stats.abstained_allele_guard += rstats.abstained_allele_guard;
             stats.abstained_edit_budget += rstats.abstained_edit_budget;
         }
+        chunk_start = chunk_end;
     }
 }
 
 /// Executes Pass 3 word-safe parallel substitution correction using a frozen
-/// `ShardedKmerTable`, writing length-preserving edits back into `bank` in-place
-/// in bounded 4,096-read chunks (zero `ReadBank` duplication).
+/// `ShardedKmerTable`, writing length-preserving ACGT edits back into `bank` in-place
+/// in chunks bounded by both 4,096 reads and `PASS3_CHUNK_BUFFER_BYTES` of sequence
+/// (zero `ReadBank` duplication).
 pub fn apply_pass3_correction(
     bank: &mut ReadBank,
     table: &ShardedKmerTable,
@@ -1166,6 +1269,21 @@ pub fn apply_pass3_correction(
         .saturating_add(ALLOCATOR_HEADROOM_BYTES);
 
     if table_bytes > MAX_TABLE_BYTES || pass3_budget > max_incremental_bytes {
+        return Err(BypassReason::ResourceBudget);
+    }
+
+    // Pre-check BEFORE any mutation (contract §2, §4.4): every read must fit inside one
+    // `PASS3_CHUNK_BUFFER_BYTES` chunk. A longer read could only be corrected by exceeding the
+    // 4 MiB chunk cap, and refusing it mid-Pass-3 would leave a partially corrected bank.
+    if [&bank.merged_reads, &bank.pe_forward, &bank.pe_reverse]
+        .iter()
+        .any(|arena| {
+            arena
+                .lengths
+                .iter()
+                .any(|&len| len as usize > PASS3_CHUNK_BUFFER_BYTES)
+        })
+    {
         return Err(BypassReason::ResourceBudget);
     }
 
@@ -1350,6 +1468,80 @@ mod tests {
         assert_eq!(res.unwrap_err(), BypassReason::ResourceBudget);
     }
 
+    #[test]
+    fn test_amortized_capacity_projection_matches_vec_try_reserve() {
+        // The Pass 1 pre-allocation check sizes a `try_reserve` before it happens, so the
+        // projection must equal — never underestimate — the capacity std really reserves.
+        for capacity in [0usize, 1, 7, 8, 9, 64, 100, 15_689, 65_536] {
+            for len in [0, capacity / 2, capacity] {
+                for additional in [0, 1, 7, 100, 3_333] {
+                    let mut vec: Vec<u64> = Vec::new();
+                    vec.try_reserve_exact(capacity)
+                        .expect("tiny reservation must succeed");
+                    vec.resize(len, 0);
+                    vec.try_reserve(additional)
+                        .expect("tiny reservation must succeed");
+
+                    let projected = amortized_capacity(capacity, len, additional);
+                    assert_eq!(
+                        vec.capacity(),
+                        projected,
+                        "capacity={capacity} len={len} additional={additional}"
+                    );
+                    assert!(projected >= len + additional);
+                }
+            }
+        }
+    }
+
+    /// Capacity a streaming buffer may hold at flush time while carrying `keys` keys of the
+    /// chunk in progress: its `CHUNK_KEYS_PER_SHARD` share, doubled only as far as this
+    /// chunk's own key count demands.
+    fn expected_chunk_capacity(keys: usize) -> usize {
+        let mut capacity = CHUNK_KEYS_PER_SHARD;
+        while capacity < keys {
+            capacity *= 2;
+        }
+        capacity
+    }
+
+    #[test]
+    fn test_streaming_chunk_buffers_do_not_carry_capacity_across_flushes() {
+        // Three full 1,000,000-key chunks plus a remainder (24,000 x 128 k-mers). The
+        // splitmix64 shard hash spreads random k-mers uniformly, so in every chunk a few
+        // shards exceed their 15,689-key share and double — exactly the buffers that used to
+        // stay doubled after the flush, accumulating retained capacity chunk after chunk.
+        let mut bank = ReadBank::new();
+        for i in 0..24_000u64 {
+            bank.merged_reads
+                .push_seq(&gen_dna(150, splitmix64(0x2000_0000 + i)));
+        }
+
+        let mut flushes = 0usize;
+        stream_bank_kmers_chunked(&bank, 23, |chunks| {
+            flushes += 1;
+            assert_eq!(chunks.len(), NUM_SHARDS);
+            for v in chunks {
+                assert_eq!(
+                    v.capacity(),
+                    expected_chunk_capacity(v.len()),
+                    "a buffer must hold only the capacity its own chunk demanded"
+                );
+            }
+            let reserved_bytes: usize = chunks
+                .iter()
+                .map(|v| v.capacity() * std::mem::size_of::<u64>())
+                .sum();
+            assert!(
+                reserved_bytes <= CHUNK_BUFFER_BUDGET_BYTES,
+                "streaming buffers reserved {reserved_bytes} bytes"
+            );
+            Ok(())
+        })
+        .expect("streaming never bypasses on its own");
+        assert_eq!(flushes, 4, "three full chunks plus the remainder");
+    }
+
     fn gen_dna(len: usize, seed: u64) -> Vec<u8> {
         let alphabet = [b'A', b'C', b'G', b'T'];
         (0..len)
@@ -1531,6 +1723,37 @@ mod tests {
         );
         assert_eq!(stats.bases_modified, 0);
         assert_eq!(stats.abstained_allele_guard, 1);
+    }
+
+    #[test]
+    fn test_known_truth_7b_authentic_paralog_5x_vs_101x_and_saturated_homolog_abstains() {
+        // The 100x case above sits exactly on the `20 * c_orig_min == c_best` boundary and
+        // cannot tell an unconditional `c_orig_min >= 5` guard from a depth-scaled one. Here
+        // `5 * 20 = 100 < c_best` for every homolog depth (101x just past the boundary, 1,000x,
+        // and saturated `u16::MAX`), so only the unconditional clause protects the allele.
+        let k = 23;
+        let t_solid = 10;
+        let homolog = gen_dna(150, 0x1007);
+        let mut paralog_5x = homolog.clone();
+        paralog_5x[30] = alt_base(paralog_5x[30]);
+
+        for homolog_count in [101u16, 1_000, u16::MAX] {
+            let mut table = ShardedKmerTable::new();
+            // Shared flanking k-mers take the homolog depth; paralog-specific k-mers stay at 5x.
+            insert_seq_kmers(&mut table, &paralog_5x, k, 5);
+            insert_seq_kmers(&mut table, &homolog, k, homolog_count);
+
+            let (corrected, stats) = correct_read_seq(&paralog_5x, &table, k, t_solid);
+            assert_eq!(
+                corrected, paralog_5x,
+                "authentic 5x paralog must not be overwritten by the {homolog_count}x homolog"
+            );
+            assert_eq!(stats.bases_modified, 0, "homolog depth {homolog_count}");
+            assert_eq!(
+                stats.abstained_allele_guard, 1,
+                "homolog depth {homolog_count}"
+            );
+        }
     }
 
     #[test]
@@ -1742,6 +1965,111 @@ mod tests {
             bank, bank_before,
             "bypass must leave ReadBank 100% unmodified"
         );
+    }
+
+    #[test]
+    fn test_pass3_chunk_bounded_by_reads_and_bases() {
+        // Read-count bound: short reads fill a chunk up to PASS3_CHUNK_MAX_READS reads.
+        let short = vec![150u32; 2 * PASS3_CHUNK_MAX_READS];
+        assert_eq!(pass3_chunk_end(&short, 0), PASS3_CHUNK_MAX_READS);
+        assert_eq!(pass3_chunk_end(&short, PASS3_CHUNK_MAX_READS), short.len());
+
+        // Byte bound: 4,096 x 1,100 bp = 4.30 MiB of sequence, more than one chunk may hold.
+        // 4,194,304 / 1,100 = 3,813 whole reads (4,194,300 bp).
+        let long = vec![1_100u32; PASS3_CHUNK_MAX_READS];
+        assert_eq!(pass3_chunk_end(&long, 0), 3_813);
+        assert_eq!(pass3_chunk_end(&long, 3_813), PASS3_CHUNK_MAX_READS);
+
+        // Mixed lengths: every chunk honours both bounds, and the chunks tile the arena.
+        let mixed: Vec<u32> = (0..20_000)
+            .map(|i| if i % 3 == 0 { 2_047 } else { 31 })
+            .collect();
+        let mut start = 0usize;
+        while start < mixed.len() {
+            let end = pass3_chunk_end(&mixed, start);
+            let bases: usize = mixed[start..end].iter().map(|&l| l as usize).sum();
+            assert!(end > start && end - start <= PASS3_CHUNK_MAX_READS);
+            assert!(
+                bases <= PASS3_CHUNK_BUFFER_BYTES,
+                "chunk {start}..{end} = {bases} bp"
+            );
+            start = end;
+        }
+
+        // A read of exactly the byte budget is a valid one-read chunk on its own.
+        let exact = vec![PASS3_CHUNK_BUFFER_BYTES as u32, 150, 150];
+        assert_eq!(pass3_chunk_end(&exact, 0), 1);
+        assert_eq!(pass3_chunk_end(&exact, 1), 3);
+    }
+
+    #[test]
+    fn test_pass3_long_reads_split_by_byte_bound_are_corrected() {
+        // 4,096 x 1,100 bp reads (4.30 MiB) are split into 3,813 + 283 reads by the byte
+        // bound. Every read carries one isolated error, so a skipped, repeated or truncated
+        // chunk shows up as a read that is not restored to the truth.
+        let k = 23;
+        let t_solid = 5;
+        let truth = gen_dna(1_100, 0x1022);
+        let mut table = ShardedKmerTable::new();
+        insert_seq_kmers(&mut table, &truth, k, 50);
+
+        let mut bank = ReadBank::new();
+        for i in 0..PASS3_CHUNK_MAX_READS {
+            let mut read = truth.clone();
+            read[5 + (i % 20)] = alt_base(read[5 + (i % 20)]);
+            bank.merged_reads.push_seq(&read);
+        }
+
+        let mut stats = CorrectionStats::default();
+        apply_pass3_correction(
+            &mut bank,
+            &table,
+            k,
+            t_solid,
+            DEFAULT_MAX_INCREMENTAL_BYTES,
+            &mut stats,
+        )
+        .expect("reads within the chunk byte budget must be corrected");
+        assert_eq!(stats.reads_modified, PASS3_CHUNK_MAX_READS);
+        assert_eq!(stats.bases_modified, PASS3_CHUNK_MAX_READS);
+        for id in 0..bank.merged_reads.len() as u32 {
+            assert_eq!(bank.merged_reads.extract_ascii(id), truth, "read {id}");
+        }
+    }
+
+    #[test]
+    fn test_pass3_oversized_read_bypasses_before_mutating_bank() {
+        let k = 23;
+        let t_solid = 5;
+        let truth = gen_dna(150, 0x1021);
+        let mut table = ShardedKmerTable::new();
+        insert_seq_kmers(&mut table, &truth, k, 50);
+
+        let mut bank = ReadBank::new();
+        // Read 0 carries a correctable isolated error; the pe_forward read is one base longer
+        // than a whole Pass 3 chunk and sits in an arena processed after read 0's.
+        let mut err_read = truth.clone();
+        err_read[75] = alt_base(err_read[75]);
+        bank.merged_reads.push_seq(&err_read);
+        bank.pe_forward
+            .push_seq(&vec![b'A'; PASS3_CHUNK_BUFFER_BYTES + 1]);
+        let bank_before = bank.clone();
+
+        let mut stats = CorrectionStats::default();
+        let result = apply_pass3_correction(
+            &mut bank,
+            &table,
+            k,
+            t_solid,
+            DEFAULT_MAX_INCREMENTAL_BYTES,
+            &mut stats,
+        );
+        assert_eq!(result, Err(BypassReason::ResourceBudget));
+        assert_eq!(
+            bank, bank_before,
+            "an oversized read must bypass before any arena is written"
+        );
+        assert_eq!((stats.reads_modified, stats.bases_modified), (0, 0));
     }
 
     fn build_synthetic_bank_for_gate_tests(

@@ -5,7 +5,7 @@ pub mod circular;
 pub mod kmer;
 pub mod sketch;
 
-pub use bitseq::{Base, BitSeqArena, ReadBank};
+pub use bitseq::{Base, BitSeqArena, OverwriteSeqError, ReadBank};
 pub use circular::canonicalize_circular_seq;
 pub use kmer::{KmerInt, RollingKmer, RollingNtHash};
 pub use sketch::{CountMinSketch, HyperLogLog};
