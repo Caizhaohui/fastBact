@@ -66,10 +66,10 @@ impl fmt::Display for CorrectionMode {
 /// Explicit reason why read error correction was bypassed without mutating `ReadBank`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BypassReason {
-    DisabledOff,
-    UnreliableEstimate,
-    LowCoverage,
-    ReadTooShort,
+    OffMode,
+    UnreliableConfidence,
+    LowCoverageGate,
+    ShortReadLength,
     ResourceBudget,
     SpectrumCollapse,
 }
@@ -77,10 +77,10 @@ pub enum BypassReason {
 impl fmt::Display for BypassReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            BypassReason::DisabledOff => write!(f, "DISABLED_OFF"),
-            BypassReason::UnreliableEstimate => write!(f, "UNRELIABLE_ESTIMATE"),
-            BypassReason::LowCoverage => write!(f, "LOW_COVERAGE"),
-            BypassReason::ReadTooShort => write!(f, "READ_TOO_SHORT"),
+            BypassReason::OffMode => write!(f, "OFF_MODE"),
+            BypassReason::UnreliableConfidence => write!(f, "UNRELIABLE_CONFIDENCE"),
+            BypassReason::LowCoverageGate => write!(f, "LOW_COVERAGE_GATE"),
+            BypassReason::ShortReadLength => write!(f, "SHORT_READ_LENGTH"),
             BypassReason::ResourceBudget => write!(f, "CORRECTION_BYPASS_RESOURCE_BUDGET"),
             BypassReason::SpectrumCollapse => write!(f, "SPECTRUM_COLLAPSE_BYPASS"),
         }
@@ -95,6 +95,7 @@ pub struct CorrectionConfig {
     pub max_incremental_bytes: usize,
     pub min_cov_gate: f64,
     pub min_trusted_count: Option<u16>,
+    pub min_trusted_kmers_gate: usize,
 }
 
 impl Default for CorrectionConfig {
@@ -105,6 +106,7 @@ impl Default for CorrectionConfig {
             max_incremental_bytes: DEFAULT_MAX_INCREMENTAL_BYTES,
             min_cov_gate: 40.0,
             min_trusted_count: None,
+            min_trusted_kmers_gate: 10_000,
         }
     }
 }
@@ -298,8 +300,9 @@ pub fn compute_t_solid(post_ingest_cov: f64, override_t: Option<u16>) -> u16 {
     raw.clamp(3, 12) as u16
 }
 
-/// Computes the exact median read length across all reads in `bank`.
-pub fn compute_post_ingest_median_len(bank: &ReadBank) -> usize {
+/// Computes the exact median read length across all reads in `bank`
+/// (`merged_reads`, `pe_forward`, `pe_reverse`).
+pub fn post_ingest_median_len(bank: &ReadBank) -> usize {
     let total = bank.total_reads();
     if total == 0 {
         return 0;
@@ -319,6 +322,12 @@ pub fn compute_post_ingest_median_len(bank: &ReadBank) -> usize {
     *nth as usize
 }
 
+/// Backwards-compatible alias for [`post_ingest_median_len`].
+#[inline]
+pub fn compute_post_ingest_median_len(bank: &ReadBank) -> usize {
+    post_ingest_median_len(bank)
+}
+
 /// Estimates the heap bytes required to hold a `ReadBank` matching `bank`.
 pub fn estimate_readbank_bytes(bank: &ReadBank) -> usize {
     let arena_bytes = |a: &BitSeqArena| -> usize {
@@ -330,40 +339,39 @@ pub fn estimate_readbank_bytes(bank: &ReadBank) -> usize {
 
 /// Evaluates the sample-level eligibility gate before any Pass 1 allocation.
 pub fn evaluate_sample_gate(
-    config: &CorrectionConfig,
+    mode: CorrectionMode,
     estimate: &GenomeEstimate,
     bank: &ReadBank,
-) -> Result<(f64, usize, u16), BypassReason> {
-    if config.mode == CorrectionMode::Off {
-        return Err(BypassReason::DisabledOff);
+    effective_g: u64,
+    cfg: &CorrectionConfig,
+) -> Result<(), BypassReason> {
+    if mode == CorrectionMode::Off {
+        return Err(BypassReason::OffMode);
     }
     if estimate.confidence == EstimatorConfidence::Unreliable
         || estimate.guard_triggered
         || estimate.u_ge_2 < 1000
     {
-        return Err(BypassReason::UnreliableEstimate);
+        return Err(BypassReason::UnreliableConfidence);
     }
 
     let post_ingest_bases = bank.total_bases();
-    let effective_g = estimate.genome_size.max(1) as f64;
-    let post_ingest_cov = post_ingest_bases as f64 / effective_g;
+    let post_ingest_cov = post_ingest_bases as f64 / effective_g.max(1) as f64;
 
-    if config.mode == CorrectionMode::Auto {
+    if mode == CorrectionMode::Auto {
         if estimate.confidence != EstimatorConfidence::High {
-            return Err(BypassReason::LowCoverage);
+            return Err(BypassReason::LowCoverageGate);
         }
-        if post_ingest_cov < config.min_cov_gate {
-            return Err(BypassReason::LowCoverage);
+        if post_ingest_cov < cfg.min_cov_gate {
+            return Err(BypassReason::LowCoverageGate);
         }
     }
 
-    let median_len = compute_post_ingest_median_len(bank);
-    if median_len < config.k_corr + 10 {
-        return Err(BypassReason::ReadTooShort);
+    if post_ingest_median_len(bank) < cfg.k_corr + 10 {
+        return Err(BypassReason::ShortReadLength);
     }
 
-    let t_solid = compute_t_solid(post_ingest_cov, config.min_trusted_count);
-    Ok((post_ingest_cov, median_len, t_solid))
+    Ok(())
 }
 
 /// Computes `B_1` byte budget (per-shard rounded, <= `MAX_B1_BYTES`) and verifies
@@ -486,7 +494,7 @@ pub fn build_exact_kmer_table(
     max_incremental_bytes: usize,
 ) -> Result<(ShardedKmerTable, usize, f64, f64), BypassReason> {
     if !(15..=31).contains(&k) || k % 2 == 0 {
-        return Err(BypassReason::ReadTooShort);
+        return Err(BypassReason::ShortReadLength);
     }
 
     let b1_bytes = plan_b1_bytes(expected_distinct_kmers, max_incremental_bytes)?;
@@ -891,39 +899,44 @@ pub fn apply_pass3_correction(
     Ok(())
 }
 
-/// Core end-to-end M3 correction pipeline with configurable minimum trusted k-mer
-/// threshold for the post-counting spectrum collapse gate (`10_000` in production).
-pub fn correct_read_bank_with_spectrum_floor(
-    bank: &mut ReadBank,
+/// Top-level Stage 2.5 read error correction entry point.
+///
+/// Enforces sample-level gates (`Off`, `Auto`, `On`), pre-allocation resource
+/// budgets, and post-Pass-2 spectrum collapse gates (`min_trusted_kmers_gate`
+/// and `trusted / candidate >= 0.05`). On any bypass, returns the original
+/// `bank` 100% unmodified.
+pub fn maybe_correct_read_bank(
+    mut bank: ReadBank,
+    mode: CorrectionMode,
     estimate: &GenomeEstimate,
-    config: &CorrectionConfig,
-    min_trusted_kmers_gate: usize,
-) -> CorrectionStats {
+    effective_g: u64,
+    cfg: &CorrectionConfig,
+) -> (ReadBank, CorrectionStats) {
     let mut stats = CorrectionStats {
         reads_total: bank.total_reads(),
         ..Default::default()
     };
 
-    let (_cov, _median_len, t_solid) = match evaluate_sample_gate(config, estimate, bank) {
-        Ok(v) => v,
-        Err(reason) => {
-            stats.bypass_reason = Some(reason);
-            return stats;
-        }
-    };
+    if let Err(reason) = evaluate_sample_gate(mode, estimate, &bank, effective_g, cfg) {
+        stats.bypass_reason = Some(reason);
+        return (bank, stats);
+    }
+
+    let post_ingest_cov = bank.total_bases() as f64 / effective_g.max(1) as f64;
+    let t_solid = compute_t_solid(post_ingest_cov, cfg.min_trusted_count);
     stats.t_solid = t_solid;
 
     let expected_distinct = estimate.u_ge_1.max(bank.total_bases() as u64 / 4).max(1);
     let (table, b1_bytes, b1_fill_ratio, b1_est_fpr) = match build_exact_kmer_table(
-        bank,
-        config.k_corr,
+        &bank,
+        cfg.k_corr,
         expected_distinct,
-        config.max_incremental_bytes,
+        cfg.max_incremental_bytes,
     ) {
         Ok(res) => res,
         Err(reason) => {
             stats.bypass_reason = Some(reason);
-            return stats;
+            return (bank, stats);
         }
     };
 
@@ -936,31 +949,44 @@ pub fn correct_read_bank_with_spectrum_floor(
 
     // Post-counting spectrum collapse gate.
     let trusted_ratio = stats.trusted_kmers as f64 / stats.candidate_kmers.max(1) as f64;
-    if stats.trusted_kmers < min_trusted_kmers_gate || trusted_ratio < 0.05 {
+    if stats.trusted_kmers < cfg.min_trusted_kmers_gate || trusted_ratio < 0.05 {
         stats.bypass_reason = Some(BypassReason::SpectrumCollapse);
-        return stats;
+        return (bank, stats);
     }
 
     if let Err(reason) = apply_pass3_correction(
-        bank,
+        &mut bank,
         &table,
-        config.k_corr,
+        cfg.k_corr,
         t_solid,
-        config.max_incremental_bytes,
+        cfg.max_incremental_bytes,
         &mut stats,
     ) {
         stats.bypass_reason = Some(reason);
-        return stats;
+        return (bank, stats);
     }
 
+    (bank, stats)
+}
+
+/// Convenience helper for mutating `ReadBank` in-place with an explicit
+/// `min_trusted_kmers_gate` override (used in small synthetic unit tests).
+pub fn correct_read_bank_with_spectrum_floor(
+    bank: &mut ReadBank,
+    estimate: &GenomeEstimate,
+    config: &CorrectionConfig,
+    min_trusted_kmers_gate: usize,
+) -> CorrectionStats {
+    let mut cfg = config.clone();
+    cfg.min_trusted_kmers_gate = min_trusted_kmers_gate;
+    let taken = std::mem::take(bank);
+    let (out_bank, stats) =
+        maybe_correct_read_bank(taken, cfg.mode, estimate, estimate.genome_size, &cfg);
+    *bank = out_bank;
     stats
 }
 
-/// Production Stage 2.5 read error correction entry point.
-///
-/// Enforces all sample-level, resource-budget, and post-counting spectrum gates
-/// (`trusted_kmers >= 10_000` and `trusted / candidate >= 0.05`). Any bypass
-/// leaves `bank` 100% unmodified.
+/// Production Stage 2.5 read error correction entry point (in-place wrapper).
 pub fn correct_read_bank(
     bank: &mut ReadBank,
     estimate: &GenomeEstimate,
@@ -1327,6 +1353,7 @@ mod tests {
             max_incremental_bytes: DEFAULT_MAX_INCREMENTAL_BYTES,
             min_cov_gate: 40.0,
             min_trusted_count: None,
+            ..CorrectionConfig::default()
         };
 
         let mut bank_t4 = bank.clone();
@@ -1386,6 +1413,7 @@ mod tests {
             max_incremental_bytes: 1024 * 1024, // 1 MiB -> must trigger ResourceBudget bypass
             min_cov_gate: 40.0,
             min_trusted_count: None,
+            ..CorrectionConfig::default()
         };
 
         let stats = correct_read_bank(&mut bank, &estimate, &config);
@@ -1395,6 +1423,316 @@ mod tests {
         assert_eq!(
             bank, bank_before,
             "bypass must leave ReadBank 100% unmodified"
+        );
+    }
+
+    fn build_synthetic_bank_for_gate_tests(
+        genome: &[u8],
+        read_len: usize,
+        target_cov: f64,
+    ) -> ReadBank {
+        let mut bank = ReadBank::new();
+        let target_bases = (genome.len() as f64 * target_cov).round() as usize;
+        let mut bases = 0usize;
+        let mut idx = 0usize;
+        while bases < target_bases {
+            let offset = (idx * 17) % (genome.len() - read_len);
+            let mut r = genome[offset..offset + read_len].to_vec();
+            if idx % 5 == 0 {
+                r[10] = alt_base(r[10]);
+            }
+            bank.merged_reads.push_seq(&r);
+            bases += read_len;
+            idx += 1;
+        }
+        bank
+    }
+
+    #[test]
+    fn test_eligibility_gates_and_bypasses() {
+        let genome = gen_dna(2_000, 0x2001);
+        let cfg = CorrectionConfig {
+            min_trusted_kmers_gate: 500,
+            ..CorrectionConfig::default()
+        };
+
+        // 1. Off mode -> OffMode bypass, untouched
+        let bank_50x = build_synthetic_bank_for_gate_tests(&genome, 150, 50.0);
+        let est_50x = make_high_cov_estimate(genome.len() as u64, bank_50x.total_bases() as u64);
+        let (out_off, stats_off) = maybe_correct_read_bank(
+            bank_50x.clone(),
+            CorrectionMode::Off,
+            &est_50x,
+            genome.len() as u64,
+            &cfg,
+        );
+        assert_eq!(stats_off.bypass_reason, Some(BypassReason::OffMode));
+        assert_eq!(out_off, bank_50x);
+
+        // 2. Auto at 30x -> LowCoverageGate bypass, untouched
+        let bank_30x = build_synthetic_bank_for_gate_tests(&genome, 150, 30.0);
+        let est_30x = make_high_cov_estimate(genome.len() as u64, bank_30x.total_bases() as u64);
+        let (out_30_auto, stats_30_auto) = maybe_correct_read_bank(
+            bank_30x.clone(),
+            CorrectionMode::Auto,
+            &est_30x,
+            genome.len() as u64,
+            &cfg,
+        );
+        assert_eq!(
+            stats_30_auto.bypass_reason,
+            Some(BypassReason::LowCoverageGate)
+        );
+        assert_eq!(out_30_auto, bank_30x);
+
+        // 3. Auto at 40x -> passes gate and corrects!
+        let bank_40x = build_synthetic_bank_for_gate_tests(&genome, 150, 40.0);
+        let est_40x = make_high_cov_estimate(genome.len() as u64, bank_40x.total_bases() as u64);
+        let (_out_40_auto, stats_40_auto) = maybe_correct_read_bank(
+            bank_40x.clone(),
+            CorrectionMode::Auto,
+            &est_40x,
+            genome.len() as u64,
+            &cfg,
+        );
+        assert_eq!(stats_40_auto.bypass_reason, None);
+        assert!(stats_40_auto.reads_modified > 0);
+
+        // 4. Auto at 50x -> passes gate and corrects!
+        let (_out_50_auto, stats_50_auto) = maybe_correct_read_bank(
+            bank_50x.clone(),
+            CorrectionMode::Auto,
+            &est_50x,
+            genome.len() as u64,
+            &cfg,
+        );
+        assert_eq!(stats_50_auto.bypass_reason, None);
+        assert!(stats_50_auto.reads_modified > 0);
+
+        // 5. On at 30x (even with LowCoverageWarning) -> bypasses coverage gate and corrects!
+        let mut est_30x_warn = est_30x.clone();
+        est_30x_warn.confidence = EstimatorConfidence::LowCoverageWarning;
+        let (_out_30_on, stats_30_on) = maybe_correct_read_bank(
+            bank_30x.clone(),
+            CorrectionMode::On,
+            &est_30x_warn,
+            genome.len() as u64,
+            &cfg,
+        );
+        assert_eq!(stats_30_on.bypass_reason, None);
+        assert!(stats_30_on.reads_modified > 0);
+
+        // 6. Unreliable confidence -> UnreliableConfidence bypass even in On mode
+        let mut est_unrel = est_50x.clone();
+        est_unrel.confidence = EstimatorConfidence::Unreliable;
+        let (out_unrel, stats_unrel) = maybe_correct_read_bank(
+            bank_50x.clone(),
+            CorrectionMode::On,
+            &est_unrel,
+            genome.len() as u64,
+            &cfg,
+        );
+        assert_eq!(
+            stats_unrel.bypass_reason,
+            Some(BypassReason::UnreliableConfidence)
+        );
+        assert_eq!(out_unrel, bank_50x);
+
+        // 7. ShortReadLength (< k_corr + 10 = 33) -> ShortReadLength bypass
+        let bank_short = build_synthetic_bank_for_gate_tests(&genome, 30, 50.0);
+        let (out_short, stats_short) = maybe_correct_read_bank(
+            bank_short.clone(),
+            CorrectionMode::Auto,
+            &est_50x,
+            genome.len() as u64,
+            &cfg,
+        );
+        assert_eq!(
+            stats_short.bypass_reason,
+            Some(BypassReason::ShortReadLength)
+        );
+        assert_eq!(out_short, bank_short);
+
+        // 8. SpectrumCollapse (production 10_000 floor on 2 kb genome) -> SpectrumCollapse bypass
+        let prod_cfg = CorrectionConfig::default();
+        let (out_spec, stats_spec) = maybe_correct_read_bank(
+            bank_50x.clone(),
+            CorrectionMode::Auto,
+            &est_50x,
+            genome.len() as u64,
+            &prod_cfg,
+        );
+        assert_eq!(
+            stats_spec.bypass_reason,
+            Some(BypassReason::SpectrumCollapse)
+        );
+        assert_eq!(out_spec, bank_50x);
+    }
+
+    #[test]
+    fn test_known_truth_quantitative_metrics() {
+        // 50 kb chromosome (~80x) + 10 kb low-copy plasmid (5x) + 5x minority allele on 100x homolog.
+        let k = 23usize;
+        let read_len = 150usize;
+        let chrom = gen_dna(50_000, 0x3001_A);
+        let plasmid = gen_dna(10_000, 0x3001_B);
+
+        // Create a 300 bp homolog region inside chrom at [1000..1300] and a 5x minority paralog SNP.
+        let mut minority_paralog = chrom[1000..1300].to_vec();
+        minority_paralog[100] = alt_base(minority_paralog[100]);
+
+        let mut bank = ReadBank::new();
+        let mut ground_truths: Vec<Vec<u8>> = Vec::new();
+        let mut injected_reads: Vec<Vec<u8>> = Vec::new();
+        let mut plasmid_read_indices: Vec<usize> = Vec::new();
+        let mut minority_read_indices: Vec<usize> = Vec::new();
+
+        // 1. Chromosome reads (~80x = 4,000,000 bp -> ~26,667 reads of 150 bp)
+        //    Half error-free, half with ~0.5% isolated / nearby / read-end substitution errors.
+        let num_chrom_reads = 26_700usize;
+        for i in 0..num_chrom_reads {
+            let offset = (splitmix64(0x4000_0000 + i as u64) as usize) % (chrom.len() - read_len);
+            let truth = chrom[offset..offset + read_len].to_vec();
+            let mut obs = truth.clone();
+
+            // Inject ~0.5% errors on odd reads (avg ~1% on odd, ~0.5% overall)
+            let roll = splitmix64(0x5000_0000 + i as u64) % 100;
+            if roll < 30 {
+                // 1 isolated interior or read-end error
+                let pos = match i % 5 {
+                    0 => 0,
+                    1 => read_len - 1,
+                    _ => 10 + (splitmix64(0x6000 + i as u64) as usize) % (read_len - 20),
+                };
+                obs[pos] = alt_base(obs[pos]);
+            } else if roll < 40 {
+                // 2 nearby errors (6 bp apart)
+                let p1 = 15 + (splitmix64(0x7000 + i as u64) as usize) % (read_len - 40);
+                obs[p1] = alt_base(obs[p1]);
+                obs[p1 + 6] = alt_base(obs[p1 + 6]);
+            }
+
+            bank.merged_reads.push_seq(&obs);
+            ground_truths.push(truth);
+            injected_reads.push(obs);
+        }
+
+        // 2. Low-copy 5x plasmid reads (5x * 10,000 / 150 = 333 reads, error-free)
+        let num_plasmid_reads = 333usize;
+        for i in 0..num_plasmid_reads {
+            let offset = (i * 30) % (plasmid.len() - read_len);
+            let truth = plasmid[offset..offset + read_len].to_vec();
+            let idx = ground_truths.len();
+            bank.merged_reads.push_seq(&truth);
+            ground_truths.push(truth.clone());
+            injected_reads.push(truth);
+            plasmid_read_indices.push(idx);
+        }
+
+        // 3. 5x minority allele reads on the 100x homolog (5 reads covering pos 100)
+        for i in 0..5usize {
+            let start = 25 + i * 5;
+            let truth = minority_paralog[start..start + read_len].to_vec();
+            let idx = ground_truths.len();
+            bank.merged_reads.push_seq(&truth);
+            ground_truths.push(truth.clone());
+            injected_reads.push(truth);
+            minority_read_indices.push(idx);
+        }
+
+        let effective_g = (chrom.len() + plasmid.len()) as u64;
+        let est = make_high_cov_estimate(effective_g, bank.total_bases() as u64);
+        let cfg = CorrectionConfig {
+            mode: CorrectionMode::Auto,
+            k_corr: k,
+            ..CorrectionConfig::default()
+        };
+
+        let (corrected_bank, stats) =
+            maybe_correct_read_bank(bank, CorrectionMode::Auto, &est, effective_g, &cfg);
+        assert_eq!(stats.bypass_reason, None);
+        assert!(stats.trusted_kmers >= 10_000);
+
+        let total_reads = corrected_bank.merged_reads.len();
+        let total_bases = corrected_bank.total_bases();
+        let mut true_errors_injected = 0usize;
+        let mut true_errors_repaired = 0usize;
+        let mut correct_bases_modified = 0usize;
+        let mut errors_unresolved = 0usize;
+        let mut errors_modified_wrong_base = 0usize;
+        let mut total_clean_bases = 0usize;
+
+        for idx in 0..total_reads {
+            let truth = &ground_truths[idx];
+            let before = &injected_reads[idx];
+            let after = corrected_bank.merged_reads.extract_ascii(idx as u32);
+            assert_eq!(after.len(), truth.len());
+
+            for j in 0..truth.len() {
+                let is_err = before[j] != truth[j];
+                if is_err {
+                    true_errors_injected += 1;
+                    if after[j] == truth[j] {
+                        true_errors_repaired += 1;
+                    } else if after[j] == before[j] {
+                        errors_unresolved += 1;
+                    } else {
+                        errors_modified_wrong_base += 1;
+                    }
+                } else {
+                    total_clean_bases += 1;
+                    if after[j] != truth[j] {
+                        correct_bases_modified += 1;
+                    }
+                }
+            }
+        }
+
+        let plasmid_retention_ok = plasmid_read_indices.iter().all(|&idx| {
+            corrected_bank.merged_reads.extract_ascii(idx as u32) == ground_truths[idx]
+        });
+        let minority_allele_retention_ok = minority_read_indices.iter().all(|&idx| {
+            corrected_bank.merged_reads.extract_ascii(idx as u32) == ground_truths[idx]
+        });
+
+        let total_edits_attempted =
+            true_errors_repaired + correct_bases_modified + errors_modified_wrong_base;
+        let precision = true_errors_repaired as f64 / total_edits_attempted.max(1) as f64;
+        let recall = true_errors_repaired as f64 / true_errors_injected.max(1) as f64;
+        let net_gain = true_errors_repaired as isize
+            - (correct_bases_modified + errors_modified_wrong_base) as isize;
+        let frac_reads_modified = stats.reads_modified as f64 / total_reads as f64;
+        let corrections_per_read = stats.bases_modified as f64 / total_reads as f64;
+        let false_edit_rate = correct_bases_modified as f64 / total_clean_bases.max(1) as f64;
+
+        println!(
+            "KNOWN_TRUTH_ROW\ttotal_reads={}\ttotal_bases={}\ttrue_errors_injected={}\ttrue_errors_repaired={}\tcorrect_bases_modified={}\terrors_unresolved={}\terrors_modified_wrong_base={}\tprecision={:.6}\trecall={:.6}\tnet_gain={}\tfrac_reads_modified={:.6}\tcorrections_per_read={:.6}\tplasmid_retention_ok={}\tminority_allele_retention_ok={}",
+            total_reads,
+            total_bases,
+            true_errors_injected,
+            true_errors_repaired,
+            correct_bases_modified,
+            errors_unresolved,
+            errors_modified_wrong_base,
+            precision,
+            recall,
+            net_gain,
+            frac_reads_modified,
+            corrections_per_read,
+            plasmid_retention_ok,
+            minority_allele_retention_ok
+        );
+
+        assert!(precision >= 0.99, "precision {:.6} < 0.99", precision);
+        assert!(
+            false_edit_rate <= 0.0005,
+            "false_edit_rate {:.6} > 0.0005",
+            false_edit_rate
+        );
+        assert!(plasmid_retention_ok, "5x plasmid reads must be retained");
+        assert!(
+            minority_allele_retention_ok,
+            "5x minority allele reads must be retained"
         );
     }
 }
