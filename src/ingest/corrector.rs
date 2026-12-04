@@ -43,6 +43,11 @@ const SHARD_DEDUP_THRESHOLD: usize = 65_536;
 /// after a flush, so no shard carries a grown capacity from one chunk into the next.
 const CHUNK_KEYS_PER_SHARD: usize = CHUNK_FLUSH_KEYS / NUM_SHARDS + 64;
 
+// The resting reservation of the 64 buffers must itself fit the 16 MiB chunk budget.
+const _: () = assert!(
+    NUM_SHARDS * CHUNK_KEYS_PER_SHARD * std::mem::size_of::<u64>() <= CHUNK_BUFFER_BUDGET_BYTES
+);
+
 /// Number of hash probes per key inside each 64-byte (512-bit) Bloom block.
 const BLOOM_K_HASHES: usize = 5;
 
@@ -540,15 +545,38 @@ fn amortized_capacity(capacity: usize, len: usize, additional: usize) -> usize {
     }
 }
 
+/// Flushes the shard buffers through `on_chunk` and releases every capacity the chunk grew,
+/// so the next chunk starts from the `CHUNK_KEYS_PER_SHARD` share of every shard.
+fn flush_shard_chunks<F>(
+    shard_chunks: &mut [Vec<u64>],
+    on_chunk: &mut F,
+    chunk_keys: &mut usize,
+    chunk_reserved_keys: &mut usize,
+) -> Result<(), BypassReason>
+where
+    F: FnMut(&[Vec<u64>]) -> Result<(), BypassReason>,
+{
+    on_chunk(shard_chunks)?;
+    for v in shard_chunks {
+        v.clear();
+        if v.capacity() > CHUNK_KEYS_PER_SHARD {
+            v.shrink_to(CHUNK_KEYS_PER_SHARD);
+        }
+    }
+    *chunk_keys = 0;
+    *chunk_reserved_keys = NUM_SHARDS * CHUNK_KEYS_PER_SHARD;
+    Ok(())
+}
+
 /// Streams canonical `u64` k-mers from `bank` in deterministic read-ID order
 /// (`merged_reads`, `pe_forward`, `pe_reverse`), flushing chunks of up to
-/// `CHUNK_FLUSH_KEYS` keys — or of `CHUNK_BUFFER_BUDGET_BYTES` of reserved buffer,
-/// whichever is reached first — to `on_chunk`.
+/// `CHUNK_FLUSH_KEYS` keys to `on_chunk`.
 ///
-/// A chunk whose keys concentrate in a few shards grows only those buffers, so after every
-/// flush each buffer is shrunk back to its `CHUNK_KEYS_PER_SHARD` share: the 64 buffers never
-/// carry capacity over from one chunk to the next and stay within `CHUNK_BUFFER_BUDGET_BYTES`
-/// (contract §2).
+/// The 64 shard buffers reserve at most `CHUNK_BUFFER_BUDGET_BYTES` at every instant
+/// (contract §2). A buffer only grows through an explicit reservation, and when doubling a
+/// full buffer would cross the budget the chunk is flushed *before* that allocation. After
+/// every flush each buffer is shrunk back to its `CHUNK_KEYS_PER_SHARD` share, so a chunk
+/// whose keys concentrate in a few shards never carries grown capacity into the next one.
 fn stream_bank_kmers_chunked<F>(
     bank: &ReadBank,
     k: usize,
@@ -557,12 +585,17 @@ fn stream_bank_kmers_chunked<F>(
 where
     F: FnMut(&[Vec<u64>]) -> Result<(), BypassReason>,
 {
-    let mut shard_chunks: Vec<Vec<u64>> = (0..NUM_SHARDS)
-        .map(|_| Vec::with_capacity(CHUNK_KEYS_PER_SHARD))
-        .collect();
+    let mut shard_chunks: Vec<Vec<u64>> = Vec::with_capacity(NUM_SHARDS);
+    for _ in 0..NUM_SHARDS {
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(CHUNK_KEYS_PER_SHARD)
+            .map_err(|_| BypassReason::ResourceBudget)?;
+        shard_chunks.push(buffer);
+    }
     let mut chunk_keys = 0usize;
-    // Capacity the 64 buffers hold for the chunk in progress, in keys. Buffers only ever grow
-    // between two flushes, so this is maintained in O(1) per pushed key.
+    // Capacity the 64 buffers hold for the chunk in progress, in keys. Buffers only grow
+    // through the explicit reservations below, so this is maintained in O(1) per pushed key.
     let mut chunk_reserved_keys = NUM_SHARDS * CHUNK_KEYS_PER_SHARD;
     let mut buf = Vec::with_capacity(512);
 
@@ -605,24 +638,40 @@ where
                 };
 
                 let shard = ShardedKmerTable::shard_idx(canon);
+                // A push into a full buffer reallocates it, so settle the byte budget before
+                // that allocation: when the doubled capacity would cross the cap, flush first.
+                // (Deciding after the push lets one doubling overshoot CHUNK_BUFFER_BUDGET_BYTES.)
+                let full = shard_chunks[shard].len() == shard_chunks[shard].capacity();
+                if full
+                    && (chunk_reserved_keys + shard_chunks[shard].capacity().max(1))
+                        * std::mem::size_of::<u64>()
+                        > CHUNK_BUFFER_BUDGET_BYTES
+                {
+                    flush_shard_chunks(
+                        &mut shard_chunks,
+                        &mut on_chunk,
+                        &mut chunk_keys,
+                        &mut chunk_reserved_keys,
+                    )?;
+                }
                 let buffer = &mut shard_chunks[shard];
-                let reserved_before = buffer.capacity();
+                if buffer.len() == buffer.capacity() {
+                    let additional = buffer.capacity().max(1);
+                    buffer
+                        .try_reserve_exact(additional)
+                        .map_err(|_| BypassReason::ResourceBudget)?;
+                    chunk_reserved_keys += additional;
+                }
                 buffer.push(canon);
                 chunk_keys += 1;
-                chunk_reserved_keys += buffer.capacity() - reserved_before;
 
-                if chunk_keys >= CHUNK_FLUSH_KEYS
-                    || chunk_reserved_keys * std::mem::size_of::<u64>() >= CHUNK_BUFFER_BUDGET_BYTES
-                {
-                    on_chunk(&shard_chunks)?;
-                    for v in &mut shard_chunks {
-                        v.clear();
-                        if v.capacity() > CHUNK_KEYS_PER_SHARD {
-                            v.shrink_to(CHUNK_KEYS_PER_SHARD);
-                        }
-                    }
-                    chunk_keys = 0;
-                    chunk_reserved_keys = NUM_SHARDS * CHUNK_KEYS_PER_SHARD;
+                if chunk_keys >= CHUNK_FLUSH_KEYS {
+                    flush_shard_chunks(
+                        &mut shard_chunks,
+                        &mut on_chunk,
+                        &mut chunk_keys,
+                        &mut chunk_reserved_keys,
+                    )?;
                 }
             }
         }
@@ -1540,6 +1589,58 @@ mod tests {
         })
         .expect("streaming never bypasses on its own");
         assert_eq!(flushes, 4, "three full chunks plus the remainder");
+    }
+
+    #[test]
+    fn test_streaming_chunk_buffers_stay_within_budget_when_chunks_concentrate_in_one_shard() {
+        // The adversarial shape named by the review: a uniform chunk, then chunks whose
+        // ~1,000,000 keys all hash into ONE shard (a homopolymer read yields a single
+        // distinct canonical k-mer; A/T and C/G pair up), alternating between two shards.
+        // Reserved bytes are measured at every flush, i.e. while the chunk's growth is still
+        // held, so the 16 MiB cap has to hold before the flush decision — not only after it.
+        let mut bank = ReadBank::new();
+        let mut expected_keys = 0usize;
+        let mut push = |read: &[u8]| {
+            expected_keys += read.len() - 23 + 1;
+            bank.merged_reads.push_seq(read);
+        };
+        for i in 0..8_000u64 {
+            push(&gen_dna(150, splitmix64(0x2100_0000 + i)));
+        }
+        for base in [b'A', b'C', b'G', b'T'] {
+            let read = vec![base; 150];
+            for _ in 0..8_000 {
+                push(&read);
+            }
+        }
+
+        let mut flushes = 0usize;
+        let mut delivered_keys = 0usize;
+        let mut max_reserved_bytes = 0usize;
+        stream_bank_kmers_chunked(&bank, 23, |chunks| {
+            flushes += 1;
+            delivered_keys += chunks.iter().map(Vec::len).sum::<usize>();
+            let reserved_bytes: usize = chunks
+                .iter()
+                .map(|v| v.capacity() * std::mem::size_of::<u64>())
+                .sum();
+            max_reserved_bytes = max_reserved_bytes.max(reserved_bytes);
+            assert!(
+                reserved_bytes <= CHUNK_BUFFER_BUDGET_BYTES,
+                "flush {flushes}: streaming buffers reserved {reserved_bytes} bytes, \
+                 cap {CHUNK_BUFFER_BUDGET_BYTES}"
+            );
+            Ok(())
+        })
+        .expect("streaming never bypasses on its own");
+        eprintln!(
+            "streaming buffers: {flushes} flushes, {delivered_keys} keys, \
+             max reserved {max_reserved_bytes} bytes (cap {CHUNK_BUFFER_BUDGET_BYTES})"
+        );
+
+        // Early flushes must neither drop nor duplicate keys, and every full chunk flushes.
+        assert_eq!(delivered_keys, expected_keys);
+        assert!(flushes >= 6, "got {flushes} flushes");
     }
 
     fn gen_dna(len: usize, seed: u64) -> Vec<u8> {
