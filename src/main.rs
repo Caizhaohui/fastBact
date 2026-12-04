@@ -6,6 +6,7 @@ use clap::Parser;
 use fastbact::cli::Cli;
 use fastbact::graph::build::build_cdbg_ext;
 use fastbact::graph::local_multik::{upgrade_multik_ext, upgrade_multik_legacy};
+use fastbact::ingest::corrector::{maybe_correct_read_bank, CorrectionConfig, CorrectionMode};
 use fastbact::ingest::estimator::{
     compute_effective_kmers_post_ingest, estimate_genome, EstimatorConfidence,
 };
@@ -318,6 +319,65 @@ fn main() -> Result<()> {
         requested_kmers
     };
 
+    let effective_g = args
+        .genome_size
+        .filter(|&g| g > 0)
+        .unwrap_or(estimate.genome_size);
+
+    // Stage 2.5: Lightweight Pre-Assembly Read Error Correction (M3)
+    let corr_mode: CorrectionMode = args.read_correction.into();
+    let bank = if corr_mode == CorrectionMode::Off {
+        info!("[Stage 2.5/6] Read Error Correction bypassed (mode=off)");
+        bank
+    } else {
+        info!(
+            "[Stage 2.5/6] Read Error Correction (mode={}, effective_g={} bp)...",
+            corr_mode, effective_g
+        );
+        let t_s25 = Instant::now();
+        let corr_cfg = CorrectionConfig {
+            mode: corr_mode,
+            ..CorrectionConfig::default()
+        };
+        let (corrected_bank, corr_stats) =
+            maybe_correct_read_bank(bank, corr_mode, &estimate, effective_g, &corr_cfg);
+        if let Some(reason) = corr_stats.bypass_reason {
+            info!(
+                "[Stage 2.5/6] Read Error Correction bypassed: bypass_reason={}, reads_total={}, b1_bytes={}, b1_fill_ratio={:.4}, b1_est_fpr={:.6}, candidate_kmers={}, trusted_kmers={}, table_bytes={}, t_solid={} (elapsed: {:.2?})",
+                reason,
+                corr_stats.reads_total,
+                corr_stats.b1_bytes,
+                corr_stats.b1_fill_ratio,
+                corr_stats.b1_est_fpr,
+                corr_stats.candidate_kmers,
+                corr_stats.trusted_kmers,
+                corr_stats.table_bytes,
+                corr_stats.t_solid,
+                t_s25.elapsed()
+            );
+        } else {
+            info!(
+                "[Stage 2.5/6] Read Error Correction complete: k_corr={}, t_solid={}, b1_bytes={}, b1_fill_ratio={:.4}, b1_est_fpr={:.6}, candidate_kmers={}, trusted_kmers={}, table_bytes={}, reads_total={}, reads_modified={}, bases_modified={}, abstained_ambiguous={}, abstained_allele_guard={}, abstained_edit_budget={} (elapsed: {:.2?})",
+                corr_cfg.k_corr,
+                corr_stats.t_solid,
+                corr_stats.b1_bytes,
+                corr_stats.b1_fill_ratio,
+                corr_stats.b1_est_fpr,
+                corr_stats.candidate_kmers,
+                corr_stats.trusted_kmers,
+                corr_stats.table_bytes,
+                corr_stats.reads_total,
+                corr_stats.reads_modified,
+                corr_stats.bases_modified,
+                corr_stats.abstained_ambiguous,
+                corr_stats.abstained_allele_guard,
+                corr_stats.abstained_edit_budget,
+                t_s25.elapsed()
+            );
+        }
+        corrected_bank
+    };
+
     let mut stage_telemetries = Vec::new();
     // Resolved first k: the explicit k1, or the post-ingest auto k1.
     let k1 = kmers[0];
@@ -331,10 +391,6 @@ fn main() -> Result<()> {
     };
 
     // Stage 3: Initial cDBG Build
-    let effective_g = args
-        .genome_size
-        .filter(|&g| g > 0)
-        .unwrap_or(estimate.genome_size);
     let g_source = if args.genome_size.filter(|&g| g > 0).is_some() {
         "CLI_USER_SPECIFIED"
     } else {

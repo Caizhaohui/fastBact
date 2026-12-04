@@ -1,7 +1,27 @@
 //! Command-line argument parser for fastBact.
 
-use clap::Parser;
+use crate::ingest::CorrectionMode;
+use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
+
+/// CLI value enum for `--read-correction <off|auto|on>`.
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CorrectionModeArg {
+    #[default]
+    Off,
+    Auto,
+    On,
+}
+
+impl From<CorrectionModeArg> for CorrectionMode {
+    fn from(arg: CorrectionModeArg) -> Self {
+        match arg {
+            CorrectionModeArg::Off => CorrectionMode::Off,
+            CorrectionModeArg::Auto => CorrectionMode::Auto,
+            CorrectionModeArg::On => CorrectionMode::On,
+        }
+    }
+}
 
 /// Widest k-mer size supported by any `KmerInt` implementation
 /// (`[u64; 4]::MAX_K`). Enforced at runtime (M1A-02, FB-AUD-019.1);
@@ -180,6 +200,10 @@ pub struct Cli {
     /// Directory to dump intermediate stage FASTAs & telemetry JSON
     #[arg(long, hide = true)]
     pub dump_stages: Option<PathBuf>,
+
+    /// Lightweight pre-assembly read error correction mode (off, auto, on)
+    #[arg(long = "read-correction", value_enum, default_value_t = CorrectionModeArg::Off)]
+    pub read_correction: CorrectionModeArg,
 }
 
 #[cfg(test)]
@@ -311,5 +335,30 @@ mod tests {
         let cli = Cli::try_parse_from(required.into_iter().chain(["--min-cov", "2.0"]))
             .expect("explicit `--min-cov 2.0` must parse");
         assert_eq!(cli.min_cov, 2.0);
+    }
+
+    #[test]
+    fn test_read_correction_cli_parsing() {
+        let required = ["fastBact", "-1", "r1.fq.gz", "-2", "r2.fq.gz"];
+
+        let cli_default = Cli::try_parse_from(required).expect("default must parse");
+        assert_eq!(cli_default.read_correction, CorrectionModeArg::Off);
+
+        let cli_off = Cli::try_parse_from(required.into_iter().chain(["--read-correction", "off"]))
+            .expect("off must parse");
+        assert_eq!(cli_off.read_correction, CorrectionModeArg::Off);
+
+        let cli_auto =
+            Cli::try_parse_from(required.into_iter().chain(["--read-correction", "auto"]))
+                .expect("auto must parse");
+        assert_eq!(cli_auto.read_correction, CorrectionModeArg::Auto);
+
+        let cli_on = Cli::try_parse_from(required.into_iter().chain(["--read-correction", "on"]))
+            .expect("on must parse");
+        assert_eq!(cli_on.read_correction, CorrectionModeArg::On);
+
+        let cli_invalid =
+            Cli::try_parse_from(required.into_iter().chain(["--read-correction", "invalid"]));
+        assert!(cli_invalid.is_err(), "invalid mode must be rejected");
     }
 }
