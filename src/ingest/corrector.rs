@@ -883,8 +883,8 @@ fn evaluate_position(
         .copied()
         .max()
         .unwrap_or(0);
-    let guard_thresh = 5u16.max(((0.20 * c_best as f64).floor()) as u16);
-    if c_orig_min >= 5 || c_orig_max >= guard_thresh {
+    let guard_thresh = 5u16.max(c_best / 5);
+    if (c_orig_min >= 5 && c_orig_min.saturating_mul(20) >= c_best) || c_orig_max >= guard_thresh {
         stats.abstained_allele_guard += 1;
         return false;
     }
