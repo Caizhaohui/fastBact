@@ -638,21 +638,22 @@ where
                 };
 
                 let shard = ShardedKmerTable::shard_idx(canon);
-                // A push into a full buffer reallocates it, so settle the byte budget before
-                // that allocation: when the doubled capacity would cross the cap, flush first.
-                // (Deciding after the push lets one doubling overshoot CHUNK_BUFFER_BUDGET_BYTES.)
-                let full = shard_chunks[shard].len() == shard_chunks[shard].capacity();
-                if full
-                    && (chunk_reserved_keys + shard_chunks[shard].capacity().max(1))
-                        * std::mem::size_of::<u64>()
-                        > CHUNK_BUFFER_BUDGET_BYTES
-                {
-                    flush_shard_chunks(
-                        &mut shard_chunks,
-                        &mut on_chunk,
-                        &mut chunk_keys,
-                        &mut chunk_reserved_keys,
-                    )?;
+                // A push into a full buffer reallocates it, transiently holding both the old
+                // buffer and the new 2x allocation (capacity * 2 * 8 bytes). Flush before the
+                // reallocating push if that transient would exceed CHUNK_BUFFER_BUDGET_BYTES.
+                if shard_chunks[shard].len() == shard_chunks[shard].capacity() {
+                    let total_reserved_bytes = chunk_reserved_keys * std::mem::size_of::<u64>();
+                    let extra_bytes =
+                        shard_chunks[shard].capacity().max(1) * 2 * std::mem::size_of::<u64>();
+                    if total_reserved_bytes.saturating_add(extra_bytes) > CHUNK_BUFFER_BUDGET_BYTES
+                    {
+                        flush_shard_chunks(
+                            &mut shard_chunks,
+                            &mut on_chunk,
+                            &mut chunk_keys,
+                            &mut chunk_reserved_keys,
+                        )?;
+                    }
                 }
                 let buffer = &mut shard_chunks[shard];
                 if buffer.len() == buffer.capacity() {
@@ -1052,6 +1053,9 @@ pub fn correct_read_seq(
     if seq.len() < k || !(15..=31).contains(&k) || k % 2 == 0 {
         return (seq.to_vec(), stats);
     }
+    if seq.len() > 2048 {
+        return (seq.to_vec(), stats);
+    }
 
     let orig_counts = compute_orig_counts(seq, table, k);
     let max_edits = (seq.len() / 15).max(5);
@@ -1107,8 +1111,7 @@ pub fn correct_read_seq(
         }
         let adj = p + 1 == trusted_left;
         if !evaluated[p] {
-            evaluated[p] = true;
-            if evaluate_position(
+            let modified = evaluate_position(
                 &mut work,
                 p,
                 k,
@@ -1117,7 +1120,11 @@ pub fn correct_read_seq(
                 table,
                 adj,
                 &mut stats,
-            ) {
+            );
+            if adj || modified {
+                evaluated[p] = true;
+            }
+            if modified {
                 edits += 1;
             }
         }
@@ -1136,8 +1143,7 @@ pub fn correct_read_seq(
         }
         let adj = p == trusted_right + 1;
         if !evaluated[p] {
-            evaluated[p] = true;
-            if evaluate_position(
+            let modified = evaluate_position(
                 &mut work,
                 p,
                 k,
@@ -1146,7 +1152,11 @@ pub fn correct_read_seq(
                 table,
                 adj,
                 &mut stats,
-            ) {
+            );
+            if adj || modified {
+                evaluated[p] = true;
+            }
+            if modified {
                 edits += 1;
             }
         }
@@ -1641,6 +1651,12 @@ mod tests {
         // Early flushes must neither drop nor duplicate keys, and every full chunk flushes.
         assert_eq!(delivered_keys, expected_keys);
         assert!(flushes >= 6, "got {flushes} flushes");
+        // Doubling transient accounting (total_reserved_bytes + cap * 2 * 8 <= 16 MiB)
+        // flushes before a concentrated shard can double past 502_048 keys (~11.9 MiB).
+        assert!(
+            max_reserved_bytes <= 12 * 1024 * 1024,
+            "max_reserved_bytes={max_reserved_bytes} exceeded expected pre-doubling cap"
+        );
     }
 
     fn gen_dna(len: usize, seed: u64) -> Vec<u8> {
@@ -1961,6 +1977,71 @@ mod tests {
         let (corrected, stats) = correct_read_seq(&read, &table, k, t_solid);
         assert_eq!(corrected, truth);
         assert_eq!(stats.bases_modified, 3);
+    }
+
+    #[test]
+    fn test_correct_read_seq_skips_reads_longer_than_2048() {
+        let k = 23;
+        let t_solid = 5;
+        let truth_long = gen_dna(2049, 0x1010);
+        let mut table = ShardedKmerTable::new();
+        insert_seq_kmers(&mut table, &truth_long, k, 50);
+
+        let mut read_2049 = truth_long.clone();
+        read_2049[100] = alt_base(read_2049[100]);
+        let (corrected_2049, stats_2049) = correct_read_seq(&read_2049, &table, k, t_solid);
+        assert_eq!(corrected_2049, read_2049);
+        assert_eq!(stats_2049, ReadEditStats::default());
+
+        let mut read_2048 = truth_long[..2048].to_vec();
+        read_2048[100] = alt_base(read_2048[100]);
+        let (corrected_2048, stats_2048) = correct_read_seq(&read_2048, &table, k, t_solid);
+        assert_eq!(corrected_2048, &truth_long[..2048]);
+        assert_eq!(stats_2048.bases_modified, 1);
+    }
+
+    #[test]
+    fn test_secondary_anchor_corrects_adjacent_read_ends_after_pass1_gap() {
+        let k = 23;
+        let t_solid = 5;
+
+        // Left secondary anchor + ambiguous Pass 1 barrier at 69 + error at read start 0.
+        let truth_l = gen_dna(150, 0x1011);
+        let mut hap_l_alt = truth_l.clone();
+        hap_l_alt[69] = alt_base(truth_l[69]);
+        let mut table_l = ShardedKmerTable::new();
+        insert_seq_kmers(&mut table_l, &truth_l, k, 60);
+        insert_seq_kmers(&mut table_l, &hap_l_alt, k, 60);
+
+        let mut read_l = truth_l.clone();
+        read_l[69] = alt_base(alt_base(truth_l[69]));
+        read_l[0] = alt_base(read_l[0]);
+        let (corr_l, stats_l) = correct_read_seq(&read_l, &table_l, k, t_solid);
+        assert_eq!(
+            corr_l[0], truth_l[0],
+            "5' read end adjacent to secondary anchor must be corrected"
+        );
+        assert_eq!(stats_l.bases_modified, 1);
+        assert_eq!(stats_l.abstained_ambiguous, 1);
+
+        // Right secondary anchor + ambiguous Pass 1 barrier at 80 + error at read end 149.
+        let truth_r = gen_dna(150, 0x1012);
+        let mut hap_r_alt = truth_r.clone();
+        hap_r_alt[80] = alt_base(truth_r[80]);
+        let mut table_r = ShardedKmerTable::new();
+        insert_seq_kmers(&mut table_r, &truth_r, k, 60);
+        insert_seq_kmers(&mut table_r, &hap_r_alt, k, 60);
+
+        let mut read_r = truth_r.clone();
+        read_r[80] = alt_base(alt_base(truth_r[80]));
+        read_r[149] = alt_base(read_r[149]);
+        let (corr_r, stats_r) = correct_read_seq(&read_r, &table_r, k, t_solid);
+        assert_eq!(
+            corr_r[149], truth_r[149],
+            "3' read end adjacent to secondary anchor must be corrected"
+        );
+        assert_eq!(stats_r.bases_modified, 1);
+        assert_eq!(stats_r.abstained_ambiguous, 1);
     }
 
     #[test]
