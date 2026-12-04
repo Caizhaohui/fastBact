@@ -290,14 +290,14 @@ impl Default for ShardedKmerTable {
     }
 }
 
-/// Computes `T_solid = clamp(max(3, floor(0.15 * D_k)), 3, 12)` unless overridden.
+/// Computes `T_solid = clamp(floor(0.08 * D_k), 3, 8)` unless overridden.
 #[inline]
 pub fn compute_t_solid(post_ingest_cov: f64, override_t: Option<u16>) -> u16 {
     if let Some(t) = override_t {
         return t.max(3);
     }
-    let raw = (0.15 * post_ingest_cov).floor() as i64;
-    raw.clamp(3, 12) as u16
+    let raw = (0.08 * post_ingest_cov).floor() as i64;
+    raw.clamp(3, 8) as u16
 }
 
 /// Computes the exact median read length across all reads in `bank`
@@ -714,13 +714,18 @@ fn evaluate_position(
     }
 
     let (best_alt, c_best) = passing[0];
+    let c_orig_min = orig_counts[s_min..=s_max]
+        .iter()
+        .copied()
+        .min()
+        .unwrap_or(0);
     let c_orig_max = orig_counts[s_min..=s_max]
         .iter()
         .copied()
         .max()
         .unwrap_or(0);
-    let guard_thresh = 2u16.max(((0.05 * c_best as f64).floor()) as u16);
-    if c_orig_max >= 3 || c_orig_max >= guard_thresh {
+    let guard_thresh = 2u16.max(((0.10 * c_best as f64).floor()) as u16);
+    if c_orig_min >= 3 || c_orig_max >= guard_thresh {
         stats.abstained_allele_guard += 1;
         return false;
     }
@@ -729,12 +734,30 @@ fn evaluate_position(
     true
 }
 
+fn find_all_anchors(orig_counts: &[u16], t_solid: u16) -> Vec<(usize, usize)> {
+    let mut anchors = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    for (i, &c) in orig_counts.iter().enumerate() {
+        if c >= t_solid {
+            if cur_start.is_none() {
+                cur_start = Some(i);
+            }
+        } else if let Some(s) = cur_start.take() {
+            anchors.push((s, i - 1));
+        }
+    }
+    if let Some(s) = cur_start {
+        anchors.push((s, orig_counts.len() - 1));
+    }
+    anchors
+}
+
 /// Conservatively corrects substitution errors in a single read sequence using the
 /// frozen `ShardedKmerTable`.
 ///
 /// Preserves read length (`out.len() == seq.len()`) and leaves unanchored reads
 /// untouched. Enforces `ALL_OR_NOTHING_EDIT_BUDGET`: if accepted edits exceed
-/// `max(2, seq.len() / 50)`, the entire read is reverted to `seq`.
+/// `max(4, seq.len() / 25)`, the entire read is reverted to `seq`.
 pub fn correct_read_seq(
     seq: &[u8],
     table: &ShardedKmerTable,
@@ -756,12 +779,14 @@ pub fn correct_read_seq(
     let anchor_base_end = anchor_kmer_end + k - 1;
 
     let mut work = seq.to_vec();
+    let mut evaluated = vec![false; seq.len()];
     let mut edits = 0usize;
 
-    // Extend left from anchor_base_start - 1 down to 0.
+    // Pass 1: Extend left from primary anchor_base_start - 1 down to 0.
     let mut trusted_left = anchor_base_start;
     for p in (0..anchor_base_start).rev() {
         let adj = p + 1 == trusted_left;
+        evaluated[p] = true;
         if evaluate_position(
             &mut work,
             p,
@@ -779,10 +804,11 @@ pub fn correct_read_seq(
         }
     }
 
-    // Extend right from anchor_base_end + 1 to seq.len() - 1.
+    // Pass 1: Extend right from primary anchor_base_end + 1 to seq.len() - 1.
     let mut trusted_right = anchor_base_end;
     for p in (anchor_base_end + 1)..seq.len() {
         let adj = p == trusted_right + 1;
+        evaluated[p] = true;
         if evaluate_position(
             &mut work,
             p,
@@ -800,7 +826,74 @@ pub fn correct_read_seq(
         }
     }
 
-    let max_edits = (seq.len() / 50).max(2);
+    // Pass 2: If any k-mers remain untrusted and secondary anchors exist, extend
+    // from each remaining trusted anchor for any not-yet-evaluated positions.
+    let anchors = find_all_anchors(&orig_counts, t_solid);
+    if anchors.len() > 1 {
+        let cur_counts = compute_orig_counts(&work, table, k);
+        let has_untrusted = cur_counts.iter().any(|&c| c < t_solid);
+        if has_untrusted {
+            for &(ak_start, ak_end) in &anchors {
+                if ak_start == anchor_kmer_start && ak_end == anchor_kmer_end {
+                    continue;
+                }
+                let b_start = ak_start;
+                let b_end = ak_end + k - 1;
+
+                let mut t_left = b_start;
+                for p in (0..b_start).rev() {
+                    let adj = p + 1 == t_left;
+                    if !evaluated[p] {
+                        evaluated[p] = true;
+                        if query_window_count(&work[p..p + k], table) < t_solid
+                            && evaluate_position(
+                                &mut work,
+                                p,
+                                k,
+                                t_solid,
+                                &orig_counts,
+                                table,
+                                adj,
+                                &mut stats,
+                            )
+                        {
+                            edits += 1;
+                        }
+                    }
+                    if adj && query_window_count(&work[p..p + k], table) >= t_solid {
+                        t_left = p;
+                    }
+                }
+
+                let mut t_right = b_end;
+                for p in (b_end + 1)..seq.len() {
+                    let adj = p == t_right + 1;
+                    if !evaluated[p] {
+                        evaluated[p] = true;
+                        if query_window_count(&work[p + 1 - k..=p], table) < t_solid
+                            && evaluate_position(
+                                &mut work,
+                                p,
+                                k,
+                                t_solid,
+                                &orig_counts,
+                                table,
+                                adj,
+                                &mut stats,
+                            )
+                        {
+                            edits += 1;
+                        }
+                    }
+                    if adj && query_window_count(&work[p + 1 - k..=p], table) >= t_solid {
+                        t_right = p;
+                    }
+                }
+            }
+        }
+    }
+
+    let max_edits = (seq.len() / 25).max(4);
     if edits > max_edits {
         stats.abstained_edit_budget += 1;
         return (seq.to_vec(), stats);
@@ -1303,11 +1396,11 @@ mod tests {
         let mut table = ShardedKmerTable::new();
         insert_seq_kmers(&mut table, &truth, k, 60);
 
-        // max_edits for 150 bp is max(2, 150/50) = 3.
-        // Place 4 well-separated errors outside a central anchor [45..105]:
-        // 10, 35 (left) and 115, 140 (right).
+        // max_edits for 150 bp is max(4, 150/25) = 6.
+        // Place 7 well-separated errors outside a central anchor [60..100]:
+        // 5, 20, 35, 50 (left) and 110, 125, 140 (right).
         let mut read = truth.clone();
-        for &pos in &[10usize, 35, 115, 140] {
+        for &pos in &[5usize, 20, 35, 50, 110, 125, 140] {
             read[pos] = alt_base(read[pos]);
         }
 
@@ -1318,6 +1411,26 @@ mod tests {
         );
         assert_eq!(stats.bases_modified, 0);
         assert_eq!(stats.abstained_edit_budget, 1);
+    }
+
+    #[test]
+    fn test_multi_anchor_two_error_gap_recovery() {
+        let k = 23;
+        let t_solid = 5;
+        let truth = gen_dna(150, 0x100E);
+        let mut table = ShardedKmerTable::new();
+        insert_seq_kmers(&mut table, &truth, k, 60);
+
+        // Two adjacent errors at [40, 41] split the read into a secondary anchor [11..39]
+        // and a primary anchor [42..149]. An isolated error at [10] on the far side of the
+        // secondary anchor must still be corrected without being blocked by the [40, 41] gap!
+        let mut read = truth.clone();
+        read[10] = alt_base(read[10]);
+        read[40] = alt_base(read[40]);
+        read[41] = alt_base(read[41]);
+        let (corrected, stats) = correct_read_seq(&read, &table, k, t_solid);
+        assert_eq!(corrected[10], truth[10]);
+        assert_eq!(stats.bases_modified, 1);
     }
 
     #[test]
