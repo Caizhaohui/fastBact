@@ -213,6 +213,28 @@ impl BitSeqArena {
         }
     }
 
+    /// Creates an arena pre-allocated with exact capacity for `num_seqs` and `total_bases`,
+    /// returning an `Err` instead of panicking/aborting on reservation failure.
+    pub fn try_with_capacity(num_seqs: usize, total_bases: usize) -> Result<Self, &'static str> {
+        let num_words = total_bases.div_ceil(32);
+        let mut data = Vec::new();
+        let mut offsets = Vec::new();
+        let mut lengths = Vec::new();
+        data.try_reserve_exact(num_words)
+            .map_err(|_| "BitSeqArena data try_reserve_exact failed")?;
+        offsets
+            .try_reserve_exact(num_seqs)
+            .map_err(|_| "BitSeqArena offsets try_reserve_exact failed")?;
+        lengths
+            .try_reserve_exact(num_seqs)
+            .map_err(|_| "BitSeqArena lengths try_reserve_exact failed")?;
+        Ok(Self {
+            data,
+            offsets,
+            lengths,
+        })
+    }
+
     /// Returns the number of sequences in the arena.
     #[inline(always)]
     pub fn len(&self) -> usize {
@@ -436,6 +458,25 @@ impl ReadBank {
         }
     }
 
+    /// Pre-reserves `merged_reads`, `pe_forward`, and `pe_reverse` matching `other`'s
+    /// exact sequence counts and base counts using `try_reserve_exact`.
+    pub fn try_with_capacity_matching(other: &ReadBank) -> Result<Self, &'static str> {
+        Ok(Self {
+            merged_reads: BitSeqArena::try_with_capacity(
+                other.merged_reads.len(),
+                other.merged_reads.total_bases(),
+            )?,
+            pe_forward: BitSeqArena::try_with_capacity(
+                other.pe_forward.len(),
+                other.pe_forward.total_bases(),
+            )?,
+            pe_reverse: BitSeqArena::try_with_capacity(
+                other.pe_reverse.len(),
+                other.pe_reverse.total_bases(),
+            )?,
+        })
+    }
+
     pub fn total_reads(&self) -> usize {
         self.merged_reads.len() + self.pe_forward.len() + self.pe_reverse.len()
     }
@@ -639,5 +680,24 @@ mod tests {
                 assert_eq!(arena.get_base_ascii(id, pos), seq[pos]);
             }
         }
+    }
+
+    #[test]
+    fn test_try_with_capacity_and_matching() {
+        let mut bank = ReadBank::new();
+        bank.merged_reads.push_seq(b"ACGTACGTACGT");
+        bank.pe_forward.push_seq(b"GGGGTTTT");
+        bank.pe_reverse.push_seq(b"CCCCAAAA");
+
+        let reserved = ReadBank::try_with_capacity_matching(&bank)
+            .expect("small ReadBank reservation should succeed");
+        assert!(reserved.merged_reads.data.capacity() >= 1);
+        assert!(reserved.merged_reads.offsets.capacity() >= 1);
+        assert!(reserved.pe_forward.offsets.capacity() >= 1);
+        assert!(reserved.pe_reverse.offsets.capacity() >= 1);
+
+        // Overflow/impossible capacity must return Err instead of panicking
+        let err = BitSeqArena::try_with_capacity(usize::MAX / 8, 0);
+        assert!(err.is_err());
     }
 }
