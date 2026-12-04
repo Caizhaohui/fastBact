@@ -27,13 +27,16 @@ pub const NUM_SHARDS: usize = 64;
 pub const CHUNK_FLUSH_KEYS: usize = 1_000_000;
 
 /// Hard budget constants (bytes) from the M3 Correction Architecture Contract.
-pub const MAX_B1_BYTES: usize = 96 * 1024 * 1024;
+pub const MAX_B1_BYTES: usize = 128 * 1024 * 1024;
 pub const CHUNK_BUFFER_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 pub const PASS3_CHUNK_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 pub const WORKER_SCRATCH_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 pub const ALLOCATOR_HEADROOM_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_TABLE_BYTES: usize = 384 * 1024 * 1024;
-pub const DEFAULT_MAX_INCREMENTAL_BYTES: usize = 640 * 1024 * 1024;
+pub const MAX_TABLE_BYTES: usize = 300 * 1024 * 1024;
+pub const DEFAULT_MAX_INCREMENTAL_BYTES: usize = 512 * 1024 * 1024;
+
+/// Per-shard unsorted key threshold before in-place `sort_unstable` + `dedup` in Pass 1.
+const SHARD_DEDUP_THRESHOLD: usize = 65_536;
 
 /// Number of hash probes per key inside each 64-byte (512-bit) Bloom block.
 const BLOOM_K_HASHES: usize = 5;
@@ -277,22 +280,39 @@ impl ShardStore {
     }
 
     fn compact_in_place(&mut self) {
-        let map = match std::mem::replace(self, ShardStore::Compact(CompactShard::default())) {
-            ShardStore::Map(m) => m,
-            ShardStore::Compact(c) => {
-                *self = ShardStore::Compact(c);
-                return;
+        match self {
+            ShardStore::Map(_) => {
+                let map =
+                    match std::mem::replace(self, ShardStore::Compact(CompactShard::default())) {
+                        ShardStore::Map(m) => m,
+                        ShardStore::Compact(_) => unreachable!(),
+                    };
+                let mut entries: Vec<(u64, u16)> =
+                    map.into_iter().filter(|&(_, c)| c >= 2).collect();
+                entries.sort_unstable_by_key(|&(k, _)| k);
+                let mut keys = Vec::with_capacity(entries.len());
+                let mut counts = Vec::with_capacity(entries.len());
+                for (k, c) in entries {
+                    keys.push(k);
+                    counts.push(c);
+                }
+                *self = ShardStore::Compact(CompactShard { keys, counts });
             }
-        };
-        let mut entries: Vec<(u64, u16)> = map.into_iter().filter(|&(_, c)| c >= 2).collect();
-        entries.sort_unstable_by_key(|&(k, _)| k);
-        let mut keys = Vec::with_capacity(entries.len());
-        let mut counts = Vec::with_capacity(entries.len());
-        for (k, c) in entries {
-            keys.push(k);
-            counts.push(c);
+            ShardStore::Compact(c) => {
+                let mut write_idx = 0usize;
+                for read_idx in 0..c.keys.len() {
+                    if c.counts[read_idx] >= 2 {
+                        c.keys[write_idx] = c.keys[read_idx];
+                        c.counts[write_idx] = c.counts[read_idx];
+                        write_idx += 1;
+                    }
+                }
+                c.keys.truncate(write_idx);
+                c.counts.truncate(write_idx);
+                c.keys.shrink_to_fit();
+                c.counts.shrink_to_fit();
+            }
         }
-        *self = ShardStore::Compact(CompactShard { keys, counts });
     }
 }
 
@@ -605,35 +625,52 @@ pub fn build_exact_kmer_table(
     }
     let actual_b1_bytes: usize = b1_shards.iter().map(|s| s.byte_len()).sum();
 
-    let mut table = ShardedKmerTable::new();
+    let mut shard_vecs: Vec<Vec<u64>> = (0..NUM_SHARDS).map(|_| Vec::new()).collect();
+    let mut pending_counts = vec![0usize; NUM_SHARDS];
     let pass1_overhead = actual_b1_bytes
         + CHUNK_BUFFER_BUDGET_BYTES
         + WORKER_SCRATCH_BUDGET_BYTES
         + ALLOCATOR_HEADROOM_BYTES;
 
-    // Pass 1: Deterministic chunked singleton filtering -> insert candidates with count 0.
+    // Pass 1: Deterministic chunked singleton filtering -> collect candidates in sorted/deduped Vec<u64> (8 B/entry).
     stream_bank_kmers_chunked(bank, k, |chunks| {
         b1_shards
             .par_iter_mut()
-            .zip(table.shards.par_iter_mut())
+            .zip(shard_vecs.par_iter_mut())
+            .zip(pending_counts.par_iter_mut())
             .zip(chunks.par_iter())
-            .for_each(|((b1, store), keys)| {
-                let map = store.as_map_mut();
+            .for_each(|(((b1, vec), pending), keys)| {
                 for &kmer in keys {
                     if b1.test_and_set(kmer) {
-                        map.entry(kmer).or_insert(0);
+                        vec.push(kmer);
+                        *pending += 1;
                     }
+                }
+                if *pending >= SHARD_DEDUP_THRESHOLD {
+                    vec.sort_unstable();
+                    vec.dedup();
+                    *pending = 0;
                 }
             });
 
-        let table_bytes = table.estimated_bytes();
-        if table_bytes > MAX_TABLE_BYTES
-            || pass1_overhead.saturating_add(table_bytes) > max_incremental_bytes
+        let vec_bytes: usize = shard_vecs
+            .iter()
+            .map(|v| v.capacity() * std::mem::size_of::<u64>())
+            .sum();
+        if vec_bytes > MAX_TABLE_BYTES
+            || pass1_overhead.saturating_add(vec_bytes) > max_incremental_bytes
         {
             return Err(BypassReason::ResourceBudget);
         }
         Ok(())
     })?;
+
+    // Final Pass 1 sort + dedup + shrink_to_fit across all 64 shards.
+    shard_vecs.par_iter_mut().for_each(|vec| {
+        vec.sort_unstable();
+        vec.dedup();
+        vec.shrink_to_fit();
+    });
 
     let b1_fill_ratio = b1_shards.iter().map(|s| s.fill_ratio()).sum::<f64>() / NUM_SHARDS as f64;
     let b1_est_fpr = b1_shards.iter().map(|s| s.est_fpr()).sum::<f64>() / NUM_SHARDS as f64;
@@ -641,17 +678,43 @@ pub fn build_exact_kmer_table(
     // Drop B_1 immediately after Pass 1 completes.
     drop(b1_shards);
 
-    // Pass 2: Deterministic chunked exact counting for registered keys only.
+    // Finalize CompactShards (10 B/entry) before Pass 2 exact counting.
+    let mut table = ShardedKmerTable {
+        shards: shard_vecs
+            .into_iter()
+            .map(|keys| {
+                let len = keys.len();
+                ShardStore::Compact(CompactShard {
+                    keys,
+                    counts: vec![0u16; len],
+                })
+            })
+            .collect(),
+    };
+
+    let pass2_overhead =
+        CHUNK_BUFFER_BUDGET_BYTES + WORKER_SCRATCH_BUDGET_BYTES + ALLOCATOR_HEADROOM_BYTES;
+    let table_bytes = table.estimated_bytes();
+    if table_bytes > MAX_TABLE_BYTES
+        || pass2_overhead.saturating_add(table_bytes) > max_incremental_bytes
+    {
+        return Err(BypassReason::ResourceBudget);
+    }
+
+    // Pass 2: Deterministic chunked exact counting via binary_search on sorted CompactShards.
     stream_bank_kmers_chunked(bank, k, |chunks| {
         table
             .shards
             .par_iter_mut()
             .zip(chunks.par_iter())
             .for_each(|(store, keys)| {
-                let map = store.as_map_mut();
+                let compact = match store {
+                    ShardStore::Compact(c) => c,
+                    ShardStore::Map(_) => unreachable!(),
+                };
                 for &kmer in keys {
-                    if let Some(cnt) = map.get_mut(&kmer) {
-                        *cnt = cnt.saturating_add(1);
+                    if let Ok(idx) = compact.keys.binary_search(&kmer) {
+                        compact.counts[idx] = compact.counts[idx].saturating_add(1);
                     }
                 }
             });
@@ -820,7 +883,7 @@ fn evaluate_position(
         .copied()
         .max()
         .unwrap_or(0);
-    let guard_thresh = 2u16.max(((0.10 * c_best as f64).floor()) as u16);
+    let guard_thresh = 5u16.max(((0.20 * c_best as f64).floor()) as u16);
     if c_orig_min >= 5 || c_orig_max >= guard_thresh {
         stats.abstained_allele_guard += 1;
         return false;
