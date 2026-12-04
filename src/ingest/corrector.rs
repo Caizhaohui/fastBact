@@ -35,6 +35,10 @@ pub const ALLOCATOR_HEADROOM_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_TABLE_BYTES: usize = 300 * 1024 * 1024;
 pub const DEFAULT_MAX_INCREMENTAL_BYTES: usize = 512 * 1024 * 1024;
 
+/// Maximum read length (bp) processed by k-mer streaming and correction.
+/// Reads longer than this bound are bypassed pre-decode so per-worker scratch stays <= 1 MiB.
+const MAX_CORR_READ_LEN: usize = 2048;
+
 /// Per-shard unsorted key threshold before in-place `sort_unstable` + `dedup` in Pass 1.
 const SHARD_DEDUP_THRESHOLD: usize = 65_536;
 
@@ -602,7 +606,7 @@ where
     let mut push_arena = |arena: &BitSeqArena| -> Result<(), BypassReason> {
         for id in 0..arena.len() as u32 {
             let len = arena.get_len(id) as usize;
-            if len < k {
+            if len < k || len > MAX_CORR_READ_LEN {
                 continue;
             }
             arena.extract_ascii_into(id, &mut buf);
@@ -1053,7 +1057,7 @@ pub fn correct_read_seq(
     if seq.len() < k || !(15..=31).contains(&k) || k % 2 == 0 {
         return (seq.to_vec(), stats);
     }
-    if seq.len() > 2048 {
+    if seq.len() > MAX_CORR_READ_LEN {
         return (seq.to_vec(), stats);
     }
 
@@ -1188,8 +1192,7 @@ pub fn correct_read_seq(
                     }
                     let adj = p + 1 == t_left;
                     if !evaluated[p] {
-                        evaluated[p] = true;
-                        if query_window_count(&work[p..p + k], table) < t_solid
+                        let modified = query_window_count(&work[p..p + k], table) < t_solid
                             && evaluate_position(
                                 &mut work,
                                 p,
@@ -1199,8 +1202,11 @@ pub fn correct_read_seq(
                                 table,
                                 adj,
                                 &mut stats,
-                            )
-                        {
+                            );
+                        if adj || modified {
+                            evaluated[p] = true;
+                        }
+                        if modified {
                             edits += 1;
                         }
                     }
@@ -1218,8 +1224,7 @@ pub fn correct_read_seq(
                     }
                     let adj = p == t_right + 1;
                     if !evaluated[p] {
-                        evaluated[p] = true;
-                        if query_window_count(&work[p + 1 - k..=p], table) < t_solid
+                        let modified = query_window_count(&work[p + 1 - k..=p], table) < t_solid
                             && evaluate_position(
                                 &mut work,
                                 p,
@@ -1229,8 +1234,11 @@ pub fn correct_read_seq(
                                 table,
                                 adj,
                                 &mut stats,
-                            )
-                        {
+                            );
+                        if adj || modified {
+                            evaluated[p] = true;
+                        }
+                        if modified {
                             edits += 1;
                         }
                     }
@@ -1283,11 +1291,28 @@ fn correct_arena_in_place(
         let chunk_end = pass3_chunk_end(&arena.lengths, chunk_start);
         let results: Vec<(u32, Vec<u8>, ReadEditStats)> = (chunk_start..chunk_end)
             .into_par_iter()
-            .map(|id| {
+            .filter_map(|id| {
                 let id_u32 = id as u32;
-                let seq = arena.extract_ascii(id_u32);
+                let len = arena.get_len(id_u32) as usize;
+                if len < k || len > MAX_CORR_READ_LEN {
+                    return None;
+                }
+                let mut seq = Vec::with_capacity(len);
+                arena.extract_ascii_into(id_u32, &mut seq);
                 let (corrected, rstats) = correct_read_seq(&seq, table, k, t_solid);
-                (id_u32, corrected, rstats)
+                if rstats.bases_modified == 0
+                    && rstats.abstained_ambiguous == 0
+                    && rstats.abstained_allele_guard == 0
+                    && rstats.abstained_edit_budget == 0
+                {
+                    return None;
+                }
+                let out_seq = if rstats.bases_modified > 0 {
+                    corrected
+                } else {
+                    Vec::new()
+                };
+                Some((id_u32, out_seq, rstats))
             })
             .collect();
 
@@ -2042,6 +2067,87 @@ mod tests {
         );
         assert_eq!(stats_r.bases_modified, 1);
         assert_eq!(stats_r.abstained_ambiguous, 1);
+    }
+
+    #[test]
+    fn test_third_anchor_corrects_adjacent_terminal_base() {
+        let k = 23;
+        let t_solid = 5;
+        let truth = gen_dna(200, 0x1013);
+
+        // Two independent ambiguous haplotype barriers split the read into 3 anchors:
+        // Anchor 1: k-mers [0..=67] (len 68, primary)
+        // Barrier 1: pos 90
+        // Anchor 2: k-mers [91..=117] (len 27, 1st secondary visited in Pass 2)
+        // Barrier 2: pos 140
+        // Anchor 3: k-mers [141..=176] (len 36, 3rd anchor, adjacent to terminal base 199)
+        let mut hap_alt_1 = truth.clone();
+        hap_alt_1[90] = alt_base(truth[90]);
+        let mut hap_alt_2 = truth.clone();
+        hap_alt_2[140] = alt_base(truth[140]);
+
+        let mut table = ShardedKmerTable::new();
+        insert_seq_kmers(&mut table, &truth, k, 60);
+        insert_seq_kmers(&mut table, &hap_alt_1, k, 60);
+        insert_seq_kmers(&mut table, &hap_alt_2, k, 60);
+
+        let mut read = truth.clone();
+        read[90] = alt_base(alt_base(truth[90]));
+        read[140] = alt_base(alt_base(truth[140]));
+        read[199] = alt_base(read[199]);
+
+        let (corr, stats) = correct_read_seq(&read, &table, k, t_solid);
+        assert_eq!(
+            corr[199], truth[199],
+            "3' terminal base adjacent to 3rd anchor must remain eligible after 2nd anchor's non-adjacent scan"
+        );
+        assert_eq!(stats.bases_modified, 1);
+    }
+
+    #[test]
+    fn test_streaming_and_pass3_skip_reads_longer_than_2048_pre_decode() {
+        let k = 23;
+        let t_solid = 5;
+        let truth_short = gen_dna(150, 0x1014);
+        let truth_long = gen_dna(2049, 0x1015);
+
+        let mut table = ShardedKmerTable::new();
+        insert_seq_kmers(&mut table, &truth_short, k, 50);
+
+        let mut bank = ReadBank::new();
+        let mut err_short = truth_short.clone();
+        err_short[75] = alt_base(err_short[75]);
+        let mut err_long = truth_long.clone();
+        err_long[100] = alt_base(err_long[100]);
+        bank.merged_reads.push_seq(&err_short);
+        bank.merged_reads.push_seq(&err_long);
+
+        let mut streamed_keys = 0usize;
+        stream_bank_kmers_chunked(&bank, k, |chunks| {
+            streamed_keys += chunks.iter().map(Vec::len).sum::<usize>();
+            Ok(())
+        })
+        .expect("streaming should succeed");
+        assert_eq!(
+            streamed_keys,
+            truth_short.len() - k + 1,
+            "reads > 2048 bp must be skipped before k-mer extraction"
+        );
+
+        let mut stats = CorrectionStats::default();
+        apply_pass3_correction(
+            &mut bank,
+            &table,
+            k,
+            t_solid,
+            DEFAULT_MAX_INCREMENTAL_BYTES,
+            &mut stats,
+        )
+        .expect("Pass 3 should skip > 2048 bp reads while correcting <= 2048 bp reads");
+        assert_eq!(stats.reads_modified, 1);
+        assert_eq!(stats.bases_modified, 1);
+        assert_eq!(bank.merged_reads.extract_ascii(0), truth_short);
+        assert_eq!(bank.merged_reads.extract_ascii(1), err_long);
     }
 
     #[test]
