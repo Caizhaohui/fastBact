@@ -1726,18 +1726,19 @@ mod tests {
     }
 
     #[test]
-    fn test_known_truth_7b_authentic_paralog_5x_vs_101x_and_saturated_homolog_abstains() {
+    fn test_paralog_5x_vs_105x() {
         // The 100x case above sits exactly on the `20 * c_orig_min == c_best` boundary and
         // cannot tell an unconditional `c_orig_min >= 5` guard from a depth-scaled one. Here
-        // `5 * 20 = 100 < c_best` for every homolog depth (101x just past the boundary, 1,000x,
-        // and saturated `u16::MAX`), so only the unconditional clause protects the allele.
+        // `5 * 20 = 100 < c_best` for every homolog depth — 105x, 101x (just past the
+        // boundary), 1,000x and saturated `u16::MAX` — so only the unconditional clause
+        // protects the allele.
         let k = 23;
         let t_solid = 10;
         let homolog = gen_dna(150, 0x1007);
         let mut paralog_5x = homolog.clone();
         paralog_5x[30] = alt_base(paralog_5x[30]);
 
-        for homolog_count in [101u16, 1_000, u16::MAX] {
+        for homolog_count in [105u16, 101, 1_000, u16::MAX] {
             let mut table = ShardedKmerTable::new();
             // Shared flanking k-mers take the homolog depth; paralog-specific k-mers stay at 5x.
             insert_seq_kmers(&mut table, &paralog_5x, k, 5);
