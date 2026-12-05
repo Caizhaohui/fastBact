@@ -3,7 +3,7 @@
 [![Rust](https://img.shields.io/badge/language-Rust%202021-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/badge/release-v0.1.0-green.svg)](https://github.com/Caizhaohui/fastBact/releases)
-[![Build & Test](https://img.shields.io/badge/tests-213%20passed-brightgreen.svg)]()
+[![Build & Test](https://img.shields.io/badge/tests-221%20unit%20%2B%20integration%20passed-brightgreen.svg)]()
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-lightgrey.svg)]()
 
 > **Ultra-fast, Memory-efficient Bacterial Short-Read *De Novo* Genome Assembler in Pure Rust**  
@@ -55,6 +55,9 @@ High-throughput short-read sequencing (Illumina PE150) remains the gold standard
    - Exact paired-end fragment span validation, candidate competition, shadow-candidate guards, and cyclic repeat boundary guards to resolve bacterial repeats without chimeric misassemblies.
 6. **Built-in Pileup Consensus Polishing (流式一致性比对打磨)**:
    - In-memory consensus pileup generator fixing residual indel and substitution errors in the final unitigs.
+7. **Lightweight Internal Read Error Correction (可选轻量级内建读段纠错, `--read-correction`)**:
+   - Opt-in (`--read-correction auto` / `on`, default `off`) deterministic 3-pass `k=23` Bloom-prefiltered exact trusted k-mer corrector running in Stage 2.5.
+   - Preserves read count, order, length, R1/R2 mate correspondence, low-copy plasmids, and authentic minority alleles while maintaining `< 2 GiB` peak RSS.
 
 ---
 
@@ -67,11 +70,20 @@ Raw FASTQ (R1 + R2)
         │
         ▼
 ┌────────────────────────────────────────────────────────┐
-│ Stage 1: Ingest & Adaptive Estimation                  │
+│ Stage 1–2: Ingest, Trimming & Adaptive Estimation      │
 │ • Adapter & sliding-window quality trimming            │
 │ • Overlapping read pair merging (FLASH-style)          │
 │ • HyperLogLog (HLL) multi-scale k-mer estimation       │
 │ • Dynamic coverage subsampling (depth calibration)     │
+└────────────────────────────────────────────────────────┘
+        │
+        ▼
+┌────────────────────────────────────────────────────────┐
+│ Stage 2.5: Lightweight Read Error Correction (Opt-in)  │
+│ • Disabled by default (--read-correction off)          │
+│ • auto applies at >=40x coverage within memory budget  │
+│ • Deterministic sharded k=23 exact trusted k-mer table │
+│ • Conservative substitution-only in-place correction   │
 └────────────────────────────────────────────────────────┘
         │
         ▼
@@ -201,6 +213,15 @@ fastBact -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -o assembly_out \
 fastBact -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -o assembly_out -k 21,33,55,77,99
 ```
 
+### 6. Opt-in Pre-Assembly Read Error Correction (可选预组装读段纠错)
+
+Enable lightweight internal `k=23` read error correction when post-ingest coverage is `>= 40x` (recommended for high-depth short-read datasets to improve contiguity while keeping `< 2 GiB` peak RSS):
+
+```bash
+fastBact -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -o assembly_out \
+  --read-correction auto
+```
+
 ---
 
 ## ⚙️ CLI Reference (命令行完整参数)
@@ -221,6 +242,7 @@ Filtering & Assembly Parameters:
       --min-len <MIN_LEN>       Minimum contig length in final FASTA output (bp) [default: 500]
       --min-cov <MIN_COV>       Minimum k-mer coverage depth for contig retention [default: 1.0]
       --genome-size <SIZE>      Explicit expected genome size in base pairs (e.g. 4640000)
+      --read-correction <MODE>  Pre-assembly read error correction mode (off, auto, on) [default: off]
 
 Depth & Subsampling Options:
       --depth <DEPTH>           Target subsampling sequencing depth (0 to disable) [default: 120.0]
@@ -259,10 +281,11 @@ CGGCTA...
 fastBact enforces strict regression testing and scientific quality gates. Run all unit and integration tests via:
 
 ```bash
-cargo test --release
+cargo test --tests
 ```
 
-All **213 test suites** verify:
+All **221 unit tests and integration test suites** verify:
+- Deterministic `k=23` read error correction, `off` parity, `-t 4 == -t 8` determinism, and low-copy allele retention
 - Invariant paired-end fragment span validation
 - Reverse-strand coordinate invariance during consensus pileup
 - Atomic graph commit and rollback
