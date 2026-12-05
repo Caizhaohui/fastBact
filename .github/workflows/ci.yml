@@ -1,0 +1,71 @@
+# M1A-08 (FB-AUD-022.3): Continuous Integration workflow.
+#
+# Runs the exact locally-verified gate set on every push and pull request:
+# a repo-wide format check, clippy across all targets, the full test
+# suites in BOTH debug and release profiles (library unit tests +
+# integration tests, which include the F23/C0-02R gate suites), and a
+# clean release build. Any test failure fails the build.
+#
+# FORMAT NOTE (Repair 3, M1A-REV M1A-08): the whole repository is now
+# rustfmt-formatted. During Repair 3 the previously unformatted frozen-A3
+# files (src/resolve/*.rs, src/common/bitseq.rs, src/graph/cdbg.rs,
+# src/polish/output.rs, tests/test_c0_02r_*.rs, src/bin/*.rs, ...) were
+# formatted with `cargo fmt`; those changes are formatting-only and do
+# not alter decision semantics (the F23 prospective freeze governs
+# resolver semantics, not whitespace). The format gate is therefore
+# repo-wide: `cargo fmt --check`.
+#
+# RELEASE TESTS (Repair 3): `cargo test --release --lib` and
+# `cargo test --release --tests` mirror the qfree verification runs and
+# catch optimizations-only failures (e.g. release-only UB) that debug
+# profiles can mask.
+#
+# NOTE: on the HPC cluster these same commands must run on Slurm `qfree`
+# compute nodes, never on login nodes. This workflow only executes on
+# GitHub-hosted runners.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: fmt, clippy, tests (debug+release), release build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable, rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check (repo-wide)
+        run: cargo fmt --check
+
+      - name: Clippy (all targets)
+        run: cargo clippy --all-targets
+
+      - name: Library unit tests (debug)
+        run: cargo test --lib
+
+      - name: Integration & F23 gate tests (debug)
+        run: cargo test --tests
+
+      - name: Library unit tests (release)
+        run: cargo test --release --lib
+
+      - name: Integration & F23 gate tests (release)
+        run: cargo test --release --tests
+
+      - name: Release build
+        run: cargo build --release

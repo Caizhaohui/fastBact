@@ -11,7 +11,11 @@ use std::process::Command;
 fn compute_sha256<P: AsRef<Path>>(path: P) -> Result<String> {
     let output = Command::new("sha256sum").arg(path.as_ref()).output()?;
     let text = String::from_utf8_lossy(&output.stdout);
-    let hash = text.split_whitespace().next().unwrap_or("UNKNOWN").to_string();
+    let hash = text
+        .split_whitespace()
+        .next()
+        .unwrap_or("UNKNOWN")
+        .to_string();
     Ok(hash)
 }
 
@@ -101,7 +105,8 @@ fn main() -> Result<()> {
             expected_reason_substr: "GENOME_SIZE_PRIOR_PROVIDED_SUBSAMPLING_NOT_ENABLED",
             expected_sha256: "f2081f26d001112967ae79a0b1bdac4057b0675622fcd26ac0dafcf10a0ebf64",
             is_intended_behavioral_change: true,
-            expected_behavior_note: "Intended Delta: dac6a57 mistakenly discarded reads; Var 1 retains 100%",
+            expected_behavior_note:
+                "Intended Delta: dac6a57 mistakenly discarded reads; Var 1 retains 100%",
         },
         TestSpec {
             id: "T3_GENOME_SIZE_DEPTH",
@@ -131,7 +136,8 @@ fn main() -> Result<()> {
             expected_reason_substr: "AUTO_SUBSAMPLE_EXPLICIT_GENOME_SIZE",
             expected_sha256: "ee4e72d56192083521a62d39f187cf464bca22874d252946465a3ba6015b84d8",
             is_intended_behavioral_change: false,
-            expected_behavior_note: "Bit-identical: explicit request triggers calibrated genome size cap",
+            expected_behavior_note:
+                "Bit-identical: explicit request triggers calibrated genome size cap",
         },
         TestSpec {
             id: "T5_NO_SUBSAMPLE_OVERRIDE",
@@ -234,11 +240,16 @@ fn main() -> Result<()> {
         let _ = std::fs::remove_dir_all(t.outdir);
 
         let mut cmd = Command::new("./target/release/fastBact");
-        cmd.arg("-1").arg(t.r1)
-           .arg("-2").arg(t.r2)
-           .arg("-o").arg(t.outdir)
-           .arg("--dump-stages").arg(t.outdir)
-           .arg("-t").arg("8");
+        cmd.arg("-1")
+            .arg(t.r1)
+            .arg("-2")
+            .arg(t.r2)
+            .arg("-o")
+            .arg(t.outdir)
+            .arg("--dump-stages")
+            .arg(t.outdir)
+            .arg("-t")
+            .arg("8");
         for &a in &t.extra_args {
             cmd.arg(a);
         }
@@ -255,7 +266,11 @@ fn main() -> Result<()> {
         let extract_num = |key: &str| -> u64 {
             if let Some(pos) = telem_str.find(key) {
                 let rest = &telem_str[pos + key.len()..];
-                let num_str: String = rest.chars().skip_while(|c| c.is_whitespace() || *c == ':').take_while(|c| c.is_ascii_digit()).collect();
+                let num_str: String = rest
+                    .chars()
+                    .skip_while(|c| c.is_whitespace() || *c == ':')
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
                 num_str.parse().unwrap_or(0)
             } else {
                 0
@@ -265,7 +280,8 @@ fn main() -> Result<()> {
         let extract_bool = |key: &str| -> bool {
             if let Some(pos) = telem_str.find(key) {
                 let rest = &telem_str[pos + key.len()..];
-                rest.contains("true") && (!rest.contains("false") || rest.find("true") < rest.find("false"))
+                rest.contains("true")
+                    && (!rest.contains("false") || rest.find("true") < rest.find("false"))
             } else {
                 false
             }
@@ -305,16 +321,36 @@ fn main() -> Result<()> {
         let sha_ok = sha256 == t.expected_sha256;
 
         if !subsample_ok {
-            anyhow::bail!("Test {} subsample_enabled mismatch: got {}, expected {}", t.id, subsample_enabled, t.expected_subsampled);
+            anyhow::bail!(
+                "Test {} subsample_enabled mismatch: got {}, expected {}",
+                t.id,
+                subsample_enabled,
+                t.expected_subsampled
+            );
         }
         if !retained_ok {
-            anyhow::bail!("Test {} retained_pairs mismatch: got {}, expected {}", t.id, retained_pairs, t.expected_retained_pairs);
+            anyhow::bail!(
+                "Test {} retained_pairs mismatch: got {}, expected {}",
+                t.id,
+                retained_pairs,
+                t.expected_retained_pairs
+            );
         }
         if !reason_ok {
-            anyhow::bail!("Test {} subsample_reason mismatch: got '{}', expected to contain '{}'", t.id, subsample_reason, t.expected_reason_substr);
+            anyhow::bail!(
+                "Test {} subsample_reason mismatch: got '{}', expected to contain '{}'",
+                t.id,
+                subsample_reason,
+                t.expected_reason_substr
+            );
         }
         if !sha_ok {
-            anyhow::bail!("Test {} SHA-256 mismatch: got {}, expected {}", t.id, sha256, t.expected_sha256);
+            anyhow::bail!(
+                "Test {} SHA-256 mismatch: got {}, expected {}",
+                t.id,
+                sha256,
+                t.expected_sha256
+            );
         }
 
         let behavior_category = if t.is_intended_behavioral_change {

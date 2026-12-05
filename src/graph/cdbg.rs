@@ -41,21 +41,53 @@ impl DirUnitigId {
     }
 }
 
-/// A directed edge connecting two unitigs with an exact k-1 overlap.
+/// A directed edge connecting two unitigs with an exact sequence overlap
+/// (`k - 1` or `k` for ordinary transitions, or `0` for bare-period circular
+/// self-loops).
+///
+/// Each distinct directed arc identity `(x, y, overlap_k)` occurs at most once
+/// per outgoing list, paired with its reciprocal `(~y, ~x, overlap_k)` carrying
+/// the same measured `support`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GraphEdge {
     pub target: DirUnitigId,
-    pub overlap_k: u8, // Overlap length (typically k - 1)
-    pub support: u16,  // Read transition support count
+    pub overlap_k: u8, // Overlap length (`k - 1`, `k`, or `0` for bare-period circles)
+    pub support: u32,  // Exact measured read transition support count
 }
 
 impl GraphEdge {
+    /// Source-compatible constructor for `u16` callers.
     pub fn new(target: DirUnitigId, overlap_k: u8, support: u16) -> Self {
+        Self {
+            target,
+            overlap_k,
+            support: u32::from(support),
+        }
+    }
+
+    /// Constructs a directed edge carrying a full-width `u32` measured support count.
+    pub fn with_support(target: DirUnitigId, overlap_k: u8, support: u32) -> Self {
         Self {
             target,
             overlap_k,
             support,
         }
+    }
+
+    /// Checked constructor from a `u64` measured support count.
+    ///
+    /// Returns `Err` if `support > u32::MAX` (disallowing silent truncation or clamping).
+    pub fn try_from_measured(
+        target: DirUnitigId,
+        overlap_k: u8,
+        support: u64,
+    ) -> Result<Self, std::num::TryFromIntError> {
+        let support = u32::try_from(support)?;
+        Ok(Self {
+            target,
+            overlap_k,
+            support,
+        })
     }
 }
 
@@ -63,13 +95,17 @@ impl GraphEdge {
 #[derive(Clone, Debug)]
 pub struct UnitigNode {
     pub id: u32,
-    pub seq_id: u32,     // Sequence ID inside graph's BitSeqArena
-    pub seq_len: u32,    // Length in bases (>= k)
-    pub kmer_cov: f32,   // Mean k-mer coverage depth
+    pub seq_id: u32,                         // Sequence ID inside graph's BitSeqArena
+    pub seq_len: u32,                        // Length in bases (>= k)
+    pub kmer_cov: f32,                       // Mean k-mer coverage depth
     pub edges_fwd: SmallVec<[GraphEdge; 4]>, // Outgoing from 3' end of forward strand
     pub edges_rev: SmallVec<[GraphEdge; 4]>, // Outgoing from 3' end of reverse strand
     pub is_deleted: bool,
     pub is_circular: bool,
+    /// True when this unitig carries transitions protected from a prior multi-k
+    /// stage (`M1D-02` / `FB-AUD-009.1`), replacing artificial `+100` coverage
+    /// inflation.
+    pub is_prior_contig: bool,
 }
 
 impl UnitigNode {
@@ -83,6 +119,7 @@ impl UnitigNode {
             edges_rev: SmallVec::new(),
             is_deleted: false,
             is_circular: false,
+            is_prior_contig: false,
         }
     }
 
@@ -106,7 +143,9 @@ impl UnitigNode {
 
     #[inline(always)]
     pub fn find_edge(&self, is_rc: bool, target: DirUnitigId, overlap_k: u8) -> Option<&GraphEdge> {
-        self.edges(is_rc).iter().find(|e| e.target == target && e.overlap_k == overlap_k)
+        self.edges(is_rc)
+            .iter()
+            .find(|e| e.target == target && e.overlap_k == overlap_k)
     }
 
     #[inline(always)]
@@ -146,6 +185,10 @@ pub struct CdbgGraph {
     pub arena: BitSeqArena,
     pub nodes: Vec<UnitigNode>,
     resolver_state: ResolverLifecycleState,
+    /// Solid transition coverage threshold (`min_trans_cov(k)`) used when this
+    /// graph was built, propagated across multi-k upgrades so `k2 > k1` never
+    /// exceeds `prev_graph`'s threshold (`M1D-02` / `FB-AUD-009.1`).
+    min_trans_cov: Option<u16>,
 }
 
 impl CdbgGraph {
@@ -155,7 +198,18 @@ impl CdbgGraph {
             arena: BitSeqArena::new(),
             nodes: Vec::new(),
             resolver_state: ResolverLifecycleState::NeverRun,
+            min_trans_cov: None,
         }
+    }
+
+    #[inline(always)]
+    pub fn min_trans_cov(&self) -> Option<u16> {
+        self.min_trans_cov
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_min_trans_cov(&mut self, min_trans_cov: Option<u16>) {
+        self.min_trans_cov = min_trans_cov;
     }
 
     #[inline(always)]
@@ -173,7 +227,11 @@ impl CdbgGraph {
     }
 
     pub fn total_active_bases(&self) -> usize {
-        self.nodes.iter().filter(|n| !n.is_deleted).map(|n| n.seq_len as usize).sum()
+        self.nodes
+            .iter()
+            .filter(|n| !n.is_deleted)
+            .map(|n| n.seq_len as usize)
+            .sum()
     }
 
     /// Retrieves unitig sequence as ASCII bytes in forward orientation.

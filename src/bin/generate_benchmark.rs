@@ -107,7 +107,11 @@ fn main() {
         let insert_size = (400 + insert_var) as usize;
 
         rng_state = splitmix64(rng_state);
-        let max_start = if is_plasmid { ref_len } else { ref_len.saturating_sub(insert_size) };
+        let max_start = if is_plasmid {
+            ref_len
+        } else {
+            ref_len.saturating_sub(insert_size)
+        };
         if max_start == 0 {
             continue;
         }
@@ -160,5 +164,8 @@ fn main() {
     r1_out.flush().unwrap();
     r2_out.flush().unwrap();
 
-    eprintln!("[3/3] Successfully generated {} read pairs in '{}'", total_pairs, outdir);
+    eprintln!(
+        "[3/3] Successfully generated {} read pairs in '{}'",
+        total_pairs, outdir
+    );
 }

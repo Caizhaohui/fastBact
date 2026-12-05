@@ -36,10 +36,8 @@ fn add_node(graph: &mut CdbgGraph, seq: &[u8]) -> DirUnitigId {
 
 fn add_edge(graph: &mut CdbgGraph, from: DirUnitigId, to: DirUnitigId, overlap: u8) {
     graph.nodes[from.id() as usize].add_edge(from.is_rc(), GraphEdge::new(to, overlap, 10));
-    graph.nodes[to.id() as usize].add_edge(
-        to.twin().is_rc(),
-        GraphEdge::new(from.twin(), overlap, 10),
-    );
+    graph.nodes[to.id() as usize]
+        .add_edge(to.twin().is_rc(), GraphEdge::new(from.twin(), overlap, 10));
 }
 
 fn add_evidence_row(
@@ -133,9 +131,7 @@ fn test_f24_p01_isolated_exit_anchor_resolves() {
     let w = add_node(&mut graph, &w_seq);
 
     // Links: S_A -> X, X -> U, U -> F, F -> T, F -> W
-    for (from, to) in [
-        (sa, x), (x, u), (u, f), (f, t), (f, w)
-    ] {
+    for (from, to) in [(sa, x), (x, u), (u, f), (f, t), (f, w)] {
         add_edge(&mut graph, from, to, 30);
     }
 
@@ -208,11 +204,15 @@ fn test_f24_n01_inherited_shared_locus_withholds() {
     let w = add_node(&mut graph, &w_seq);
 
     for (from, to) in [
-        (sa, c1), (c1, c2), (c2, c3), (c3, x),
+        (sa, c1),
+        (c1, c2),
+        (c2, c3),
+        (c3, x),
         (sb, x),
         (x, l),
         (l, f),
-        (f, t), (f, w),
+        (f, t),
+        (f, w),
     ] {
         add_edge(&mut graph, from, to, 30);
     }
@@ -239,7 +239,10 @@ fn test_f24_n01_inherited_shared_locus_withholds() {
         !f24_same_contig(&seqs, sa_tail, w_tail) && !f24_same_contig(&seqs, sa_tail, t_tail),
         "N01: Shared multi-context L must NOT decide fork F; neither S_A..W nor S_A..T committed"
     );
-    assert!(stats.withheld_no_unique_anchor >= 1, "fork F must be withheld");
+    assert!(
+        stats.withheld_no_unique_anchor >= 1,
+        "fork F must be withheld"
+    );
 }
 
 /// F24 P03 (Positive Control — R-S: Deterministic Structural Corridor Traversal from Unanchored Seed):
@@ -278,8 +281,14 @@ fn test_f24_p03_deterministic_corridor_traversal() {
     let w = add_node(&mut graph, &w_seq);
 
     for (from, to) in [
-        (in_a, sa), (in_b, sa),
-        (sa, c1), (c1, c2), (c2, c3), (c3, f), (f, t), (f, w)
+        (in_a, sa),
+        (in_b, sa),
+        (sa, c1),
+        (c1, c2),
+        (c2, c3),
+        (c3, f),
+        (f, t),
+        (f, w),
     ] {
         add_edge(&mut graph, from, to, 30);
     }
@@ -512,9 +521,7 @@ fn test_f24_rollback_on_withheld_fork() {
     let t = add_node(&mut graph, &t_seq);
     let w = add_node(&mut graph, &w_seq);
 
-    for (from, to) in [
-        (sa, x), (sb, x), (x, c1), (c1, c2), (c2, f), (f, t), (f, w)
-    ] {
+    for (from, to) in [(sa, x), (sb, x), (x, c1), (c1, c2), (c2, f), (f, t), (f, w)] {
         add_edge(&mut graph, from, to, 30);
     }
 
@@ -582,10 +589,7 @@ fn test_f24_n04_unanchored_seed_branching_stops() {
     let b1 = add_node(&mut graph, &b1_seq);
     let b2 = add_node(&mut graph, &b2_seq);
 
-    for (from, to) in [
-        (in_a, sa), (in_b, sa),
-        (sa, b1), (sa, b2),
-    ] {
+    for (from, to) in [(in_a, sa), (in_b, sa), (sa, b1), (sa, b2)] {
         add_edge(&mut graph, from, to, 30);
     }
 
@@ -649,11 +653,13 @@ fn test_f24_n05_inherited_shared_propagation_lattice() {
     let prov = ProvenanceTable::analyze(&graph, 700);
 
     assert_eq!(
-        prov.meta(x.id()).external_context_count_fwd, 2,
+        prov.meta(x.id()).external_context_count_fwd,
+        2,
         "X must be multi-context (Shared) due to confluent distinct roots A and B"
     );
     assert_eq!(
-        prov.meta(u.id()).external_context_count_fwd, 2,
+        prov.meta(u.id()).external_context_count_fwd,
+        2,
         "U must inherit Shared state from multi-context predecessor X"
     );
 }

@@ -18,7 +18,11 @@ fn compute_sha256<P: AsRef<Path>>(path: P) -> Result<String> {
         bail!("sha256sum failed on {:?}", path.as_ref());
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let hash = text.split_whitespace().next().unwrap_or("UNKNOWN").to_string();
+    let hash = text
+        .split_whitespace()
+        .next()
+        .unwrap_or("UNKNOWN")
+        .to_string();
     Ok(hash)
 }
 
@@ -52,10 +56,7 @@ fn main() -> Result<()> {
     let invalid_ratios = ["-1.0", "0.0", "0.5", "0.99", "NaN", "Inf", "-Inf"];
     for &val in &invalid_ratios {
         let flag = format!("--subsample-threshold-ratio={val}");
-        let (code, log) = run_fastbact(&[
-            "-1", r1, "-2", r2, "-o", "test_gate_tmp/invalid",
-            &flag,
-        ]);
+        let (code, log) = run_fastbact(&["-1", r1, "-2", r2, "-o", "test_gate_tmp/invalid", &flag]);
         assert_ne!(code, 0, "fastBact must reject ratio={val}");
         assert!(
             log.contains("Invalid --subsample-threshold-ratio"),
@@ -77,22 +78,48 @@ fn main() -> Result<()> {
     let out_hll_11 = "test_gate_tmp/hll_11";
     let _ = std::fs::remove_dir_all(out_hll_11);
     let (code, log) = run_fastbact(&[
-        "-1", r1, "-2", r2, "-o", out_hll_11,
-        "--enable-auto-subsample", "--subsample-threshold-ratio", "1.1", "-t", "4",
+        "-1",
+        r1,
+        "-2",
+        r2,
+        "-o",
+        out_hll_11,
+        "--enable-auto-subsample",
+        "--subsample-threshold-ratio",
+        "1.1",
+        "-t",
+        "4",
     ]);
     assert_eq!(code, 0, "HLL ratio 1.1 failed: {log}");
-    assert!(log.contains("AUTO_SUBSAMPLE_HIGH_CONFIDENCE"), "Expected subsample trigger in HLL path: {log}");
+    assert!(
+        log.contains("AUTO_SUBSAMPLE_HIGH_CONFIDENCE"),
+        "Expected subsample trigger in HLL path: {log}"
+    );
     let sha_hll_11 = compute_sha256(format!("{out_hll_11}/contigs.fa"))?;
 
     // Path B: Explicit genome size with ratio 1.1 -> Subsamples
     let out_exp_11 = "test_gate_tmp/exp_11";
     let _ = std::fs::remove_dir_all(out_exp_11);
     let (code, log) = run_fastbact(&[
-        "-1", r1, "-2", r2, "-o", out_exp_11,
-        "--enable-auto-subsample", "--genome-size", "200000", "--subsample-threshold-ratio", "1.1", "-t", "4",
+        "-1",
+        r1,
+        "-2",
+        r2,
+        "-o",
+        out_exp_11,
+        "--enable-auto-subsample",
+        "--genome-size",
+        "200000",
+        "--subsample-threshold-ratio",
+        "1.1",
+        "-t",
+        "4",
     ]);
     assert_eq!(code, 0, "Explicit ratio 1.1 failed: {log}");
-    assert!(log.contains("AUTO_SUBSAMPLE_EXPLICIT_GENOME_SIZE"), "Expected subsample trigger in explicit path: {log}");
+    assert!(
+        log.contains("AUTO_SUBSAMPLE_EXPLICIT_GENOME_SIZE"),
+        "Expected subsample trigger in explicit path: {log}"
+    );
     let sha_exp_11 = compute_sha256(format!("{out_exp_11}/contigs.fa"))?;
     assert!(!sha_hll_11.is_empty() && !sha_exp_11.is_empty());
     println!("  ✓ 1.1x ratio consistently triggers subsampling across HLL and explicit paths.");
@@ -101,24 +128,53 @@ fn main() -> Result<()> {
     let out_hll_15 = "test_gate_tmp/hll_15";
     let _ = std::fs::remove_dir_all(out_hll_15);
     let (code, log) = run_fastbact(&[
-        "-1", r1, "-2", r2, "-o", out_hll_15,
-        "--enable-auto-subsample", "--subsample-threshold-ratio", "1.5", "-t", "4",
+        "-1",
+        r1,
+        "-2",
+        r2,
+        "-o",
+        out_hll_15,
+        "--enable-auto-subsample",
+        "--subsample-threshold-ratio",
+        "1.5",
+        "-t",
+        "4",
     ]);
     assert_eq!(code, 0, "HLL ratio 1.5 failed: {log}");
-    assert!(log.contains("AUTO_SUBSAMPLE_HIGH_CONFIDENCE_WITHIN_TARGET"), "Expected bypass in HLL path: {log}");
+    assert!(
+        log.contains("AUTO_SUBSAMPLE_HIGH_CONFIDENCE_WITHIN_TARGET"),
+        "Expected bypass in HLL path: {log}"
+    );
     let sha_hll_15 = compute_sha256(format!("{out_hll_15}/contigs.fa"))?;
 
     // Path D: Explicit genome size with ratio 1.5 -> Bypasses subsampling
     let out_exp_15 = "test_gate_tmp/exp_15";
     let _ = std::fs::remove_dir_all(out_exp_15);
     let (code, log) = run_fastbact(&[
-        "-1", r1, "-2", r2, "-o", out_exp_15,
-        "--enable-auto-subsample", "--genome-size", "200000", "--subsample-threshold-ratio", "1.5", "-t", "4",
+        "-1",
+        r1,
+        "-2",
+        r2,
+        "-o",
+        out_exp_15,
+        "--enable-auto-subsample",
+        "--genome-size",
+        "200000",
+        "--subsample-threshold-ratio",
+        "1.5",
+        "-t",
+        "4",
     ]);
     assert_eq!(code, 0, "Explicit ratio 1.5 failed: {log}");
-    assert!(log.contains("AUTO_SUBSAMPLE_EXPLICIT_GENOME_SIZE_WITHIN_TARGET"), "Expected bypass in explicit path: {log}");
+    assert!(
+        log.contains("AUTO_SUBSAMPLE_EXPLICIT_GENOME_SIZE_WITHIN_TARGET"),
+        "Expected bypass in explicit path: {log}"
+    );
     let sha_exp_15 = compute_sha256(format!("{out_exp_15}/contigs.fa"))?;
-    assert_eq!(sha_hll_15, sha_exp_15, "HLL and Explicit 1.5x paths must yield identical assemblies");
+    assert_eq!(
+        sha_hll_15, sha_exp_15,
+        "HLL and Explicit 1.5x paths must yield identical assemblies"
+    );
 
     // Path E: Un-subsampled default baseline -> Bit-identical to 1.5x bypass!
     let out_default = "test_gate_tmp/default";
@@ -126,8 +182,13 @@ fn main() -> Result<()> {
     let (code, _) = run_fastbact(&["-1", r1, "-2", r2, "-o", out_default, "-t", "4"]);
     assert_eq!(code, 0);
     let sha_default = compute_sha256(format!("{out_default}/contigs.fa"))?;
-    assert_eq!(sha_hll_15, sha_default, "1.5x bypass must be 100% bit-identical to un-subsampled default");
-    println!("  ✓ 1.5x ratio consistently bypasses subsampling across HLL, explicit, and default paths.");
+    assert_eq!(
+        sha_hll_15, sha_default,
+        "1.5x bypass must be 100% bit-identical to un-subsampled default"
+    );
+    println!(
+        "  ✓ 1.5x ratio consistently bypasses subsampling across HLL, explicit, and default paths."
+    );
     println!("Gate 2 PASSED: Threshold ratio behaves identically in all paths.");
 
     // -------------------------------------------------------------------------
@@ -141,20 +202,39 @@ fn main() -> Result<()> {
 
     // Run without --subsample-seed (defaults to 0 internally)
     let (code, _) = run_fastbact(&[
-        "-1", r1_300, "-2", r2_300, "-o", out_seed_0a,
-        "--enable-auto-subsample", "-t", "4",
+        "-1",
+        r1_300,
+        "-2",
+        r2_300,
+        "-o",
+        out_seed_0a,
+        "--enable-auto-subsample",
+        "-t",
+        "4",
     ]);
     assert_eq!(code, 0);
     let sha_0a = compute_sha256(format!("{out_seed_0a}/contigs.fa"))?;
 
     // Run with explicit --subsample-seed 0
     let (code, _) = run_fastbact(&[
-        "-1", r1_300, "-2", r2_300, "-o", out_seed_0b,
-        "--enable-auto-subsample", "--subsample-seed", "0", "-t", "4",
+        "-1",
+        r1_300,
+        "-2",
+        r2_300,
+        "-o",
+        out_seed_0b,
+        "--enable-auto-subsample",
+        "--subsample-seed",
+        "0",
+        "-t",
+        "4",
     ]);
     assert_eq!(code, 0);
     let sha_0b = compute_sha256(format!("{out_seed_0b}/contigs.fa"))?;
-    assert_eq!(sha_0a, sha_0b, "Explicit seed 0 must match implicit default seed 0 bit-for-bit");
+    assert_eq!(
+        sha_0a, sha_0b,
+        "Explicit seed 0 must match implicit default seed 0 bit-for-bit"
+    );
     println!("  ✓ Implicit seed 0 matches explicit --subsample-seed 0 bit-for-bit ({sha_0a}).");
 
     // Repeatability test: Run same non-zero seed twice (seed 42)
@@ -165,23 +245,46 @@ fn main() -> Result<()> {
     let _ = std::fs::remove_dir_all(out_seed_42b);
 
     let (code, _) = run_fastbact(&[
-        "-1", r1_300, "-2", r2_300, "-o", out_seed_42a,
-        "--enable-auto-subsample", "--subsample-seed", "42", "-t", "4",
+        "-1",
+        r1_300,
+        "-2",
+        r2_300,
+        "-o",
+        out_seed_42a,
+        "--enable-auto-subsample",
+        "--subsample-seed",
+        "42",
+        "-t",
+        "4",
     ]);
     assert_eq!(code, 0);
     let sha_42a = compute_sha256(format!("{out_seed_42a}/contigs.fa"))?;
 
     let (code, _) = run_fastbact(&[
-        "-1", r1_300, "-2", r2_300, "-o", out_seed_42b,
-        "--enable-auto-subsample", "--subsample-seed", "42", "-t", "4",
+        "-1",
+        r1_300,
+        "-2",
+        r2_300,
+        "-o",
+        out_seed_42b,
+        "--enable-auto-subsample",
+        "--subsample-seed",
+        "42",
+        "-t",
+        "4",
     ]);
     assert_eq!(code, 0);
     let sha_42b = compute_sha256(format!("{out_seed_42b}/contigs.fa"))?;
-    assert_eq!(sha_42a, sha_42b, "Identical seed 42 runs must be 100% bit-for-bit identical");
-    assert_ne!(sha_42a, sha_0a, "Different seeds (42 vs 0) must produce distinct sampled subsets");
+    assert_eq!(
+        sha_42a, sha_42b,
+        "Identical seed 42 runs must be 100% bit-for-bit identical"
+    );
+    assert_ne!(
+        sha_42a, sha_0a,
+        "Different seeds (42 vs 0) must produce distinct sampled subsets"
+    );
     println!("  ✓ Repeated execution of seed 42 is 100% bit-for-bit identical ({sha_42a}).");
     println!("  ✓ Seed 42 and Seed 0 produce distinct subsampling draws as expected.");
-
 
     // Clean up temporary test directories
     let _ = std::fs::remove_dir_all("test_gate_tmp");

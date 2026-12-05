@@ -6,14 +6,31 @@ use clap::Parser;
 use fastbact::cli::Cli;
 use fastbact::graph::build::build_cdbg_ext;
 use fastbact::graph::local_multik::{upgrade_multik_ext, upgrade_multik_legacy};
-use fastbact::ingest::estimator::{estimate_genome, EstimatorConfidence};
+use fastbact::ingest::corrector::{maybe_correct_read_bank, CorrectionConfig, CorrectionMode};
+use fastbact::ingest::estimator::{
+    compute_effective_kmers_post_ingest, estimate_genome, EstimatorConfidence,
+};
 use fastbact::ingest::trim_merge::ingest_reads_ext_with_seed;
-use fastbact::polish::consensus::polish_contigs;
+use fastbact::polish::consensus::polish_stage;
 use fastbact::polish::output::{curate_contigs, write_outputs};
 use fastbact::resolve::exspander::{resolve_repeats_exspander, ExspanderParams};
 use fastbact::resolve::mapper::map_paired_reads;
 use std::time::Instant;
 use tracing::{info, warn};
+
+fn isolate_simplify_params(
+    median_read_len: usize,
+    solid_floor: f32,
+    no_tip_clip: bool,
+    no_bubble_pop: bool,
+) -> fastbact::graph::simplify::SimplifyParams {
+    let read_length = u32::try_from(median_read_len).unwrap_or(u32::MAX);
+    let read_length = if read_length == 0 { 150 } else { read_length };
+    let mut params = fastbact::graph::simplify::SimplifyParams::isolate(read_length, solid_floor);
+    params.enable_tip_clip = !no_tip_clip;
+    params.enable_bubble_pop = !no_bubble_pop;
+    params
+}
 
 fn read_peak_rss_mb() -> f64 {
     #[cfg(target_os = "linux")]
@@ -51,6 +68,22 @@ fn main() -> Result<()> {
     info!("Outdir: {:?}", args.outdir);
     info!("Threads: {}", args.threads);
 
+    // M1A-02 (FB-AUD-019.1): validate the -k/--kmers schedule strictly and
+    // fail fast BEFORE Stage 1. "auto" or odd, strictly increasing k-mers
+    // (1 <= k1 <= 31, k <= 127, runtime MAX_K check). The pre-fix
+    // `filter_map` silently dropped unparseable entries, could panic on
+    // `kmers[0]` for an empty schedule, and let oversized k values reach
+    // `debug_assert!`-only guards. Invalid schedules now exit cleanly with
+    // a diagnostic and a non-zero exit code.
+    let requested_kmers = fastbact::cli::parse_and_validate_kmers(&args.kmers)
+        .map_err(|e| anyhow::anyhow!("invalid --kmers value {:?}: {}", args.kmers, e))?;
+    if !requested_kmers.is_empty() {
+        info!(
+            "Requested multi-k schedule (validated): {:?}",
+            requested_kmers
+        );
+    }
+
     // Set thread pool
     if args.threads > 0 {
         rayon::ThreadPoolBuilder::new()
@@ -63,6 +96,15 @@ fn main() -> Result<()> {
     info!("[Stage 1/6] Estimating genome size and coverage from reads...");
     let t_s1 = Instant::now();
     let estimate = estimate_genome(&args.r1, &args.r2, 250_000, args.depth)?;
+    if estimate.guard_triggered {
+        warn!(
+            "[ESTIMATOR_GUARD_TRIGGERED] raw_genome_size={} bp implies coverage above 1500x on {} sequenced bases. Refusing to subsample. Fallback genome size={} bp (total_bases/100 clamped to [500000, 15000000]). Confidence={}.",
+            estimate.raw_genome_size,
+            estimate.total_bases,
+            estimate.genome_size,
+            estimate.confidence
+        );
+    }
 
     // B2-C1b-3B Decoupled Subsampling Policy:
     // 1) --no-subsample has highest priority -> 100% data retention.
@@ -173,7 +215,11 @@ fn main() -> Result<()> {
         }
     } else if args.genome_size.is_some() {
         info!("[SUBSAMPLE] Prior genome size specified without --enable-auto-subsample. Retaining 100% reads for assembly.");
-        (1.0, false, "GENOME_SIZE_PRIOR_PROVIDED_SUBSAMPLING_NOT_ENABLED".to_string())
+        (
+            1.0,
+            false,
+            "GENOME_SIZE_PRIOR_PROVIDED_SUBSAMPLING_NOT_ENABLED".to_string(),
+        )
     } else {
         // Safe Default: Subsampling is disabled unless explicitly requested via --enable-auto-subsample
         (1.0, false, "DISABLED_BY_DEFAULT_SAFE_FALLBACK".to_string())
@@ -185,27 +231,48 @@ fn main() -> Result<()> {
     info!("  median_read_len: {} bp", estimate.median_read_len);
     info!("  max_read_len: {} bp", estimate.max_read_len);
     info!("  estimated_genome_size: {} bp", estimate.genome_size);
+    info!("  raw_genome_size: {} bp", estimate.raw_genome_size);
+    info!(
+        "  estimator_guard: {}",
+        if estimate.guard_triggered {
+            "ESTIMATOR_GUARD_TRIGGERED"
+        } else {
+            "PASS"
+        }
+    );
     info!("  estimated_coverage: {:.1}x", estimate.estimated_cov);
     info!("  estimator_confidence: {}", estimate.confidence);
     info!("  solid_unique_kmers_u2: {}", estimate.u_ge_2);
-    info!("  sample_solid_kmer_depth: {:.2}x", estimate.sample_kmer_depth);
+    info!(
+        "  sample_solid_kmer_depth: {:.2}x",
+        estimate.sample_kmer_depth
+    );
     info!("--- Subsampling Policy (C1b-3 Calibrated Policy) ---");
     info!("  subsampling_enabled: {}", subsampling_enabled);
     info!("  subsampling_reason: {}", subsampling_reason);
     info!("  subsample_factor: {:.4}", subsample_factor);
     info!("-----------------------------------------------------");
 
-    let kmers = if args.kmers == "auto" {
-        estimate.kmers
-    } else {
-        args.kmers
-            .split(',')
-            .filter_map(|s| s.trim().parse::<usize>().ok())
-            .collect()
-    };
+    // M1A-02 (FB-AUD-019.1): the schedule is either the validated explicit
+    // list or the estimator's "auto" dynamic ladder. Both paths are
+    // guaranteed non-empty below.
+    //
+    // M2.3: an explicit `-k` schedule is honoured verbatim. In "auto" mode
+    // the Stage-1 ladder logged here is provisional: `compute_dynamic_kmers`
+    // assumes 1.6x FLASH merging, so the effective schedule is re-resolved
+    // from the post-trim read lengths once Stage 2 returns the ReadBank.
+    let auto_schedule = requested_kmers.is_empty();
+    anyhow::ensure!(
+        !requested_kmers.is_empty() || !estimate.kmers.is_empty(),
+        "no usable multi-k schedule: the estimator's auto schedule is empty"
+    );
     info!(
         "Multi-k schedule: {:?} (elapsed: {:.2?})",
-        kmers,
+        if auto_schedule {
+            &estimate.kmers
+        } else {
+            &requested_kmers
+        },
         t_s1.elapsed()
     );
 
@@ -231,10 +298,88 @@ fn main() -> Result<()> {
     );
     info!("--- Actual Ingestion Counts ---");
     info!("  actual_input_pairs: {}", ingest_stats.input_read_pairs);
-    info!("  actual_retained_pairs: {}", ingest_stats.retained_read_pairs);
+    info!(
+        "  actual_retained_pairs: {}",
+        ingest_stats.retained_read_pairs
+    );
     info!("-------------------------------");
 
+    // M2.3: in "auto" mode the effective schedule is resolved from the
+    // post-ingest read lengths. An explicit `-k` is honoured verbatim
+    // (M1A-02 invariant) and never passes through the post-ingest rule.
+    let kmers = if auto_schedule {
+        let effective_kmers =
+            compute_effective_kmers_post_ingest(&bank, estimate.median_read_len, &estimate.kmers);
+        info!(
+            "Effective post-ingest multi-k schedule: {:?}",
+            effective_kmers
+        );
+        effective_kmers
+    } else {
+        requested_kmers
+    };
+
+    let effective_g = args
+        .genome_size
+        .filter(|&g| g > 0)
+        .unwrap_or(estimate.genome_size);
+
+    // Stage 2.5: Lightweight Pre-Assembly Read Error Correction (M3)
+    let corr_mode: CorrectionMode = args.read_correction.into();
+    let bank = if corr_mode == CorrectionMode::Off {
+        info!("[Stage 2.5/6] Read Error Correction bypassed (mode=off)");
+        bank
+    } else {
+        info!(
+            "[Stage 2.5/6] Read Error Correction (mode={}, effective_g={} bp)...",
+            corr_mode, effective_g
+        );
+        let t_s25 = Instant::now();
+        let corr_cfg = CorrectionConfig {
+            mode: corr_mode,
+            ..CorrectionConfig::default()
+        };
+        let (corrected_bank, corr_stats) =
+            maybe_correct_read_bank(bank, corr_mode, &estimate, effective_g, &corr_cfg);
+        if let Some(reason) = corr_stats.bypass_reason {
+            info!(
+                "[Stage 2.5/6] Read Error Correction bypassed: bypass_reason={}, reads_total={}, b1_bytes={}, b1_fill_ratio={:.4}, b1_est_fpr={:.6}, candidate_kmers={}, trusted_kmers={}, table_bytes={}, t_solid={} (elapsed: {:.2?})",
+                reason,
+                corr_stats.reads_total,
+                corr_stats.b1_bytes,
+                corr_stats.b1_fill_ratio,
+                corr_stats.b1_est_fpr,
+                corr_stats.candidate_kmers,
+                corr_stats.trusted_kmers,
+                corr_stats.table_bytes,
+                corr_stats.t_solid,
+                t_s25.elapsed()
+            );
+        } else {
+            info!(
+                "[Stage 2.5/6] Read Error Correction complete: k_corr={}, t_solid={}, b1_bytes={}, b1_fill_ratio={:.4}, b1_est_fpr={:.6}, candidate_kmers={}, trusted_kmers={}, table_bytes={}, reads_total={}, reads_modified={}, bases_modified={}, abstained_ambiguous={}, abstained_allele_guard={}, abstained_edit_budget={} (elapsed: {:.2?})",
+                corr_cfg.k_corr,
+                corr_stats.t_solid,
+                corr_stats.b1_bytes,
+                corr_stats.b1_fill_ratio,
+                corr_stats.b1_est_fpr,
+                corr_stats.candidate_kmers,
+                corr_stats.trusted_kmers,
+                corr_stats.table_bytes,
+                corr_stats.reads_total,
+                corr_stats.reads_modified,
+                corr_stats.bases_modified,
+                corr_stats.abstained_ambiguous,
+                corr_stats.abstained_allele_guard,
+                corr_stats.abstained_edit_budget,
+                t_s25.elapsed()
+            );
+        }
+        corrected_bank
+    };
+
     let mut stage_telemetries = Vec::new();
+    // Resolved first k: the explicit k1, or the post-ingest auto k1.
     let k1 = kmers[0];
 
     // If dump_stages is active, prepare directory and initial k-mer telemetry
@@ -246,22 +391,49 @@ fn main() -> Result<()> {
     };
 
     // Stage 3: Initial cDBG Build
-    let effective_g = args.genome_size.filter(|&g| g > 0).unwrap_or(estimate.genome_size);
     let g_source = if args.genome_size.filter(|&g| g > 0).is_some() {
         "CLI_USER_SPECIFIED"
     } else {
         "ESTIMATOR_HLL"
     };
+    // width_for_genome_size floors at 2^25 counters/row (64 MiB = 67_108_864 bytes).
+    // build_cdbg_ext allocates through the same function, so the logged width
+    // and the Stage 3 sketch cannot diverge.
     let k1_cms_width = fastbact::common::sketch::CountMinSketch::width_for_genome_size(effective_g);
-    let k1_cms_bytes = fastbact::common::sketch::CountMinSketch::allocated_bytes_for_genome_size(effective_g);
+    let k1_cms_bytes =
+        fastbact::common::sketch::CountMinSketch::allocated_bytes_for_genome_size(effective_g);
     info!(
         "[Stage 3/6] Building compacted De Bruijn graph at k={} (genome sketch size: {} bp, source: {}, CMS width={}, bytes={} MB)...",
         k1, effective_g, g_source, k1_cms_width, k1_cms_bytes / (1024 * 1024)
     );
     let t_s3 = Instant::now();
     let mut graph = build_cdbg_ext::<u64>(&bank, k1, None, Some(effective_g));
+    let construct_elapsed = t_s3.elapsed();
+    let construct_unitigs = graph.num_active_nodes();
+    info!(
+        "[Stage 3/6] cDBG construction at k={}: {} unitigs (elapsed: {:.2?})",
+        k1, construct_unitigs, construct_elapsed
+    );
+
+    let mut sim_elapsed = std::time::Duration::ZERO;
+
+    // M1A-05 (FB-AUD-020.1): --dump-stages is a strictly read-only snapshot
+    // hook over the EXACT same Stage-3 simplification pass schedule as the
+    // default non-dump mode: a single `simplify_graph_with` cycle with
+    // identical parameters. The pre-M1A dump branch inserted an extra
+    // explicit `clip_tips_with_params` mutation pass before the cycle (an
+    // observer effect that could perturb the graph); that pass is removed
+    // and snapshots are taken only before and after the cycle. The default
+    // (non-dump) mutation sequence is unchanged.
+    let k1_params = isolate_simplify_params(
+        estimate.median_read_len,
+        2.0,
+        args.no_tip_clip,
+        args.no_bubble_pop,
+    );
 
     if let Some(ref dump_dir) = args.dump_stages {
+        // Read-only snapshot: graph immediately after the k1 build.
         fastbact::diag::dump_graph_fasta(&graph, dump_dir.join("stage_01_raw_k1_cdbg.fa"))?;
         let (u, e, c, bp) = fastbact::diag::inspect_graph(&graph);
         stage_telemetries.push(fastbact::diag::StageGraphTelemetry {
@@ -279,60 +451,37 @@ fn main() -> Result<()> {
             early_stop_reason: "NONE_INITIAL_BUILD".to_string(),
             ..Default::default()
         });
+    }
 
-        // 1. Tip clipping
-        let (tips, tip_bp) = if !args.no_tip_clip {
-            fastbact::graph::simplify::clip_tips_tracked(&mut graph)
-        } else {
-            (0, 0)
-        };
-        fastbact::graph::simplify::recompact_graph(&mut graph);
-        fastbact::diag::dump_graph_fasta(&graph, dump_dir.join("stage_02_k1_tip_clipped.fa"))?;
+    let t_sim = Instant::now();
+    let k1_sim_stats = fastbact::graph::simplify::simplify_graph_with(&mut graph, &k1_params);
+    sim_elapsed += t_sim.elapsed();
+
+    if let Some(ref dump_dir) = args.dump_stages {
+        // Read-only snapshot: graph after the full default k1 simplification
+        // cycle (tip clip, RDE, bubble pop, EC, recompact to fixed point).
+        fastbact::diag::dump_graph_fasta(&graph, dump_dir.join("stage_02_k1_simplified.fa"))?;
         let (u2, e2, c2, bp2) = fastbact::diag::inspect_graph(&graph);
         stage_telemetries.push(fastbact::diag::StageGraphTelemetry {
-            stage_name: "stage_02_k1_tip_clipped".into(),
+            stage_name: "stage_02_k1_simplified".into(),
             k: k1,
             active_unitigs: u2,
             active_edges: e2,
             isolated_cycles: c2,
-            deleted_tips_count: tips,
-            deleted_tips_bp: tip_bp,
+            deleted_tips_count: k1_sim_stats.deleted_tips_count,
+            deleted_tips_bp: k1_sim_stats.deleted_tips_bp,
+            popped_bubbles_count: k1_sim_stats.popped_bubbles_count,
+            popped_bubbles_bp: k1_sim_stats.popped_bubbles_bp,
             total_graph_bp: bp2,
             ..Default::default()
         });
-
-        // 2. Bubble popping and complete simplification convergence
-        let mut sim_stats = fastbact::graph::simplify::SimplifyStats::default();
-        if !args.no_bubble_pop {
-            let (b, b_bp) = fastbact::graph::simplify::pop_bubbles_tracked(&mut graph);
-            sim_stats.popped_bubbles_count += b;
-            sim_stats.popped_bubbles_bp += b_bp;
-        }
-        fastbact::graph::simplify::recompact_graph(&mut graph);
-        let rest = fastbact::graph::simplify::simplify_graph_custom(&mut graph, !args.no_tip_clip, !args.no_bubble_pop);
-        sim_stats.deleted_tips_count += rest.deleted_tips_count;
-        sim_stats.deleted_tips_bp += rest.deleted_tips_bp;
-        sim_stats.popped_bubbles_count += rest.popped_bubbles_count;
-        sim_stats.popped_bubbles_bp += rest.popped_bubbles_bp;
-
-        fastbact::diag::dump_graph_fasta(&graph, dump_dir.join("stage_03_k1_bubble_popped.fa"))?;
-        let (u3, e3, c3, bp3) = fastbact::diag::inspect_graph(&graph);
-        stage_telemetries.push(fastbact::diag::StageGraphTelemetry {
-            stage_name: "stage_03_k1_bubble_popped".into(),
-            k: k1,
-            active_unitigs: u3,
-            active_edges: e3,
-            isolated_cycles: c3,
-            deleted_tips_count: tips + sim_stats.deleted_tips_count,
-            deleted_tips_bp: tip_bp + sim_stats.deleted_tips_bp,
-            popped_bubbles_count: sim_stats.popped_bubbles_count,
-            popped_bubbles_bp: sim_stats.popped_bubbles_bp,
-            total_graph_bp: bp3,
-            ..Default::default()
-        });
-    } else {
-        fastbact::graph::simplify::simplify_graph_custom(&mut graph, !args.no_tip_clip, !args.no_bubble_pop);
     }
+    info!(
+        "[Stage 3b/6] Initial graph simplification at k={}: {} unitigs (elapsed: {:.2?})",
+        k1,
+        graph.num_active_nodes(),
+        sim_elapsed
+    );
     info!(
         "Initial cDBG at k={}: {} active unitigs (elapsed: {:.2?})",
         k1,
@@ -345,12 +494,30 @@ fn main() -> Result<()> {
         info!("[Stage 4/6] Iterative local multi-k repeat bridging...");
         let t_s4 = Instant::now();
         for &next_k in &kmers[1..] {
+            let mut later_params = isolate_simplify_params(
+                estimate.median_read_len,
+                4.0,
+                args.no_tip_clip,
+                args.no_bubble_pop,
+            );
+            // Intermediate multi-k graphs are not a calibrated depth signal.
+            // RDE stays on at k1 (subject to the length cap) and off here, so
+            // both the in-upgrade simplify and the post-upgrade pass skip it.
+            later_params.enable_relative_dead_ends = false;
             let upgrade_res = if args.legacy_multik_cms {
-                info!("Upgrading graph to k={} (LEGACY Var 1 capacity path)...", next_k);
+                info!(
+                    "Upgrading graph to k={} (LEGACY Var 1 capacity path)...",
+                    next_k
+                );
                 if next_k <= 63 {
-                    upgrade_multik_legacy::<u128>(&mut graph, &bank, next_k)
+                    upgrade_multik_legacy::<u128>(&mut graph, &bank, next_k, Some(&later_params))
                 } else {
-                    upgrade_multik_legacy::<[u64; 4]>(&mut graph, &bank, next_k)
+                    upgrade_multik_legacy::<[u64; 4]>(
+                        &mut graph,
+                        &bank,
+                        next_k,
+                        Some(&later_params),
+                    )
                 }
             } else {
                 info!(
@@ -358,9 +525,21 @@ fn main() -> Result<()> {
                     next_k, effective_g
                 );
                 if next_k <= 63 {
-                    upgrade_multik_ext::<u128>(&mut graph, &bank, next_k, Some(effective_g))
+                    upgrade_multik_ext::<u128>(
+                        &mut graph,
+                        &bank,
+                        next_k,
+                        Some(effective_g),
+                        Some(&later_params),
+                    )
                 } else {
-                    upgrade_multik_ext::<[u64; 4]>(&mut graph, &bank, next_k, Some(effective_g))
+                    upgrade_multik_ext::<[u64; 4]>(
+                        &mut graph,
+                        &bank,
+                        next_k,
+                        Some(effective_g),
+                        Some(&later_params),
+                    )
                 }
             };
             info!(
@@ -376,7 +555,10 @@ fn main() -> Result<()> {
                 upgrade_res.active_unitigs_after
             );
             if let Some(ref dump_dir) = args.dump_stages {
-                fastbact::diag::dump_graph_fasta(&graph, dump_dir.join(format!("stage_04_multik_{}_raw.fa", next_k)))?;
+                fastbact::diag::dump_graph_fasta(
+                    &graph,
+                    dump_dir.join(format!("stage_04_multik_{}_raw.fa", next_k)),
+                )?;
                 let (u, e, c, bp) = fastbact::diag::inspect_graph(&graph);
                 stage_telemetries.push(fastbact::diag::StageGraphTelemetry {
                     stage_name: format!("stage_04_multik_{}_raw", next_k),
@@ -394,9 +576,13 @@ fn main() -> Result<()> {
                     ..Default::default()
                 });
             }
-            let sim_stats = fastbact::graph::simplify::simplify_graph_custom(&mut graph, !args.no_tip_clip, !args.no_bubble_pop);
+            let sim_stats =
+                fastbact::graph::simplify::simplify_graph_with(&mut graph, &later_params);
             if let Some(ref dump_dir) = args.dump_stages {
-                fastbact::diag::dump_graph_fasta(&graph, dump_dir.join(format!("stage_04_multik_{}_simplified.fa", next_k)))?;
+                fastbact::diag::dump_graph_fasta(
+                    &graph,
+                    dump_dir.join(format!("stage_04_multik_{}_simplified.fa", next_k)),
+                )?;
                 let (u, e, c, bp) = fastbact::diag::inspect_graph(&graph);
                 stage_telemetries.push(fastbact::diag::StageGraphTelemetry {
                     stage_name: format!("stage_04_multik_{}_simplified", next_k),
@@ -434,7 +620,14 @@ fn main() -> Result<()> {
         let params = ExspanderParams::default();
         resolve_repeats_exspander(&mut graph, &matrix, &dist, params)
             .expect("repeat resolution failed");
-        let sim_stats = fastbact::graph::simplify::simplify_graph_custom(&mut graph, !args.no_tip_clip, !args.no_bubble_pop);
+        let post_solid = if graph.k == k1 { 2.0 } else { 4.0 };
+        let post_params = isolate_simplify_params(
+            estimate.median_read_len,
+            post_solid,
+            args.no_tip_clip,
+            args.no_bubble_pop,
+        );
+        let sim_stats = fastbact::graph::simplify::simplify_graph_with(&mut graph, &post_params);
         info!(
             "Graph after exSPAnder: {} active unitigs (elapsed: {:.2?})",
             graph.num_active_nodes(),
@@ -464,13 +657,17 @@ fn main() -> Result<()> {
     let t_s6 = Instant::now();
 
     if !args.no_polish {
-        let read_iter = (0..bank.merged_reads.len())
-            .map(|i| bank.merged_reads.extract_ascii(i as u32))
-            .chain((0..bank.pe_forward.len()).map(|i| bank.pe_forward.extract_ascii(i as u32)));
-        let stats = polish_contigs(&mut graph, read_iter, args.min_len);
+        let stats = polish_stage(&mut graph, &bank, args.min_len);
         info!(
-            "Consensus polishing completed: {} bases modified (fwd reads: {}, rev reads: {}, rejected anchors: {})",
-            stats.bases_modified, stats.fwd_mapped_reads, stats.rev_mapped_reads, stats.rejected_anchors
+            "Consensus polishing completed: {} bases modified (reads_seen: {}, fwd reads: {}, rev reads: {}, rejected anchors: {}, rejected mismatches: {}, rejected indel_bursts: {}, unanchored: {})",
+            stats.bases_modified,
+            stats.reads_seen,
+            stats.fwd_mapped_reads,
+            stats.rev_mapped_reads,
+            stats.rejected_anchors,
+            stats.rejected_mismatch_reads,
+            stats.rejected_indel_reads,
+            stats.unanchored_reads,
         );
     }
 
@@ -555,7 +752,10 @@ fn main() -> Result<()> {
     info!("  Subsampling Enabled: {}", subsampling_enabled);
     info!("  Subsampling Reason: {}", subsampling_reason);
     info!("  Actual Input Pairs: {}", ingest_stats.input_read_pairs);
-    info!("  Actual Retained Pairs: {}", ingest_stats.retained_read_pairs);
+    info!(
+        "  Actual Retained Pairs: {}",
+        ingest_stats.retained_read_pairs
+    );
     info!("  Peak Memory (RSS): {:.1} MB", read_peak_rss_mb());
     info!("  Total Wall Time: {:.2?}", t_start.elapsed());
     info!("============================================================");

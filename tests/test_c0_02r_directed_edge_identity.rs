@@ -294,7 +294,10 @@ fn test_e6_backward_path_missing_reciprocal_edge_rejected() {
     let u1 = create_unitig(&mut graph, 1, &seq1, 25.0);
 
     // Add only unidirectional edge from u1.twin() to u0.twin(), but DO NOT add reciprocal u0 -> u1
-    graph.nodes[u1.id() as usize].add_edge(u1.twin().is_rc(), GraphEdge::new(u0.twin(), ov_len as u8, 10));
+    graph.nodes[u1.id() as usize].add_edge(
+        u1.twin().is_rc(),
+        GraphEdge::new(u0.twin(), ov_len as u8, 10),
+    );
 
     let mut matrix = PairLinkMatrix::new();
     for _ in 0..10 {
@@ -309,7 +312,8 @@ fn test_e6_backward_path_missing_reciprocal_edge_rejected() {
             min_support: 5,
             decision_threshold: 2.5,
         },
-    ).expect("repeat resolution failed");
+    )
+    .expect("repeat resolution failed");
 
     // Path must be conservatively rejected due to missing reciprocal edge
     assert_eq!(stats.valid_k_joins, 0);
@@ -317,7 +321,11 @@ fn test_e6_backward_path_missing_reciprocal_edge_rejected() {
 
     // Graph state: both nodes remain intact, no merged node
     let active_nodes: Vec<_> = graph.nodes.iter().filter(|n| !n.is_deleted).collect();
-    assert_eq!(active_nodes.len(), 2, "Both nodes must be preserved when reciprocal edge is missing");
+    assert_eq!(
+        active_nodes.len(),
+        2,
+        "Both nodes must be preserved when reciprocal edge is missing"
+    );
 }
 
 /// E7: Multiple overlap candidates have identical support (tied support)
@@ -363,14 +371,19 @@ fn test_e7_multiple_overlap_candidates_tied_support_ambiguous_rejected() {
             min_support: 5,
             decision_threshold: 2.5,
         },
-    ).expect("repeat resolution failed");
+    )
+    .expect("repeat resolution failed");
 
     assert_eq!(stats.valid_k_joins, 0);
     assert_eq!(stats.valid_k_minus_1_joins, 0);
     assert!(stats.rejected_ambiguous_joins >= 1);
 
     let active_nodes: Vec<_> = graph.nodes.iter().filter(|n| !n.is_deleted).collect();
-    assert_eq!(active_nodes.len(), 2, "Ambiguous candidates must not be spliced");
+    assert_eq!(
+        active_nodes.len(),
+        2,
+        "Ambiguous candidates must not be spliced"
+    );
 }
 
 /// E8: Normal path with correct k and k-1 overlaps still passes
@@ -412,8 +425,18 @@ fn test_e8_valid_mixed_k_and_k_minus_1_path_succeeds() {
     expected_seq.extend_from_slice(&suff2);
     assert_eq!(expected_seq.len(), 1739);
 
-    let edge01 = graph.nodes[0].edges(false).iter().find(|edge| edge.target == u1 && usize::from(edge.overlap_k) == ov_k).copied().unwrap();
-    let edge12 = graph.nodes[1].edges(false).iter().find(|edge| edge.target == u2 && usize::from(edge.overlap_k) == ov_km1).copied().unwrap();
+    let edge01 = graph.nodes[0]
+        .edges(false)
+        .iter()
+        .find(|edge| edge.target == u1 && usize::from(edge.overlap_k) == ov_k)
+        .copied()
+        .unwrap();
+    let edge12 = graph.nodes[1]
+        .edges(false)
+        .iter()
+        .find(|edge| edge.target == u2 && usize::from(edge.overlap_k) == ov_km1)
+        .copied()
+        .unwrap();
 
     let path = vec![
         PathStep {
@@ -457,7 +480,8 @@ fn test_e8_valid_mixed_k_and_k_minus_1_path_succeeds() {
             min_support: 5,
             decision_threshold: 2.5,
         },
-    ).expect("repeat resolution failed");
+    )
+    .expect("repeat resolution failed");
 
     assert_eq!(stats.valid_k_joins, 1);
     assert_eq!(stats.valid_k_minus_1_joins, 1);

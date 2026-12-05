@@ -83,9 +83,16 @@ fn test_t1_two_unitigs_valid_overlap_k_minus_1() {
     run_exspander(&mut graph, &matrix);
 
     let active_nodes: Vec<_> = graph.nodes.iter().filter(|n| !n.is_deleted).collect();
-    assert_eq!(active_nodes.len(), 1, "Should merge into exactly 1 active unitig");
+    assert_eq!(
+        active_nodes.len(),
+        1,
+        "Should merge into exactly 1 active unitig"
+    );
     let merged_seq = graph.get_unitig_seq(active_nodes[0].id);
-    assert_eq!(merged_seq, expected_seq, "Spliced DNA sequence must match exactly");
+    assert_eq!(
+        merged_seq, expected_seq,
+        "Spliced DNA sequence must match exactly"
+    );
 }
 
 /// T2: Two unitigs, valid overlap = k (31 bp)
@@ -120,10 +127,21 @@ fn test_t2_two_unitigs_valid_overlap_k() {
     run_exspander(&mut graph, &matrix);
 
     let active_nodes: Vec<_> = graph.nodes.iter().filter(|n| !n.is_deleted).collect();
-    assert_eq!(active_nodes.len(), 1, "Should merge into exactly 1 active unitig");
+    assert_eq!(
+        active_nodes.len(),
+        1,
+        "Should merge into exactly 1 active unitig"
+    );
     let merged_seq = graph.get_unitig_seq(active_nodes[0].id);
-    assert_eq!(merged_seq.len(), expected_seq.len(), "Length must be 1169 bp, not 1170 bp");
-    assert_eq!(merged_seq, expected_seq, "Spliced DNA sequence must match exactly without duplicated base");
+    assert_eq!(
+        merged_seq.len(),
+        expected_seq.len(),
+        "Length must be 1169 bp, not 1170 bp"
+    );
+    assert_eq!(
+        merged_seq, expected_seq,
+        "Spliced DNA sequence must match exactly without duplicated base"
+    );
 }
 
 /// T3: Same directed node pair simultaneously has k and k-1 overlap edges
@@ -163,9 +181,16 @@ fn test_t3_same_directed_pair_both_k_and_k_minus_1_edges() {
     run_exspander(&mut graph, &matrix);
 
     let active_nodes: Vec<_> = graph.nodes.iter().filter(|n| !n.is_deleted).collect();
-    assert_eq!(active_nodes.len(), 1, "Should merge into exactly 1 active unitig");
+    assert_eq!(
+        active_nodes.len(),
+        1,
+        "Should merge into exactly 1 active unitig"
+    );
     let merged_seq = graph.get_unitig_seq(active_nodes[0].id);
-    assert_eq!(merged_seq, expected_seq, "Edge with higher support (k=31) must be selected");
+    assert_eq!(
+        merged_seq, expected_seq,
+        "Edge with higher support (k=31) must be selected"
+    );
 }
 
 /// T4: Reverse-complement orientation
@@ -204,9 +229,16 @@ fn test_t4_reverse_complement_orientation() {
     run_exspander(&mut graph, &matrix);
 
     let active_nodes: Vec<_> = graph.nodes.iter().filter(|n| !n.is_deleted).collect();
-    assert_eq!(active_nodes.len(), 1, "Should merge into exactly 1 active unitig");
+    assert_eq!(
+        active_nodes.len(),
+        1,
+        "Should merge into exactly 1 active unitig"
+    );
     let merged_seq = graph.get_unitig_seq(active_nodes[0].id);
-    assert_eq!(merged_seq, expected_seq, "Reverse-complement orientation must splice correctly");
+    assert_eq!(
+        merged_seq, expected_seq,
+        "Reverse-complement orientation must splice correctly"
+    );
 }
 
 /// T5: Three unitigs, path mixing k and k-1 overlap
@@ -263,9 +295,16 @@ fn test_t5_three_unitigs_mixing_k_and_k_minus_1() {
     run_exspander(&mut graph, &matrix);
 
     let active_nodes: Vec<_> = graph.nodes.iter().filter(|n| !n.is_deleted).collect();
-    assert_eq!(active_nodes.len(), 1, "Should merge 3 unitigs into 1 contig");
+    assert_eq!(
+        active_nodes.len(),
+        1,
+        "Should merge 3 unitigs into 1 contig"
+    );
     let merged_seq = graph.get_unitig_seq(active_nodes[0].id);
-    assert_eq!(merged_seq, expected_seq, "Mixed k and k-1 overlaps must assemble base-accurate sequence");
+    assert_eq!(
+        merged_seq, expected_seq,
+        "Mixed k and k-1 overlaps must assemble base-accurate sequence"
+    );
 }
 
 /// T6: Edge recorded overlap does not match actual suffix/prefix
@@ -317,7 +356,11 @@ fn test_t7_no_valid_connection_rejects_splicing() {
     run_exspander(&mut graph, &matrix);
 
     let active_nodes: Vec<_> = graph.nodes.iter().filter(|n| !n.is_deleted).collect();
-    assert_eq!(active_nodes.len(), 2, "No connection: both unitigs remain intact");
+    assert_eq!(
+        active_nodes.len(),
+        2,
+        "No connection: both unitigs remain intact"
+    );
 }
 
 /// T8: After splicing failure, original graph nodes, edges, sequences, and deleted state remain unchanged
@@ -348,7 +391,11 @@ fn test_t8_failure_preserves_graph_state_atomically() {
 
     run_exspander(&mut graph, &matrix);
 
-    assert_eq!(graph.nodes.len(), initial_node_count, "Node count unchanged");
+    assert_eq!(
+        graph.nodes.len(),
+        initial_node_count,
+        "Node count unchanged"
+    );
     assert_eq!(
         graph.nodes[0].is_deleted, initial_node0_deleted,
         "Node 0 deletion state unchanged"
@@ -410,7 +457,10 @@ fn test_t9_multiple_overlap_edges_explicit_selection_and_ambiguity_rejection() {
         let active_nodes: Vec<_> = graph.nodes.iter().filter(|n| !n.is_deleted).collect();
         assert_eq!(active_nodes.len(), 1);
         let merged_seq = graph.get_unitig_seq(active_nodes[0].id);
-        assert_eq!(merged_seq, expected_seq, "Higher support on k-1 edge must select k-1");
+        assert_eq!(
+            merged_seq, expected_seq,
+            "Higher support on k-1 edge must select k-1"
+        );
     }
 
     // Subtest 9B: Equal support on both edges -> Ambiguous join, must reject

@@ -22,7 +22,8 @@ fn add_node(graph: &mut CdbgGraph, seq: &[u8]) -> DirUnitigId {
 
 fn add_edge(graph: &mut CdbgGraph, from: DirUnitigId, to: DirUnitigId, overlap: u8) {
     graph.nodes[from.id() as usize].add_edge(from.is_rc(), GraphEdge::new(to, overlap, 10));
-    graph.nodes[to.id() as usize].add_edge(to.twin().is_rc(), GraphEdge::new(from.twin(), overlap, 10));
+    graph.nodes[to.id() as usize]
+        .add_edge(to.twin().is_rc(), GraphEdge::new(from.twin(), overlap, 10));
 }
 
 fn link_both_strands(matrix: &mut PairLinkMatrix, from: DirUnitigId, to: DirUnitigId, n: usize) {
@@ -94,8 +95,12 @@ fn repeat_wider_than_insert_size_is_not_resolved_by_pair_links() {
         &matrix,
         &InsertSizeDist::default(),
         ExspanderParams::default(),
-    ).expect("repeat resolution failed");
-    assert_eq!(stats.valid_k_joins + stats.valid_k_minus_1_joins + stats.valid_other_joins, 0);
+    )
+    .expect("repeat resolution failed");
+    assert_eq!(
+        stats.valid_k_joins + stats.valid_k_minus_1_joins + stats.valid_other_joins,
+        0
+    );
     assert_eq!(graph.nodes.len(), 5, "no merged node may be created");
     assert!(graph.nodes.iter().all(|n| !n.is_deleted));
 }
@@ -108,7 +113,8 @@ fn repeat_within_insert_size_is_resolved_with_exact_sequence() {
         &matrix,
         &InsertSizeDist::default(),
         ExspanderParams::default(),
-    ).expect("repeat resolution failed");
+    )
+    .expect("repeat resolution failed");
     let merged: Vec<_> = graph
         .nodes
         .iter()
@@ -151,7 +157,8 @@ fn test_short_repeat_cycle_terminates_without_looping_f1_p2_003() {
         &matrix,
         &InsertSizeDist::default(),
         ExspanderParams::default(),
-    ).expect("repeat resolution failed");
+    )
+    .expect("repeat resolution failed");
 
     // The repeat cycle must terminate deterministically without infinite loop!
     // Path validation may reject splicing or terminate cleanly.
@@ -185,7 +192,9 @@ fn test_case_8_bounded_prefix_frontier_sequence_retained_f3_p1_002() {
     let n_repeat = 65usize;
     let mut graph = CdbgGraph::new(k);
 
-    let junctions: Vec<Vec<u8>> = (0..=n_repeat).map(|i| dna(0x6100_0000 + i as u64, k)).collect();
+    let junctions: Vec<Vec<u8>> = (0..=n_repeat)
+        .map(|i| dna(0x6100_0000 + i as u64, k))
+        .collect();
     for pair in junctions.windows(2) {
         assert_ne!(pair[0], pair[1], "junction k-mers must be distinct");
     }
@@ -224,12 +233,18 @@ fn test_case_8_bounded_prefix_frontier_sequence_retained_f3_p1_002() {
         &PairLinkMatrix::new(),
         &InsertSizeDist::default(),
         ExspanderParams::default(),
-    ).expect("repeat resolution failed");
+    )
+    .expect("repeat resolution failed");
 
-    let tail_retained = graph.nodes.iter().filter(|node| !node.is_deleted).any(|node| {
-        let seq = graph.get_unitig_seq(node.id);
-        seq.windows(r65_tail.len()).any(|window| window == r65_tail.as_slice())
-    });
+    let tail_retained = graph
+        .nodes
+        .iter()
+        .filter(|node| !node.is_deleted)
+        .any(|node| {
+            let seq = graph.get_unitig_seq(node.id);
+            seq.windows(r65_tail.len())
+                .any(|window| window == r65_tail.as_slice())
+        });
     let surviving: usize = graph
         .nodes
         .iter()

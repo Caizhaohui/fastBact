@@ -193,12 +193,12 @@ fn test_terminal_kmer_index_overlap_fix_f1_p2_002() {
     // For len <= 2000 + k - 1 (total_kmers <= 2000): all total_kmers must be indexed.
     // For total_kmers > 2000: exactly 2000 terminal k-mers (1000 from 5', 1000 from 3') must be indexed.
     let test_cases = [
-        (100, 70),       // Short unitig: 100 - 31 + 1 = 70
-        (1031, 1001),    // Boundary: 1000 + 31 = 1031 -> 1001 kmers
-        (1032, 1002),    // Catastrophic overlap boundary in unpatched code!
-        (1500, 1470),    // Mid-range unitig: 1500 - 31 + 1 = 1470 kmers
-        (2000, 1970),    // 2000 - 31 + 1 = 1970 kmers
-        (2500, 2000),    // Long unitig: 1000 from 5' + 1000 from 3' = 2000 kmers
+        (100, 70),    // Short unitig: 100 - 31 + 1 = 70
+        (1031, 1001), // Boundary: 1000 + 31 = 1031 -> 1001 kmers
+        (1032, 1002), // Catastrophic overlap boundary in unpatched code!
+        (1500, 1470), // Mid-range unitig: 1500 - 31 + 1 = 1470 kmers
+        (2000, 1970), // 2000 - 31 + 1 = 1970 kmers
+        (2500, 2000), // Long unitig: 1000 from 5' + 1000 from 3' = 2000 kmers
     ];
 
     for &(len, expected_kmers) in &test_cases {

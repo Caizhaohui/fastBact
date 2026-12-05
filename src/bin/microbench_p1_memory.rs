@@ -36,7 +36,10 @@ pub struct EvidenceMatrixVec {
 
 fn run_microbenchmark(num_pairs: usize, avg_depth: usize, label: &str) {
     println!("\n=======================================================");
-    println!(" WORKLOAD: {} ({} unique unitig pairs, depth {}x)", label, num_pairs, avg_depth);
+    println!(
+        " WORKLOAD: {} ({} unique unitig pairs, depth {}x)",
+        label, num_pairs, avg_depth
+    );
     println!("=======================================================");
 
     let dist = InsertSizeDist {
@@ -71,7 +74,10 @@ fn run_microbenchmark(num_pairs: usize, avg_depth: usize, label: &str) {
     for i in 0..num_pairs {
         let u1 = DirUnitigId::new((i % 1000) as u32, false);
         let u2 = DirUnitigId::new(((i + 1) % 1000) as u32, false);
-        let entry = matrix_sv4.links.entry((u1, u2)).or_insert_with(SmallVec::new);
+        let entry = matrix_sv4
+            .links
+            .entry((u1, u2))
+            .or_insert_with(SmallVec::new);
         for d in 0..avg_depth {
             entry.push(ReadPairEvidence {
                 pair_id: (i * avg_depth + d) as u32,
@@ -86,7 +92,8 @@ fn run_microbenchmark(num_pairs: usize, avg_depth: usize, label: &str) {
         }
     }
     let sv4_insert_time = t0.elapsed();
-    let sv4_entry_size = std::mem::size_of::<((DirUnitigId, DirUnitigId), SmallVec<[ReadPairEvidence; 4]>)>();
+    let sv4_entry_size =
+        std::mem::size_of::<((DirUnitigId, DirUnitigId), SmallVec<[ReadPairEvidence; 4]>)>();
     let sv4_heap_bytes: usize = matrix_sv4
         .links
         .values()
@@ -104,7 +111,10 @@ fn run_microbenchmark(num_pairs: usize, avg_depth: usize, label: &str) {
     for i in 0..num_pairs {
         let u1 = DirUnitigId::new((i % 1000) as u32, false);
         let u2 = DirUnitigId::new(((i + 1) % 1000) as u32, false);
-        let entry = matrix_sv8.links.entry((u1, u2)).or_insert_with(SmallVec::new);
+        let entry = matrix_sv8
+            .links
+            .entry((u1, u2))
+            .or_insert_with(SmallVec::new);
         for d in 0..avg_depth {
             entry.push(ReadPairEvidence {
                 pair_id: (i * avg_depth + d) as u32,
@@ -119,7 +129,8 @@ fn run_microbenchmark(num_pairs: usize, avg_depth: usize, label: &str) {
         }
     }
     let sv8_insert_time = t0.elapsed();
-    let sv8_entry_size = std::mem::size_of::<((DirUnitigId, DirUnitigId), SmallVec<[ReadPairEvidence; 8]>)>();
+    let sv8_entry_size =
+        std::mem::size_of::<((DirUnitigId, DirUnitigId), SmallVec<[ReadPairEvidence; 8]>)>();
     let sv8_heap_bytes: usize = matrix_sv8
         .links
         .values()
@@ -177,19 +188,53 @@ fn run_microbenchmark(num_pairs: usize, avg_depth: usize, label: &str) {
     let query_time_sv4 = t0.elapsed();
 
     println!("--- Memory Model & Consumption ---");
-    println!("  Baseline (u32 count):      {:>8.2} KB  (entry size: {} B)", baseline_approx_mem as f64 / 1024.0, baseline_entry_size);
-    println!("  SmallVec<[Ev; 4]>:         {:>8.2} KB  (entry size: {} B, heap spilled pairs: {}/{})", sv4_total_mem as f64 / 1024.0, sv4_entry_size, sv4_heap_spills, num_pairs);
-    println!("  SmallVec<[Ev; 8]>:         {:>8.2} KB  (entry size: {} B, heap spilled pairs: {}/{})", sv8_total_mem as f64 / 1024.0, sv8_entry_size, sv8_heap_spills, num_pairs);
-    println!("  Standard Vec<Ev>:          {:>8.2} KB  (entry size: {} B, heap buffers: {})", vec_total_mem as f64 / 1024.0, vec_entry_size, num_pairs);
+    println!(
+        "  Baseline (u32 count):      {:>8.2} KB  (entry size: {} B)",
+        baseline_approx_mem as f64 / 1024.0,
+        baseline_entry_size
+    );
+    println!(
+        "  SmallVec<[Ev; 4]>:         {:>8.2} KB  (entry size: {} B, heap spilled pairs: {}/{})",
+        sv4_total_mem as f64 / 1024.0,
+        sv4_entry_size,
+        sv4_heap_spills,
+        num_pairs
+    );
+    println!(
+        "  SmallVec<[Ev; 8]>:         {:>8.2} KB  (entry size: {} B, heap spilled pairs: {}/{})",
+        sv8_total_mem as f64 / 1024.0,
+        sv8_entry_size,
+        sv8_heap_spills,
+        num_pairs
+    );
+    println!(
+        "  Standard Vec<Ev>:          {:>8.2} KB  (entry size: {} B, heap buffers: {})",
+        vec_total_mem as f64 / 1024.0,
+        vec_entry_size,
+        num_pairs
+    );
 
     println!("--- Execution Runtime ---");
-    println!("  Baseline Insert Time:      {:>8.3} ms", baseline_insert_time.as_secs_f64() * 1000.0);
-    println!("  SmallVec<[Ev; 4]> Insert:  {:>8.3} ms", sv4_insert_time.as_secs_f64() * 1000.0);
-    println!("  SmallVec<[Ev; 8]> Insert:  {:>8.3} ms", sv8_insert_time.as_secs_f64() * 1000.0);
-    println!("  Vec<Ev> Insert:            {:>8.3} ms", vec_insert_time.as_secs_f64() * 1000.0);
+    println!(
+        "  Baseline Insert Time:      {:>8.3} ms",
+        baseline_insert_time.as_secs_f64() * 1000.0
+    );
+    println!(
+        "  SmallVec<[Ev; 4]> Insert:  {:>8.3} ms",
+        sv4_insert_time.as_secs_f64() * 1000.0
+    );
+    println!(
+        "  SmallVec<[Ev; 8]> Insert:  {:>8.3} ms",
+        sv8_insert_time.as_secs_f64() * 1000.0
+    );
+    println!(
+        "  Vec<Ev> Insert:            {:>8.3} ms",
+        vec_insert_time.as_secs_f64() * 1000.0
+    );
 
     println!("--- Query Performance ---");
-    println!("  SmallVec<[Ev; 4]> Queries: {} queries in {:.3} ms ({:.1} ns/query, valid_hits: {})",
+    println!(
+        "  SmallVec<[Ev; 4]> Queries: {} queries in {:.3} ms ({:.1} ns/query, valid_hits: {})",
         num_queries,
         query_time_sv4.as_secs_f64() * 1000.0,
         query_time_sv4.as_nanos() as f64 / num_queries as f64,
@@ -201,5 +246,9 @@ fn main() {
     println!("fastBact P1 ReadPairEvidence Microbenchmark on Compute Node");
     run_microbenchmark(500, 8, "Small Isolate (500 links, 8x depth)");
     run_microbenchmark(3000, 20, "Standard Bacterial (3,000 links, 20x depth)");
-    run_microbenchmark(20000, 30, "High-Complexity Metagenome (20,000 links, 30x depth)");
+    run_microbenchmark(
+        20000,
+        30,
+        "High-Complexity Metagenome (20,000 links, 30x depth)",
+    );
 }

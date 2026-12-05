@@ -9,6 +9,8 @@
 //! Compacts sequences into `Vec<u64>` (32 bases per word) with zero per-read
 //! heap allocations.
 
+use std::fmt;
+
 /// 2-bit DNA encoding: A = 0b00, C = 0b01, G = 0b10, T = 0b11
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -28,6 +30,23 @@ impl Base {
             b'G' | b'g' => Base::G,
             b'T' | b't' => Base::T,
             _ => Base::A, // Deterministic mapping for N and ambiguous bases
+        }
+    }
+
+    /// Checked decode: `None` for any non-ACGT byte (M1B-01, `FB-AUD-003.1`).
+    ///
+    /// The 2-bit codec cannot represent ambiguous bases; callers that must
+    /// not silently alias `N`/IUPAC codes to `A` decode through this API and
+    /// handle the `None` case explicitly (ingest drops such reads before
+    /// `ReadBank::push_seq`).
+    #[inline(always)]
+    pub fn from_ascii_checked(b: u8) -> Option<Self> {
+        match b {
+            b'A' | b'a' => Some(Base::A),
+            b'C' | b'c' => Some(Base::C),
+            b'G' | b'g' => Some(Base::G),
+            b'T' | b't' => Some(Base::T),
+            _ => None,
         }
     }
 
@@ -86,31 +105,90 @@ pub static COMPLEMENT_2BIT: [u8; 4] = [3, 2, 1, 0];
 /// 2-bit code to uppercase ASCII base.
 pub static TWO_BIT_TO_ASCII: [u8; 4] = [b'A', b'C', b'G', b'T'];
 
+/// Returns `true` only for unambiguous DNA bases (`A/C/G/T`, either case).
+///
+/// M1B-01 (`FB-AUD-003`): every boundary where ambiguous bases must not
+/// silently alias to `A` (ingest pairing, k-mer window admission, and
+/// consensus pileup votes) guards on this predicate.
+#[inline(always)]
+pub fn is_acgt_ascii(b: u8) -> bool {
+    matches!(b, b'A' | b'a' | b'C' | b'c' | b'G' | b'g' | b'T' | b't')
+}
+
+/// Why [`BitSeqArena::overwrite_seq_checked`] refused a writeback.
+/// The arena is never modified when this is returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverwriteSeqError {
+    /// `ascii.len()` differs from the stored length of sequence `id`.
+    LengthMismatch {
+        id: u32,
+        got: usize,
+        expected: usize,
+    },
+    /// `ascii` holds a byte that is not `A/C/G/T` (either case) at `pos`.
+    NonAcgtByte { id: u32, pos: usize, byte: u8 },
+}
+
+impl fmt::Display for OverwriteSeqError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LengthMismatch { id, got, expected } => write!(
+                f,
+                "overwrite_seq_checked length mismatch for id {id}: got {got}, expected {expected}"
+            ),
+            Self::NonAcgtByte { id, pos, byte } => write!(
+                f,
+                "overwrite_seq_checked non-ACGT byte for id {id} at pos {pos}: {byte:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OverwriteSeqError {}
+
 /// Reverse-complements an ASCII DNA slice, allocating a new `Vec<u8>`.
+///
+/// Non-ACGT bases are preserved as the `b'N'` sentinel rather than aliasing
+/// to `A` (M1B-01, `FB-AUD-003.1`): a reverse complement may never turn an
+/// ambiguous base into evidence for a concrete allele.
 pub fn reverse_complement_ascii(ascii: &[u8]) -> Vec<u8> {
     let mut rc = Vec::with_capacity(ascii.len());
     for &b in ascii.iter().rev() {
-        let code = ASCII_TO_2BIT[b as usize];
-        let comp_code = COMPLEMENT_2BIT[code as usize];
-        rc.push(TWO_BIT_TO_ASCII[comp_code as usize]);
+        let comp = match b {
+            b'A' | b'a' => b'T',
+            b'C' | b'c' => b'G',
+            b'G' | b'g' => b'C',
+            b'T' | b't' => b'A',
+            _ => b'N',
+        };
+        rc.push(comp);
     }
     rc
 }
 
 /// Reverses and complements an ASCII DNA slice in-place.
+///
+/// Non-ACGT bases become the `b'N'` sentinel (M1B-01), matching
+/// [`reverse_complement_ascii`].
 pub fn reverse_complement_inplace(ascii: &mut [u8]) {
+    let comp = |b: u8| match b {
+        b'A' | b'a' => b'T',
+        b'C' | b'c' => b'G',
+        b'G' | b'g' => b'C',
+        b'T' | b't' => b'A',
+        _ => b'N',
+    };
     let len = ascii.len();
     for i in 0..len / 2 {
         let j = len - 1 - i;
-        let c_i = COMPLEMENT_2BIT[ASCII_TO_2BIT[ascii[i] as usize] as usize];
-        let c_j = COMPLEMENT_2BIT[ASCII_TO_2BIT[ascii[j] as usize] as usize];
-        ascii[i] = TWO_BIT_TO_ASCII[c_j as usize];
-        ascii[j] = TWO_BIT_TO_ASCII[c_i as usize];
+        let c_i = comp(ascii[i]);
+        let c_j = comp(ascii[j]);
+        ascii[i] = c_j;
+        ascii[j] = c_i;
     }
     if len % 2 == 1 {
         let mid = len / 2;
-        let c_mid = COMPLEMENT_2BIT[ASCII_TO_2BIT[ascii[mid] as usize] as usize];
-        ascii[mid] = TWO_BIT_TO_ASCII[c_mid as usize];
+        ascii[mid] = comp(ascii[mid]);
     }
 }
 
@@ -143,9 +221,9 @@ pub fn rev_comp_word(word: u64, num_bases: usize) -> u64 {
 /// Sequences are addressed by 0-based handle index `u32`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BitSeqArena {
-    pub data: Vec<u64>,       // 32 bases per u64 word
-    pub offsets: Vec<u64>,    // Base start index in `data`
-    pub lengths: Vec<u32>,    // Sequence length in bp
+    pub data: Vec<u64>,    // 32 bases per u64 word
+    pub offsets: Vec<u64>, // Base start index in `data`
+    pub lengths: Vec<u32>, // Sequence length in bp
 }
 
 impl BitSeqArena {
@@ -166,6 +244,28 @@ impl BitSeqArena {
             offsets: Vec::with_capacity(num_seqs),
             lengths: Vec::with_capacity(num_seqs),
         }
+    }
+
+    /// Creates an arena pre-allocated with exact capacity for `num_seqs` and `total_bases`,
+    /// returning an `Err` instead of panicking/aborting on reservation failure.
+    pub fn try_with_capacity(num_seqs: usize, total_bases: usize) -> Result<Self, &'static str> {
+        let num_words = total_bases.div_ceil(32);
+        let mut data = Vec::new();
+        let mut offsets = Vec::new();
+        let mut lengths = Vec::new();
+        data.try_reserve_exact(num_words)
+            .map_err(|_| "BitSeqArena data try_reserve_exact failed")?;
+        offsets
+            .try_reserve_exact(num_seqs)
+            .map_err(|_| "BitSeqArena offsets try_reserve_exact failed")?;
+        lengths
+            .try_reserve_exact(num_seqs)
+            .map_err(|_| "BitSeqArena lengths try_reserve_exact failed")?;
+        Ok(Self {
+            data,
+            offsets,
+            lengths,
+        })
     }
 
     /// Returns the number of sequences in the arena.
@@ -219,6 +319,63 @@ impl BitSeqArena {
         }
 
         id
+    }
+
+    /// Overwrites sequence `id` in-place with an equal-length ASCII DNA slice, refusing
+    /// anything that is not strictly length-preserving ACGT.
+    ///
+    /// Unlike [`BitSeqArena::push_seq`], an ambiguous base is never aliased to `A`
+    /// (M1B-01, `FB-AUD-003.1`): a corrected read may only carry concrete alleles the
+    /// corrector actually decided on, so a non-ACGT byte is an error rather than an `A`.
+    /// Neighboring sequences sharing a `u64` word are left untouched.
+    ///
+    /// # Errors
+    /// Returns [`OverwriteSeqError::LengthMismatch`] if `ascii.len()` differs from the
+    /// stored length of `id`, or [`OverwriteSeqError::NonAcgtByte`] for the first byte
+    /// outside `A/C/G/T` (either case). The whole slice is validated before the first
+    /// word is written, so a rejected call leaves the arena unmodified.
+    pub fn overwrite_seq_checked(
+        &mut self,
+        id: u32,
+        ascii: &[u8],
+    ) -> Result<(), OverwriteSeqError> {
+        let seq_len = self.lengths[id as usize] as usize;
+        if ascii.len() != seq_len {
+            return Err(OverwriteSeqError::LengthMismatch {
+                id,
+                got: ascii.len(),
+                expected: seq_len,
+            });
+        }
+        if let Some(pos) = ascii.iter().position(|&b| !is_acgt_ascii(b)) {
+            return Err(OverwriteSeqError::NonAcgtByte {
+                id,
+                pos,
+                byte: ascii[pos],
+            });
+        }
+
+        let start_pos = self.offsets[id as usize];
+        for (i, &b) in ascii.iter().enumerate() {
+            let gpos = start_pos + i as u64;
+            let word_idx = (gpos >> 5) as usize;
+            let shift = (gpos & 31) << 1;
+            let code = ASCII_TO_2BIT[b as usize] as u64;
+            self.data[word_idx] = (self.data[word_idx] & !(0b11u64 << shift)) | (code << shift);
+        }
+        Ok(())
+    }
+
+    /// Checked append of an ASCII DNA sequence into the 2-bit arena
+    /// (M1B-01, `FB-AUD-003.1`).
+    ///
+    /// Returns `None` without mutating the arena if `ascii` contains any
+    /// non-ACGT byte (preventing silent `N -> A` aliasing).
+    pub fn push_seq_checked(&mut self, ascii: &[u8]) -> Option<u32> {
+        if !ascii.iter().all(|&b| is_acgt_ascii(b)) {
+            return None;
+        }
+        Some(self.push_seq(ascii))
     }
 
     /// Appends a raw 2-bit sequence slice (each byte in 0..3) into the arena.
@@ -301,7 +458,13 @@ impl BitSeqArena {
     /// Reconstructs a subslice of sequence `id` as uppercase ASCII `Vec<u8>`.
     pub fn extract_subseq_ascii(&self, id: u32, start: usize, len: usize) -> Vec<u8> {
         let seq_len = self.lengths[id as usize] as usize;
-        assert!(start + len <= seq_len, "Subsequence out of range: start={}, len={}, seq_len={}", start, len, seq_len);
+        assert!(
+            start + len <= seq_len,
+            "Subsequence out of range: start={}, len={}, seq_len={}",
+            start,
+            len,
+            seq_len
+        );
         let mut buf = Vec::with_capacity(len);
         let start_pos = self.offsets[id as usize] + start as u64;
 
@@ -334,7 +497,14 @@ impl BitSeqArena {
 
     /// Computes the Hamming distance (number of mismatches) between two sequence slices
     /// in the arena, up to length `len`.
-    pub fn mismatch_count(&self, id1: u32, start1: usize, id2: u32, start2: usize, len: usize) -> usize {
+    pub fn mismatch_count(
+        &self,
+        id1: u32,
+        start1: usize,
+        id2: u32,
+        start2: usize,
+        len: usize,
+    ) -> usize {
         let mut mismatches = 0;
         for i in 0..len {
             if self.get_base(id1, start1 + i) != self.get_base(id2, start2 + i) {
@@ -348,9 +518,9 @@ impl BitSeqArena {
 /// Packed Read Pool separating merged single-end long reads from unmerged paired-end reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadBank {
-    pub merged_reads: BitSeqArena,   // Overlapping PE reads merged into 180-280bp reads
-    pub pe_forward: BitSeqArena,     // Unmerged R1 reads
-    pub pe_reverse: BitSeqArena,     // Unmerged R2 reads
+    pub merged_reads: BitSeqArena, // Overlapping PE reads merged into 180-280bp reads
+    pub pe_forward: BitSeqArena,   // Unmerged R1 reads
+    pub pe_reverse: BitSeqArena,   // Unmerged R2 reads
 }
 
 impl ReadBank {
@@ -366,12 +536,33 @@ impl ReadBank {
         }
     }
 
+    /// Pre-reserves `merged_reads`, `pe_forward`, and `pe_reverse` matching `other`'s
+    /// exact sequence counts and base counts using `try_reserve_exact`.
+    pub fn try_with_capacity_matching(other: &ReadBank) -> Result<Self, &'static str> {
+        Ok(Self {
+            merged_reads: BitSeqArena::try_with_capacity(
+                other.merged_reads.len(),
+                other.merged_reads.total_bases(),
+            )?,
+            pe_forward: BitSeqArena::try_with_capacity(
+                other.pe_forward.len(),
+                other.pe_forward.total_bases(),
+            )?,
+            pe_reverse: BitSeqArena::try_with_capacity(
+                other.pe_reverse.len(),
+                other.pe_reverse.total_bases(),
+            )?,
+        })
+    }
+
     pub fn total_reads(&self) -> usize {
         self.merged_reads.len() + self.pe_forward.len() + self.pe_reverse.len()
     }
 
     pub fn total_bases(&self) -> usize {
-        self.merged_reads.total_bases() + self.pe_forward.total_bases() + self.pe_reverse.total_bases()
+        self.merged_reads.total_bases()
+            + self.pe_forward.total_bases()
+            + self.pe_reverse.total_bases()
     }
 
     /// Iterates over all reads of length >= k without allocating a new Vec per read.
@@ -414,6 +605,68 @@ mod tests {
         assert_eq!(Base::C.complement(), Base::G);
         assert_eq!(Base::G.complement(), Base::C);
         assert_eq!(Base::T.complement(), Base::A);
+    }
+
+    // ------------------------------------------------------------------
+    // M1B-01 (FB-AUD-003.1): checked decode + non-ACGT sentinel handling
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_base_from_ascii_checked_rejects_ambiguous() {
+        // The enshrined `Base::from_ascii(b'N') == Base::A` aliasing test is
+        // replaced by the checked decode API: ambiguous bases decode to
+        // `None` instead of silently becoming `A`.
+        assert_eq!(Base::from_ascii_checked(b'N'), None);
+        assert_eq!(Base::from_ascii_checked(b'n'), None);
+        assert_eq!(Base::from_ascii_checked(b'R'), None);
+        assert_eq!(Base::from_ascii_checked(b'Y'), None);
+        assert_eq!(Base::from_ascii_checked(b'.'), None);
+        assert_eq!(Base::from_ascii_checked(b'\0'), None);
+
+        assert_eq!(Base::from_ascii_checked(b'A'), Some(Base::A));
+        assert_eq!(Base::from_ascii_checked(b'c'), Some(Base::C));
+        assert_eq!(Base::from_ascii_checked(b'G'), Some(Base::G));
+        assert_eq!(Base::from_ascii_checked(b't'), Some(Base::T));
+    }
+
+    #[test]
+    fn test_is_acgt_ascii() {
+        for b in b"ACGTacgt" {
+            assert!(is_acgt_ascii(*b), "{:?} must be ACGT", *b as char);
+        }
+        for b in b"NNRYKMSWBDHVn.@" {
+            assert!(!is_acgt_ascii(*b), "{:?} must not be ACGT", *b as char);
+        }
+    }
+
+    #[test]
+    fn test_bitseq_arena_push_seq_checked_rejects_ambiguous() {
+        let mut arena = BitSeqArena::new();
+        assert_eq!(arena.push_seq_checked(b"ACGTNNNNACGT"), None);
+        assert_eq!(arena.push_seq_checked(b"AAAR"), None);
+        assert!(arena.is_empty(), "rejected sequences must not mutate arena");
+        assert_eq!(arena.total_bases(), 0);
+
+        let id = arena
+            .push_seq_checked(b"ACGTacgt")
+            .expect("clean ACGT sequence must pack");
+        assert_eq!(id, 0);
+        assert_eq!(arena.extract_ascii(id), b"ACGTACGT");
+    }
+
+    #[test]
+    fn test_rev_comp_preserves_n_sentinel() {
+        // M1B-01 (FB-AUD-003.2): the reverse complement must never turn an
+        // ambiguous base into a concrete allele (previously N -> A).
+        let seq = b"ACGTNNNNACGT";
+        assert_eq!(reverse_complement_ascii(seq), b"ACGTNNNNACGT");
+
+        let mixed = b"AANTCG";
+        assert_eq!(reverse_complement_ascii(mixed), b"CGANTT");
+
+        let mut in_place = mixed.to_vec();
+        reverse_complement_inplace(&mut in_place);
+        assert_eq!(in_place, b"CGANTT");
     }
 
     #[test]
@@ -479,7 +732,9 @@ mod tests {
         let mut rng_state: u64 = 0x123456789ABCDEF;
 
         let mut next_rand = || {
-            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng_state = rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             rng_state
         };
 
@@ -502,6 +757,92 @@ mod tests {
             for pos in 0..len {
                 assert_eq!(arena.get_base_ascii(id, pos), seq[pos]);
             }
+        }
+    }
+
+    #[test]
+    fn test_try_with_capacity_and_matching() {
+        let mut bank = ReadBank::new();
+        bank.merged_reads.push_seq(b"ACGTACGTACGT");
+        bank.pe_forward.push_seq(b"GGGGTTTT");
+        bank.pe_reverse.push_seq(b"CCCCAAAA");
+
+        let reserved = ReadBank::try_with_capacity_matching(&bank)
+            .expect("small ReadBank reservation should succeed");
+        assert!(reserved.merged_reads.data.capacity() >= 1);
+        assert!(reserved.merged_reads.offsets.capacity() >= 1);
+        assert!(reserved.pe_forward.offsets.capacity() >= 1);
+        assert!(reserved.pe_reverse.offsets.capacity() >= 1);
+
+        // Overflow/impossible capacity must return Err instead of panicking
+        let err = BitSeqArena::try_with_capacity(usize::MAX / 8, 0);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn test_overwrite_seq_checked_preserves_neighbors() {
+        let mut arena = BitSeqArena::new();
+        let id0 = arena.push_seq(b"AAAAACCCCC");
+        let id1 = arena.push_seq(b"GGGGTTTTAA");
+        let id2 = arena.push_seq(b"ACACACACAC");
+
+        // All three reads share one u64 word; lowercase acgt is accepted and packs uppercase.
+        arena
+            .overwrite_seq_checked(id1, b"ttttggggcc")
+            .expect("equal-length ACGT must be written back");
+        assert_eq!(arena.extract_ascii(id0), b"AAAAACCCCC");
+        assert_eq!(arena.extract_ascii(id1), b"TTTTGGGGCC");
+        assert_eq!(arena.extract_ascii(id2), b"ACACACACAC");
+    }
+
+    // ------------------------------------------------------------------
+    // M3 code review of 64befe4: the in-place writeback used by Stage 2.5 must
+    // reject non-ACGT input instead of silently aliasing it to `A`.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_overwrite_seq_checked_rejects_non_acgt_without_mutating() {
+        let mut arena = BitSeqArena::new();
+        let _id0 = arena.push_seq(b"AAAAACCCCC");
+        let id1 = arena.push_seq(b"GGGGTTTTAA");
+        let _id2 = arena.push_seq(b"ACACACACAC");
+        let before = arena.clone();
+
+        // `N`, an IUPAC code, a padding dot, NUL and a gap character are all refused ...
+        for (byte, pos) in [(b'N', 4), (b'R', 4), (b'.', 4), (b'\0', 4), (b'-', 0)] {
+            let mut seq = b"TTTTGGGGCC".to_vec();
+            seq[pos] = byte;
+            assert_eq!(
+                arena.overwrite_seq_checked(id1, &seq),
+                Err(OverwriteSeqError::NonAcgtByte { id: id1, pos, byte }),
+                "{:?} must be rejected instead of aliasing to A",
+                byte as char
+            );
+            // ... atomically: neither the target read nor its word-sharing neighbors change,
+            // even though every byte before `pos` was valid.
+            assert_eq!(
+                arena, before,
+                "a rejected writeback must not touch the arena"
+            );
+        }
+    }
+
+    #[test]
+    fn test_overwrite_seq_checked_rejects_length_mismatch_without_mutating() {
+        let mut arena = BitSeqArena::new();
+        let id = arena.push_seq(b"GGGGTTTTAA");
+        let before = arena.clone();
+
+        for got in [b"TTTTGGGG".as_slice(), b"TTTTGGGGCCA"] {
+            assert_eq!(
+                arena.overwrite_seq_checked(id, got),
+                Err(OverwriteSeqError::LengthMismatch {
+                    id,
+                    got: got.len(),
+                    expected: 10
+                })
+            );
+            assert_eq!(arena, before);
         }
     }
 }

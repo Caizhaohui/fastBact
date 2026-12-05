@@ -30,18 +30,15 @@ fn residual_short_node_does_not_steal_output_contig_anchor() {
     let original = long[vote_pos];
     let voted = if original == b'T' { b'A' } else { b'T' };
 
-    let mut guard = 0u64;
-    let short = loop {
-        let candidate = make_deterministic_dna(0x51_05_7000 + guard, 40);
-        if !contains_either_strand(&long, &candidate[..31]) {
-            break candidate;
-        }
-        guard += 1;
-        assert!(
-            guard < 20,
-            "could not find a short k-mer absent from the contig"
-        );
-    };
+    let base_start = c_pos - r_pos;
+    // Construct a residual 40 bp node differing from `long` at position 0 so its 31-mer
+    // is absent from `long` while keeping read divergence (<= 4%) compatible with M1D-01 FB-AUD-006.3.
+    let mut short = long[base_start..base_start + 40].to_vec();
+    short[0] = if short[0] == b'A' { b'C' } else { b'A' };
+    assert!(
+        !contains_either_strand(&long, &short[..31]),
+        "short k-mer must be absent from the contig"
+    );
 
     let mut graph = CdbgGraph::new(31);
     let long_id = graph.arena.push_seq(&long);
@@ -53,11 +50,11 @@ fn residual_short_node_does_not_steal_output_contig_anchor() {
         .nodes
         .push(UnitigNode::new(1, short_id, short.len() as u32, 20.0));
 
-    let mut read = vec![b'A'; 120];
+    let mut read = long[base_start..base_start + 120].to_vec();
     read[..31].copy_from_slice(&short[..31]);
     read[r_pos..r_pos + 31].copy_from_slice(&long[c_pos..c_pos + 31]);
     read[r_pos - 1] = voted;
-    assert_eq!(c_pos - r_pos + (r_pos - 1), vote_pos);
+    assert_eq!(base_start + (r_pos - 1), vote_pos);
 
     let short_before = graph.get_unitig_seq(1);
     polish_contigs(&mut graph, std::iter::repeat(read).take(8), 500);

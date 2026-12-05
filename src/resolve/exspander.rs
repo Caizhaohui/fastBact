@@ -5,9 +5,9 @@
 
 use crate::graph::cdbg::{CdbgGraph, DirUnitigId, GraphEdge, ResolverLifecycleState, UnitigNode};
 use crate::resolve::mapper::{InsertSizeDist, PairLinkMatrix, ReadPairEvidence};
-use hashbrown::HashSet;
+use hashbrown::{HashMap, HashSet};
 use smallvec::SmallVec;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 /// Configuration parameters for exSPAnder repeat resolution.
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +55,21 @@ pub struct JunctionStats {
     pub withheld_no_attributable_anchor: usize,
     /// Breakdown: contaminated branch with no admissible pairs under PAG
     pub withheld_pag_empty: usize,
+    /// FB-AUD-008.6 terminal attribution withholds (D1 `CS-SA01 contig_77`):
+    /// an anchored Case A walk reached a genuine convergence — a post-anchor
+    /// step or the terminal target itself with non-Single external context,
+    /// carrying a reciprocally valid competing incoming edge from outside
+    /// the walk — and could not complete the crossing into its long
+    /// (>= 500 bp) terminal suffix with `min_support` distinct in-window
+    /// pair IDs from the eligible directed anchor to the flank beyond the
+    /// shared tract (the destination-coordinate check rejects mates landing
+    /// wholly inside the shared portion of a compacted
+    /// convergence-terminal). The gate fires even when rival matrix rows are
+    /// absent. The walk is rolled back to its attributable prefix and the
+    /// withheld nodes are protected from cleanup. Counted as its own
+    /// category (not under `withheld_no_unique_anchor`) so existing gate
+    /// counter assertions stay bit-identical.
+    pub withheld_terminal_bridge: usize,
 }
 
 // ==========================================================================
@@ -483,7 +498,9 @@ impl ProvenanceTable {
             if !has_external_in {
                 // Root component: if any node in SCC has length >= 500 bp, it defines its own unique Single lineage.
                 // If all nodes are short without external entry, it has no witness -> Unknown (0).
-                let long_node = scc_nodes[su].iter().find(|&&v| graph.nodes[(v as usize) >> 1].seq_len >= 500);
+                let long_node = scc_nodes[su]
+                    .iter()
+                    .find(|&&v| graph.nodes[(v as usize) >> 1].seq_len >= 500);
                 if let Some(&root_v) = long_node {
                     acc = LineageAcc::One(root_v);
                 } else {
@@ -628,7 +645,8 @@ impl ProvenanceTable {
                         for &v in &scc_nodes[su] {
                             best_fwd[v as usize] = min_d;
                             bci_downstream[v as usize] = true;
-                            entry_shadow_reach[v as usize] = entry_shadow_reach[v as usize].max(reach);
+                            entry_shadow_reach[v as usize] =
+                                entry_shadow_reach[v as usize].max(reach);
                         }
                     }
                     min_d
@@ -767,11 +785,7 @@ fn anchor_reset_eligible(
 /// shadows (!bci_downstream) or has its exit physically isolated from all upstream
 /// confluences (exit_isolated, R-I).
 #[inline]
-fn seed_anchor_eligible(
-    graph: &CdbgGraph,
-    prov: &ProvenanceTable,
-    node: DirUnitigId,
-) -> bool {
+fn seed_anchor_eligible(graph: &CdbgGraph, prov: &ProvenanceTable, node: DirUnitigId) -> bool {
     let m = prov.meta(node.id());
     graph.nodes[node.id() as usize].seq_len >= 500
         && m.external_context_count(node.is_rc()) == 1
@@ -986,12 +1000,12 @@ pub fn score_candidate_path_prov(
         return (0, 0.0);
     }
     let u1_len = graph.nodes[u1.id() as usize].seq_len;
-    let boundary = m
-        .provenance_boundary
-        .map(|b| u1_len.saturating_sub(b));
+    let boundary = m.provenance_boundary.map(|b| u1_len.saturating_sub(b));
     let reach = m.entry_shadow_reach(u1.is_rc());
     match matrix.get_evidence(u1, u2) {
-        Some(evidences) => score_evidence_rows(evidences, dist, path_separation, boundary, u1_len, reach),
+        Some(evidences) => {
+            score_evidence_rows(evidences, dist, path_separation, boundary, u1_len, reach)
+        }
         None => (0, 0.0),
     }
 }
@@ -1565,6 +1579,16 @@ fn shadow_blocks_decision(best: &CandidatePath, shadows: &[CandidatePath], thres
 /// `pooled_suffix_exit` already in exit coordinates as `u1_len - boundary`)
 /// are inadmissible as attributable evidence and are dropped before kernel
 /// weighting.
+///
+/// `flank_shared_len` (FB-AUD-008.6 amendment 2, destination-coordinate
+/// check): the length of the shared-tract portion measured from `node`'s
+/// 5' entry. A row whose mate's 3' end (`dist_u2_entry`) lies at or before
+/// that boundary observes only the shared prefix of the node, not the
+/// distinguishing flank beyond the shared tract, and counts zero: for a
+/// compacted convergence-terminal (the convergence locus and the flank
+/// fused into one node) the whole node is the shared tract, so no row can
+/// confirm the crossing. Zero disables the check (fork-route scoring and
+/// flanks that lie beyond a separate shared tract).
 fn in_window_pair_weights(
     matrix: &PairLinkMatrix,
     dist: &InsertSizeDist,
@@ -1574,6 +1598,7 @@ fn in_window_pair_weights(
     pooled_suffix_exit: Option<u32>,
     anchor_len: u32,
     entry_shadow_reach: u32,
+    flank_shared_len: u32,
 ) -> SmallVec<[(u32, f64); 8]> {
     let mut out: SmallVec<[(u32, f64); 8]> = SmallVec::new();
     let Some(evidences) = matrix.get_evidence(evidence_anchor, node) else {
@@ -1586,6 +1611,9 @@ fn in_window_pair_weights(
             if (ev.dist_u1_exit as u64) <= suffix_exit as u64 {
                 continue;
             }
+        }
+        if flank_shared_len > 0 && (ev.dist_u2_entry as u64) <= flank_shared_len as u64 {
+            continue;
         }
         if entry_shadow_reach > 0 {
             // Coordinate-faithful start p = anchor_len - dist_u1_exit (Sol R2-F1).
@@ -1614,6 +1642,163 @@ fn in_window_pair_weights(
     out
 }
 
+/// FB-AUD-008.6 terminal bridge support (D1 `CS-SA01 contig_77`): counts the
+/// distinct in-window pair IDs keyed from the walk's eligible directed
+/// anchor to the terminal flank at `path_separation` (the overlap-adjusted
+/// distance from the anchor's 3' end to the flank's 5' entry). Applies the
+/// same provenance filters as [`candidate_pair_weights`] — the Astra ruling
+/// (only Single-context anchors may decide, Sol R1-F3), the composite
+/// provenance boundary (MR-2), and entry-shadow reach (Sol R1-F2/R2-F1) —
+/// plus the inclusive insert window over the overlap-adjusted span and the
+/// destination-coordinate check over `shared_tract_len` (amendment 2): the
+/// mate's 3' end must lie strictly beyond the shared-tract portion of the
+/// flank node, so rows landing wholly inside the shared prefix of a
+/// compacted convergence-terminal confirm only the shared tract and count
+/// zero.
+/// Evidence keyed at another incoming locus, at the pooled repeat, or
+/// outside the window counts zero by construction: only rows keyed at this
+/// exact `(anchor, flank)` directed pair are visible to the count.
+fn terminal_bridge_support(
+    matrix: &PairLinkMatrix,
+    graph: &CdbgGraph,
+    prov: &ProvenanceTable,
+    dist: &InsertSizeDist,
+    anchor: DirUnitigId,
+    flank: DirUnitigId,
+    path_separation: i64,
+    shared_tract_len: u32,
+) -> usize {
+    let m = prov.meta(anchor.id());
+    // Astra Ruling: Reject Unknown (0) and Shared (>=2) in deciding-source paths.
+    // Only Single (1) may decide.
+    if m.external_context_count(anchor.is_rc()) != 1 {
+        return 0;
+    }
+    let anchor_len = graph.nodes[anchor.id() as usize].seq_len;
+    let pooled_suffix_exit = m.provenance_boundary.map(|b| anchor_len.saturating_sub(b));
+    let reach = m.entry_shadow_reach(anchor.is_rc());
+    in_window_pair_weights(
+        matrix,
+        dist,
+        anchor,
+        flank,
+        path_separation,
+        pooled_suffix_exit,
+        anchor_len,
+        reach,
+        shared_tract_len,
+    )
+    .len()
+}
+
+/// FB-AUD-008.6 amendment 1: a convergence locus (a post-anchor walk step,
+/// or the terminal target itself, whose external context in the walk
+/// orientation is not Single) is a *genuine* convergence only when it
+/// carries a competing incoming edge from a source outside the walk that is
+/// reciprocally valid: the forward record on the source and the reciprocal
+/// record on the locus both resolve — sequence-verified, support-compared —
+/// to the same overlap and support, exactly the reciprocal contract
+/// `validate_and_splice_path` enforces on every committed join.
+///
+/// This replaces the earlier rival-matrix-row requirement: a rival lineage
+/// is live by its graph edge, not by its evidence rows (weak anchor-only
+/// bridges must still be withheld, Codex AMEND_REQUIRED). A malformed
+/// non-reciprocal edge — e.g. C0-02R cleanup gate g2's competing incoming
+/// edge with inconsistent reciprocal support (10 vs 11) — is not a live
+/// rival lineage and cannot make the convergence genuine; a locus whose
+/// extra contexts collapse into one established lineage (same-lineage
+/// reconvergence, 008.5 primary witness) is never a locus at all because
+/// `external_context_count` stays Single.
+fn has_reciprocally_valid_rival(
+    graph: &CdbgGraph,
+    locus: DirUnitigId,
+    walk_ids: &[u32],
+    target_id: u32,
+) -> bool {
+    let incoming = graph.nodes[locus.id() as usize].edges(locus.twin().is_rc());
+    for e in incoming {
+        let source = e.target.twin();
+        if walk_ids.contains(&source.id()) || source.id() == target_id {
+            continue;
+        }
+        match (
+            resolve_edge_between(graph, source, locus),
+            resolve_edge_between(graph, locus.twin(), source.twin()),
+        ) {
+            (EdgeResolveResult::Valid(fwd), EdgeResolveResult::Valid(rec))
+                if fwd.overlap_k == rec.overlap_k && fwd.support == rec.support =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// One selected join's reciprocal validity under the exact rules
+/// `validate_and_splice_path` enforces at commit (AUTH-008.6-SCOPE /
+/// task-1531): the directed edge `prev_dir -> edge.target` must resolve —
+/// sequence-verified, support-compared — to this very edge, and the
+/// reciprocal record on the target must resolve to the same overlap and
+/// support. A missing, ambiguous, sequence-mismatched, or
+/// support-inconsistent reciprocal makes the join invalid: the malformed
+/// shape an 008.6 rollback must never silently discard.
+fn join_reciprocally_valid(graph: &CdbgGraph, prev_dir: DirUnitigId, edge: &GraphEdge) -> bool {
+    let target_dir = edge.target;
+    match (
+        resolve_edge_between(graph, prev_dir, target_dir),
+        resolve_edge_between(graph, target_dir.twin(), prev_dir.twin()),
+    ) {
+        (EdgeResolveResult::Valid(selected), EdgeResolveResult::Valid(recip))
+            if selected == *edge
+                && recip.overlap_k == edge.overlap_k
+                && recip.support == edge.support => {}
+        _ => return false,
+    }
+    true
+}
+
+/// FB-AUD-008.6 scope amendment (AUTH-008.6-SCOPE / task-1531): reciprocal
+/// rejection takes precedence over the 008.6 attribution rollback.
+///
+/// An 008.6 rollback would discard the selected dead-end join
+/// `dead_end_from -> dead_edge.target` together with every ext step from
+/// `keep` onward (`ext.drain(keep..)`), hiding those selected joins from
+/// commit-time validation. Before that may happen, each hidden join — the
+/// dead-end edge first, then the entry into `ext[keep]`, `ext[keep + 1]`,
+/// ... — is checked with `join_reciprocally_valid`. Returns true when ANY
+/// hidden join is reciprocally invalid, in which case the walk must abort
+/// via an atomic invalid-join rejection instead of rolling back (and
+/// thereby masking the malformed edge behind an attribution withhold).
+fn walk_rollback_hides_invalid_join(
+    graph: &CdbgGraph,
+    ext: &[PathStep],
+    keep: usize,
+    start_dir: DirUnitigId,
+    dead_end_from: DirUnitigId,
+    dead_edge: &GraphEdge,
+) -> bool {
+    if !join_reciprocally_valid(graph, dead_end_from, dead_edge) {
+        return true;
+    }
+    for (i, step) in ext.iter().enumerate().skip(keep) {
+        let prev_dir = if i == 0 { start_dir } else { ext[i - 1].dir };
+        match step.incoming_edge.as_ref() {
+            Some(edge) => {
+                if !join_reciprocally_valid(graph, prev_dir, edge) {
+                    return true;
+                }
+            }
+            // Non-initial steps always carry their selected incoming edge;
+            // a step without one is malformed and must be rejected, not
+            // hidden by a rollback.
+            None => return true,
+        }
+    }
+    false
+}
+
 /// Admissible pair weights over one candidate route: every node the route
 /// enters — each step at its own anchor separation, plus the endpoint —
 /// counted once per pair at its best in-window weight (F6b). A direct pair
@@ -1640,9 +1825,7 @@ fn candidate_pair_weights(
         return SmallVec::new();
     }
     let anc_len = graph.nodes[evidence_anchor.id() as usize].seq_len;
-    let pooled_suffix_exit = m
-        .provenance_boundary
-        .map(|b| anc_len.saturating_sub(b));
+    let pooled_suffix_exit = m.provenance_boundary.map(|b| anc_len.saturating_sub(b));
     let reach = m.entry_shadow_reach(evidence_anchor.is_rc());
     let mut acc: SmallVec<[(u32, f64); 8]> = SmallVec::new();
     let mut absorb = |rows: SmallVec<[(u32, f64); 8]>| {
@@ -1666,6 +1849,7 @@ fn candidate_pair_weights(
         pooled_suffix_exit,
         anc_len,
         reach,
+        0,
     ));
     for (&(node, _), &sep) in candidate.steps.iter().zip(candidate.step_seps.iter()) {
         absorb(in_window_pair_weights(
@@ -1677,6 +1861,7 @@ fn candidate_pair_weights(
             pooled_suffix_exit,
             anc_len,
             reach,
+            0,
         ));
     }
     acc
@@ -1707,11 +1892,16 @@ fn differential_rivals_agree(
     min_support: u32,
     decision_threshold: f64,
 ) -> bool {
-    let best_pairs = candidate_pair_weights(
-        matrix, graph, prov, dist, evidence_anchor, sep_offset, best,
-    );
+    let best_pairs =
+        candidate_pair_weights(matrix, graph, prov, dist, evidence_anchor, sep_offset, best);
     let second_pairs = candidate_pair_weights(
-        matrix, graph, prov, dist, evidence_anchor, sep_offset, second,
+        matrix,
+        graph,
+        prov,
+        dist,
+        evidence_anchor,
+        sep_offset,
+        second,
     );
     let rival_weight = |pairs: &SmallVec<[(u32, f64); 8]>, pid: u32| {
         pairs
@@ -1808,8 +1998,18 @@ fn extend_one_direction(
     stats: &mut JunctionStats,
     cleanup_protected_nodes: &mut HashSet<u32>,
     consumed_nodes: &HashSet<u32>,
+    rollback_rejected_invalid_join: &mut bool,
 ) -> Vec<PathStep> {
     let mut ext: Vec<PathStep> = Vec::new();
+
+    // Undirected id of the walk's seed (the initial `curr_dir`): a 008.6
+    // rival lineage at a convergence locus must originate outside the walk,
+    // and the seed node in either orientation is part of the walk.
+    let start_id = curr_dir.id();
+    // Directed seed of this walk: the predecessor of `ext[0]`, needed by the
+    // 008.6 reciprocal-precedence check (AUTH-008.6-SCOPE) when the rollback
+    // would discard the join that enters `ext[keep]` straight from the seed.
+    let start_dir = curr_dir;
 
     // F23 horizon guard (narrowed Option A): track the walk's most recent long
     // (>= 500 bp) node and the overlap-adjusted distance from its 3' end. When
@@ -2058,14 +2258,26 @@ fn extend_one_direction(
                 // for like.
                 for cand in &mut candidate_paths {
                     let pairs = candidate_pair_weights(
-                        matrix, graph, prov, dist, evidence_anchor, sep_offset, cand,
+                        matrix,
+                        graph,
+                        prov,
+                        dist,
+                        evidence_anchor,
+                        sep_offset,
+                        cand,
                     );
                     cand.support_count = pairs.len() as u32;
                     cand.total_weight = pairs.iter().map(|&(_, w)| w).sum();
                 }
                 for shadow in &mut shadow_paths {
                     let pairs = candidate_pair_weights(
-                        matrix, graph, prov, dist, evidence_anchor, sep_offset, shadow,
+                        matrix,
+                        graph,
+                        prov,
+                        dist,
+                        evidence_anchor,
+                        sep_offset,
+                        shadow,
                     );
                     shadow.support_count = pairs.len() as u32;
                     shadow.total_weight = pairs.iter().map(|&(_, w)| w).sum();
@@ -2099,8 +2311,12 @@ fn extend_one_direction(
                     // only the single-candidate quality bar applies (average
                     // weight >= 0.05, Z <= 2.45, rejects tail outliers).
                     (best.total_weight / best.support_count as f64) >= 0.05
-                } else if prov.meta(evidence_anchor.id()).bci_downstream(evidence_anchor.is_rc())
-                    && divergent_rivals.iter().any(|r| r.support_count >= params.min_support)
+                } else if prov
+                    .meta(evidence_anchor.id())
+                    .bci_downstream(evidence_anchor.is_rc())
+                    && divergent_rivals
+                        .iter()
+                        .any(|r| r.support_count >= params.min_support)
                 {
                     // F24 Invariant F24-I04 & N01: An evidence anchor carrying an upstream
                     // confluence shadow (bci_downstream) cannot decide between divergent rivals
@@ -2235,7 +2451,190 @@ fn extend_one_direction(
                 curr_dir = target;
                 continue;
             } else {
-                // Dead end at target
+                // Dead end at target: enforce the same physical-ID and
+                // >= 500 bp unique-node guards as unbranched continuations
+                // (FB-AUD-008.5). The terminal arm previously appended the
+                // target unconditionally, so a shared long dead-end reached
+                // by both directions of one seed (or by an earlier seed's
+                // walk) duplicated a >= 500 bp physical ID and the whole
+                // candidate was rejected instead of committing its valid
+                // prefix; a self-reciprocal hairpin or a malformed
+                // non-reciprocal revisit likewise pushed a duplicate.
+                if target.id() == curr_dir.id() || ext.iter().any(|s| s.dir.id() == target.id()) {
+                    break;
+                }
+                if target_node.seq_len >= 500 && used_unique.contains(&target.id()) {
+                    break;
+                }
+                // FB-AUD-008.6 terminal attribution (D1 CS-SA01 contig_77),
+                // as amended by the Codex review and the AUTH-008.6-SCOPE
+                // scope amendment (task-1531):
+                // (1) The gate applies identically at EVERY terminal
+                //     length: the former `target_node.seq_len >= 500`
+                //     "long terminal suffix" restriction is removed, so a
+                //     short convergence-terminal (100/169/499 bp, ...) is
+                //     attributed exactly like a >= 500 bp one. 008.5's
+                //     unique-node reuse guard above keeps its own `>= 500`
+                //     cutoff and is untouched by this gate.
+                // (2) Genuine convergence no longer requires rival rows in
+                //     the pair matrix. A convergence locus — a post-anchor
+                //     walk step, or the terminal target itself, whose
+                //     external context in the walk orientation is not
+                //     Single — is genuine when it carries a reciprocally
+                //     valid competing incoming edge from a source outside
+                //     the walk (`has_reciprocally_valid_rival`). A locus
+                //     whose extra contexts collapse into one established
+                //     lineage (same-lineage reconvergence, the 008.5
+                //     primary witness) never becomes a locus at all, and a
+                //     malformed non-reciprocal edge (C0-02R g2: reciprocal
+                //     support 10 vs 11) is not a live rival lineage.
+                // (3) At a genuine convergence the walk must always carry
+                //     >= min_support distinct in-window pair IDs keyed from
+                //     the eligible directed anchor to the terminal flank
+                //     beyond the shared tract — even when rival rows are
+                //     absent and even when the anchor-only support alone is
+                //     below the bar. Rows keyed at another incoming locus
+                //     or at the pooled repeat count zero, and only
+                //     in-window rows on the overlap-adjusted anchor-to-flank
+                //     span count (the same provenance filters as
+                //     `candidate_pair_weights`). The flank's shared-tract
+                //     portion is zero when the flank is a separate node
+                //     beyond the shared tract and the terminal carries no
+                //     rival of its own; when the terminal itself is a
+                //     genuine convergence — compaction fused the
+                //     convergence and the flank into one node, even when an
+                //     earlier intermediate convergence already fixed the
+                //     rollback point (task-119) — the whole node is the
+                //     shared tract, so a mate landing wholly inside it (the
+                //     destination-coordinate check) confirms only the
+                //     shared prefix and counts zero.
+                // If the bridge fails, stop before the first unsupported
+                // join — the entry into the shared tract — roll the walk
+                // back to its attributable prefix, and protect the
+                // withheld nodes from orphan cleanup. Reciprocal rejection
+                // takes precedence over that rollback (task-1531): every
+                // join the rollback would discard is first checked with
+                // the same directed edge selection, sequence, overlap, and
+                // support rules `validate_and_splice_path` enforces at
+                // commit, and a reciprocally invalid join aborts the walk
+                // as an atomic invalid-join rejection instead of hiding
+                // the malformed edge behind the withhold.
+                if let Some(anchor) = unique_anchor {
+                    let mut walk_ids: SmallVec<[u32; 8]> = SmallVec::new();
+                    walk_ids.push(start_id);
+                    for s in &ext {
+                        walk_ids.push(s.dir.id());
+                    }
+                    // First genuine convergence locus: an ext index, or
+                    // `ext.len()` when the locus is the compacted
+                    // target.
+                    let mut convergence: Option<usize> = None;
+                    for (i, s) in ext.iter().enumerate().skip(anchor_steps) {
+                        if prov.meta(s.dir.id()).external_context_count(s.dir.is_rc()) != 1
+                            && has_reciprocally_valid_rival(graph, s.dir, &walk_ids, target.id())
+                        {
+                            convergence = Some(i);
+                            break;
+                        }
+                    }
+                    // Task-119 (Codex gpt-6.2-sol review): the terminal's
+                    // own convergence is evaluated INDEPENDENTLY of the
+                    // rollback locus. An earlier genuine convergence
+                    // that already fixed the rollback point must not
+                    // hide a compacted convergence-terminal: when the
+                    // terminal itself carries a reciprocally valid rival
+                    // incoming edge, compaction fused that convergence
+                    // and the flank into one node.
+                    let terminal_converged = prov
+                        .meta(target.id())
+                        .external_context_count(target.is_rc())
+                        != 1
+                        && has_reciprocally_valid_rival(graph, target, &walk_ids, target.id());
+                    if convergence.is_none() && terminal_converged {
+                        convergence = Some(ext.len());
+                    }
+                    if let Some(locus) = convergence {
+                        // Everything from the convergence node to the
+                        // terminal flank is the shared tract; steps
+                        // before it stay attributable.
+                        let keep = locus;
+                        let flank_sep = anchor_gap - edge_to_target.overlap_k as i64;
+                        // Task-119: the flank's shared-tract portion is
+                        // keyed off the terminal's own convergence, not
+                        // off the rollback locus, so a double convergence
+                        // with rivals at BOTH an intermediate node and
+                        // the terminal still exposes the compacted
+                        // terminal's shared tract to the
+                        // destination-coordinate check — otherwise the
+                        // walk could count min_support pairs whose mates
+                        // land wholly inside that shared tract as
+                        // distinguishing flank support.
+                        let shared_tract_len = if terminal_converged {
+                            target_node.seq_len
+                        } else {
+                            0
+                        };
+                        let bridge = terminal_bridge_support(
+                            matrix,
+                            graph,
+                            prov,
+                            dist,
+                            anchor,
+                            target,
+                            flank_sep,
+                            shared_tract_len,
+                        );
+                        if (bridge as u32) < params.min_support {
+                            // AUTH-008.6-SCOPE (task-1531): check the
+                            // joins the rollback would hide BEFORE any
+                            // attribution decision can discard them.
+                            if walk_rollback_hides_invalid_join(
+                                graph,
+                                &ext,
+                                keep,
+                                start_dir,
+                                curr_dir,
+                                &edge_to_target,
+                            ) {
+                                stats.rejected_invalid_joins += 1;
+                                *rollback_rejected_invalid_join = true;
+                                // Atomic invalid-join rejection: the
+                                // whole walk is discarded so no partial
+                                // prefix stays committable, this
+                                // call's `used_unique` registrations are
+                                // undone, and every candidate node is
+                                // protected from orphan cleanup.
+                                // External neighbors keep their edges
+                                // and stay eligible for later seeds;
+                                // full `validate_and_splice_path`
+                                // still guards every surviving walk at
+                                // commit.
+                                discard_unattributable_walk(
+                                    &mut ext,
+                                    0,
+                                    used_unique,
+                                    &mut inserted_now,
+                                    cleanup_protected_nodes,
+                                );
+                                cleanup_protected_nodes.insert(target.id());
+                                break;
+                            }
+                            stats.withheld_terminal_bridge += 1;
+                            discard_unattributable_walk(
+                                &mut ext,
+                                keep,
+                                used_unique,
+                                &mut inserted_now,
+                                cleanup_protected_nodes,
+                            );
+                            cleanup_protected_nodes.insert(target.id());
+                            break;
+                        }
+                    }
+                }
+                if target_node.seq_len >= 500 && used_unique.insert(target.id()) {
+                    inserted_now.push(target.id());
+                }
                 ext.push(PathStep {
                     dir: target,
                     incoming_edge: Some(edge_to_target),
@@ -2325,14 +2724,27 @@ fn extend_one_direction(
         // in-window pairs. Shadows get the same recomputation so
         // `shadow_blocks_decision` compares like for like.
         for cand in &mut candidate_paths {
-            let pairs =
-                candidate_pair_weights(matrix, graph, prov, dist, evidence_anchor, sep_offset, cand);
+            let pairs = candidate_pair_weights(
+                matrix,
+                graph,
+                prov,
+                dist,
+                evidence_anchor,
+                sep_offset,
+                cand,
+            );
             cand.support_count = pairs.len() as u32;
             cand.total_weight = pairs.iter().map(|&(_, w)| w).sum();
         }
         for shadow in &mut shadow_paths {
             let pairs = candidate_pair_weights(
-                matrix, graph, prov, dist, evidence_anchor, sep_offset, shadow,
+                matrix,
+                graph,
+                prov,
+                dist,
+                evidence_anchor,
+                sep_offset,
+                shadow,
             );
             shadow.support_count = pairs.len() as u32;
             shadow.total_weight = pairs.iter().map(|&(_, w)| w).sum();
@@ -2365,8 +2777,12 @@ fn extend_one_direction(
             // the single-candidate quality bar applies (average weight
             // >= 0.05, Z <= 2.45, rejects tail outliers).
             (best.total_weight / best.support_count as f64) >= 0.05
-        } else if prov.meta(evidence_anchor.id()).bci_downstream(evidence_anchor.is_rc())
-            && divergent_rivals.iter().any(|r| r.support_count >= params.min_support)
+        } else if prov
+            .meta(evidence_anchor.id())
+            .bci_downstream(evidence_anchor.is_rc())
+            && divergent_rivals
+                .iter()
+                .any(|r| r.support_count >= params.min_support)
         {
             // F24 Invariant F24-I04 & N01: An evidence anchor carrying an upstream
             // confluence shadow (bci_downstream) cannot decide between divergent rivals
@@ -2685,7 +3101,16 @@ fn composite_provenance(
     for (idx, step) in full_path.iter().enumerate() {
         let node = &graph.nodes[step.dir.id() as usize];
         let m = prov.meta(step.dir.id());
-        let (fwd_cnt, rev_cnt, bci_fwd, bci_rev, bci_downstream_fwd, bci_downstream_rev, exit_iso_fwd, exit_iso_rev) = if step.dir.is_rc() {
+        let (
+            fwd_cnt,
+            rev_cnt,
+            bci_fwd,
+            bci_rev,
+            bci_downstream_fwd,
+            bci_downstream_rev,
+            exit_iso_fwd,
+            exit_iso_rev,
+        ) = if step.dir.is_rc() {
             (
                 m.external_context_count_rev,
                 m.external_context_count_fwd,
@@ -2720,7 +3145,7 @@ fn composite_provenance(
         if idx + 1 == full_path.len() {
             meta.bci_downstream_rev = bci_downstream_rev;
             meta.exit_isolated_fwd = exit_iso_fwd;
-            meta.entry_shadow_reach_rev = m.entry_shadow_reach(step.dir.is_rc());
+            meta.entry_shadow_reach_rev = m.entry_shadow_reach(step.dir.twin().is_rc());
         }
 
         let step_start_offset = if idx == 0 {
@@ -2770,6 +3195,179 @@ fn composite_provenance(
     meta
 }
 
+/// Computes the exact overlap-aware k-mer-weighted mean coverage for a
+/// validated spliced composite path (`M1D-04` / `FB-AUD-008.2`).
+///
+/// Each constituent step `i` contributes `n_i = seq_len_i - k + 1` k-mers,
+/// minus half of each adjacent shared boundary k-mer count
+/// `s_j = max(0, overlap_j - k + 1)` so k-mers shared across `overlap >= k`
+/// junctions are split symmetrically between adjacent constituents (matching
+/// `recompact_graph`). Falls back to overlap-aware base weighting if all
+/// constituents are shorter than `k`.
+fn composite_kmer_cov(graph: &CdbgGraph, full_path: &[PathStep]) -> f32 {
+    let k = graph.k as i64;
+    let mut weighted_sum = 0.0f64;
+    let mut total_weight = 0.0f64;
+    let mut base_weighted_sum = 0.0f64;
+    let mut total_base_weight = 0.0f64;
+
+    for (idx, step) in full_path.iter().enumerate() {
+        let node = &graph.nodes[step.dir.id() as usize];
+        let cov = node.kmer_cov as f64;
+        let len = node.seq_len as i64;
+        let left_ov = if idx == 0 { 0 } else { step.overlap as i64 };
+        let right_ov = full_path.get(idx + 1).map_or(0, |next| next.overlap as i64);
+
+        let n_k = (len - k + 1).max(0) as f64;
+        let shared_left = (left_ov - k + 1).max(0) as f64;
+        let shared_right = (right_ov - k + 1).max(0) as f64;
+        let kmer_w = (n_k - 0.5 * shared_left - 0.5 * shared_right).max(0.0);
+        weighted_sum += kmer_w * cov;
+        total_weight += kmer_w;
+
+        let base_w = (len as f64 - 0.5 * left_ov as f64 - 0.5 * right_ov as f64).max(0.0);
+        base_weighted_sum += base_w * cov;
+        total_base_weight += base_w;
+    }
+
+    if total_weight > 0.0 {
+        (weighted_sum / total_weight) as f32
+    } else if total_base_weight > 0.0 {
+        (base_weighted_sum / total_base_weight) as f32
+    } else {
+        0.0
+    }
+}
+
+/// Recorded terminal frontier edge captured at composite commit time for
+/// post-pass reciprocal restoration (`M1D-05` / `FB-AUD-008.3`).
+struct PendingTerminalFrontier {
+    /// Oriented composite terminal handle (`comp+` for `last_dir`, `comp-` for `first_dir.twin()`).
+    comp_dir: DirUnitigId,
+    /// Original constituent terminal handle from which `edge` exited.
+    orig_dir: DirUnitigId,
+    /// Snapshot of the original outgoing edge from `orig_dir`.
+    edge: GraphEdge,
+}
+
+/// Restores validated reciprocal terminal frontier edges onto committed
+/// composites after the Stage-5 seed loop and orphan cleanup complete
+/// (`M1D-05` / `FB-AUD-008.3`).
+///
+/// Running strictly post-pass keeps composites edgeless during in-pass
+/// traversal so Stage-5 path selection remains bit-identical under
+/// `F23_ALGORITHM_CONTRACT_BLOCKED`, while ensuring surviving external
+/// terminal neighbors (and terminal-to-terminal composite frontiers) carry
+/// exact reciprocal edges with verified sequence overlaps and zero internal
+/// branch leakage.
+fn restore_composite_terminal_frontiers(
+    graph: &mut CdbgGraph,
+    pending: &[PendingTerminalFrontier],
+    entry_map: &HashMap<DirUnitigId, SmallVec<[DirUnitigId; 2]>>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+
+    let mut restored_arcs: BTreeMap<(DirUnitigId, DirUnitigId, u8), u32> = BTreeMap::new();
+    let mut replaced_dangling: Vec<(DirUnitigId, DirUnitigId, u8, u32)> = Vec::new();
+
+    for item in pending {
+        let comp_id = item.comp_dir.id() as usize;
+        let orig_id = item.orig_dir.id() as usize;
+        let orig_target = item.edge.target;
+        let orig_target_id = orig_target.id() as usize;
+        let ov = item.edge.overlap_k;
+        let sup = item.edge.support;
+
+        if ov == 0
+            || comp_id >= graph.nodes.len()
+            || orig_id >= graph.nodes.len()
+            || orig_target_id >= graph.nodes.len()
+            || graph.nodes[comp_id].is_deleted
+            || !graph.nodes[orig_id].is_deleted
+        {
+            continue;
+        }
+
+        // Only restore arcs whose original graph edge had an exact reciprocal.
+        let orig_recip_ok = graph.nodes[orig_target_id]
+            .find_edge(orig_target.twin().is_rc(), item.orig_dir.twin(), ov)
+            .is_some_and(|r| r.support == sup);
+        if !orig_recip_ok {
+            continue;
+        }
+
+        let mut target_handles: SmallVec<[DirUnitigId; 2]> = SmallVec::new();
+        let target_survived = !graph.nodes[orig_target_id].is_deleted;
+        if target_survived {
+            target_handles.push(orig_target);
+        } else if let Some(mapped_targets) = entry_map.get(&orig_target) {
+            for &mapped in mapped_targets {
+                let mid = mapped.id() as usize;
+                if mid < graph.nodes.len() && !graph.nodes[mid].is_deleted {
+                    target_handles.push(mapped);
+                }
+            }
+        }
+
+        if target_handles.is_empty() {
+            continue;
+        }
+
+        let from_seq = graph.get_stranded_seq(item.comp_dir);
+        let ov_usize = ov as usize;
+        if ov_usize > from_seq.len() {
+            continue;
+        }
+
+        let mut attached_any = false;
+        for target in target_handles {
+            let to_seq = graph.get_stranded_seq(target);
+            if ov_usize > to_seq.len()
+                || from_seq[from_seq.len() - ov_usize..] != to_seq[..ov_usize]
+            {
+                continue;
+            }
+            let fwd_key = (item.comp_dir, target, ov);
+            let rev_key = (target.twin(), item.comp_dir.twin(), ov);
+            let canon_key = fwd_key.min(rev_key);
+            restored_arcs.entry(canon_key).or_insert(sup);
+            attached_any = true;
+        }
+
+        if attached_any && target_survived {
+            replaced_dangling.push((orig_target.twin(), item.orig_dir.twin(), ov, sup));
+        }
+    }
+
+    for (src_dir, old_target, ov, sup) in replaced_dangling {
+        let edges = graph.nodes[src_dir.id() as usize].edges_mut(src_dir.is_rc());
+        edges.retain(|e| !(e.target == old_target && e.overlap_k == ov && e.support == sup));
+    }
+
+    for ((from, to, ov), sup) in restored_arcs {
+        let fwd_edge = GraphEdge::with_support(to, ov, sup);
+        let from_node = &mut graph.nodes[from.id() as usize];
+        if from_node.find_edge(from.is_rc(), to, ov).is_none() {
+            from_node.edges_mut(from.is_rc()).push(fwd_edge);
+        }
+
+        let recip_from = to.twin();
+        let recip_to = from.twin();
+        if (recip_from, recip_to) != (from, to) {
+            let rev_edge = GraphEdge::with_support(recip_to, ov, sup);
+            let recip_node = &mut graph.nodes[recip_from.id() as usize];
+            if recip_node
+                .find_edge(recip_from.is_rc(), recip_to, ov)
+                .is_none()
+            {
+                recip_node.edges_mut(recip_from.is_rc()).push(rev_edge);
+            }
+        }
+    }
+}
+
 /// Resolves repeats in `graph` using paired-end link constraints from `PairLinkMatrix`,
 /// returning comprehensive junction statistics.
 ///
@@ -2809,6 +3407,12 @@ fn execute_repeat_resolution(
     // O(V + E), read-only over the graph, executed once per resolution.
     let mut prov = ProvenanceTable::analyze(graph, dist.max_insert);
 
+    // AUTH-G5: snapshot pre-resolution connectivity. Post-pass cleanup may
+    // only delete short nodes that lost live incident edges *during*
+    // resolution; short nodes that entered resolution edge-less (native
+    // isolates) must survive untouched.
+    let had_edge_before = collect_connected_node_ids(graph);
+
     // 1. Identify long unique seed unitigs (length >= 500 bp, non-deleted, non-circular)
     let mut seeds: Vec<u32> = (0..n)
         .filter(|&id| {
@@ -2846,6 +3450,8 @@ fn execute_repeat_resolution(
     let mut used_in_path: HashSet<u32> = HashSet::new();
     let mut cleanup_protected_nodes: HashSet<u32> = HashSet::new();
     let mut consumed_nodes: HashSet<u32> = HashSet::new();
+    let mut pending_terminal_frontiers: Vec<PendingTerminalFrontier> = Vec::new();
+    let mut composite_entry_map: HashMap<DirUnitigId, SmallVec<[DirUnitigId; 2]>> = HashMap::new();
 
     for seed_id in seeds {
         if used_in_path.contains(&seed_id) || graph.nodes[seed_id as usize].is_deleted {
@@ -2857,6 +3463,20 @@ fn execute_repeat_resolution(
         // Exploration phase: use isolated local copy of used set
         let mut local_used = used_in_path.clone();
         local_used.insert(seed_id);
+
+        // AUTH-008.6-SCOPE (task-1531): invalid-join rejection is seed-level
+        // and symmetric across both walk directions. One direction may stop
+        // at a malformed join while the other direction's prefix is still
+        // structurally valid and would otherwise splice with the seed; the
+        // snapshot lets the seed loop detect that and abandon both prefixes.
+        //
+        // Only a rollback that masks a hidden invalid join through
+        // `walk_rollback_hides_invalid_join` may veto the seed. Candidate-scan
+        // rejections (`InvalidSequenceOverlap` while resolving outgoing
+        // targets) retire just that candidate and must not block a valid
+        // splice along the surviving edge.
+        let mut fwd_rollback_rejected = false;
+        let mut bwd_rollback_rejected = false;
 
         // 1. Extend forward from 3' end
         let fwd_ext = extend_one_direction(
@@ -2870,6 +3490,7 @@ fn execute_repeat_resolution(
             &mut stats,
             &mut cleanup_protected_nodes,
             &consumed_nodes,
+            &mut fwd_rollback_rejected,
         );
 
         // 2. Extend backward from 5' end (forward from seed.twin())
@@ -2884,7 +3505,23 @@ fn execute_repeat_resolution(
             &mut stats,
             &mut cleanup_protected_nodes,
             &consumed_nodes,
+            &mut bwd_rollback_rejected,
         );
+
+        // AUTH-008.6-SCOPE (task-1531): neither direction may splice with the
+        // seed when either walk rolled back over an invalid join. The rejection
+        // may have happened in the direction whose own prefix was discarded,
+        // so committing the other direction's prefix would silently splice the
+        // seed past a join resolution already refused. Protect the seed and
+        // every candidate node from both directions, then abandon the seed
+        // without committing anything; later seeds keep both sides eligible.
+        if fwd_rollback_rejected || bwd_rollback_rejected {
+            cleanup_protected_nodes.insert(seed_id);
+            for step in fwd_ext.iter().chain(bwd_ext.iter()) {
+                cleanup_protected_nodes.insert(step.dir.id());
+            }
+            continue;
+        }
 
         // Construct full path with explicit PathSteps:
         // bwd_ext is reversed and twinned
@@ -3031,12 +3668,46 @@ fn execute_repeat_resolution(
                         }
                     }
 
-                    // Push assembled contig
+                    // Push assembled contig with exact overlap-aware k-mer-weighted coverage
+                    // (`M1D-04` / `FB-AUD-008.2`).
+                    let new_kmer_cov = composite_kmer_cov(graph, &full_path);
                     let new_seq_id = graph.arena.push_seq(&assembled_seq);
                     let new_node_id = graph.nodes.len() as u32;
                     let new_len = assembled_seq.len() as u32;
-                    let node = UnitigNode::new(new_node_id, new_seq_id, new_len, 20.0);
+                    let node = UnitigNode::new(new_node_id, new_seq_id, new_len, new_kmer_cov);
                     graph.nodes.push(node);
+
+                    // Record terminal frontier edges for post-pass reciprocal restoration
+                    // (`M1D-05` / `FB-AUD-008.3`). Composites remain edgeless during the
+                    // active pass so Stage-5 decisions stay bit-identical.
+                    let comp_fwd = DirUnitigId::new(new_node_id, false);
+                    let comp_rev = DirUnitigId::new(new_node_id, true);
+                    let first_dir = full_path[0].dir;
+                    let last_dir = full_path[full_path.len() - 1].dir;
+                    composite_entry_map
+                        .entry(first_dir)
+                        .or_default()
+                        .push(comp_fwd);
+                    composite_entry_map
+                        .entry(last_dir.twin())
+                        .or_default()
+                        .push(comp_rev);
+                    for &edge in graph.nodes[last_dir.id() as usize].edges(last_dir.is_rc()) {
+                        pending_terminal_frontiers.push(PendingTerminalFrontier {
+                            comp_dir: comp_fwd,
+                            orig_dir: last_dir,
+                            edge,
+                        });
+                    }
+                    for &edge in
+                        graph.nodes[first_dir.id() as usize].edges(first_dir.twin().is_rc())
+                    {
+                        pending_terminal_frontiers.push(PendingTerminalFrontier {
+                            comp_dir: comp_rev,
+                            orig_dir: first_dir.twin(),
+                            edge,
+                        });
+                    }
 
                     // PB (MR-1): the composite unitig records where its
                     // sequence shifts from the unique-locus prefix into the
@@ -3063,13 +3734,31 @@ fn execute_repeat_resolution(
         }
     }
 
-    // Post-exSPAnder Cleanup Phase:
+    // Post-exSPAnder Cleanup Phase (AUTH-G5: provenance-aware orphan cleanup):
     // Defined behavioral contracts:
     // Contract 1: Candidate paths rejected during exploration or validation make ZERO modifications to graph topology.
     // Contract 2: Short unitigs (< 500 bp) involved in rejected candidate paths are protected via `cleanup_protected_nodes`
     //             and MUST NOT be deleted by cleanup, preserving graph connectivity for downstream stages.
-    // Contract 3: Unrelated short unitigs (< 500 bp, non-circular, not protected by `cleanup_protected_nodes` and never incorporated
-    //             into any contig) are safely cleaned up to eliminate orphan sequencing artifacts.
+    // Contract 3: Only short unitigs (< 500 bp, non-circular, not protected, still active) that held at least one live
+    //             incident edge before resolution (`had_edge_before`) and lost all of them during resolution are deleted
+    //             as newly orphaned sequencing residuals; short unitigs that entered resolution edge-less (native
+    //             isolates) survive untouched.
+    cleanup_orphaned_short_nodes(graph, &had_edge_before, &cleanup_protected_nodes);
+
+    // Post-pass composite terminal frontier restoration (`M1D-05` / `FB-AUD-008.3`):
+    // executed strictly after both the seed loop and orphan cleanup so in-pass
+    // Stage-5 path selection and node survival are untouched.
+    restore_composite_terminal_frontiers(graph, &pending_terminal_frontiers, &composite_entry_map);
+
+    stats
+}
+
+/// Collects the ids of all nodes that currently hold at least one live edge.
+///
+/// AUTH-G5 provenance helper: a node is "connected" when it is active and has
+/// an edge (on either strand) whose target also exists and is active. Both
+/// endpoints of every live edge are recorded.
+pub fn collect_connected_node_ids(graph: &CdbgGraph) -> HashSet<u32> {
     let mut connected = HashSet::new();
     for node in graph.nodes.iter().filter(|node| !node.is_deleted) {
         for edge in node.edges_fwd.iter().chain(&node.edges_rev) {
@@ -3083,17 +3772,37 @@ fn execute_repeat_resolution(
             }
         }
     }
+    connected
+}
+
+/// Deletes short unitigs newly orphaned by repeat resolution (AUTH-G5).
+///
+/// A node is deleted iff it is still active, held at least one live incident
+/// edge before resolution (`had_edge_before`), holds no live incident edge
+/// now, is not protected by `cleanup_protected_nodes`, is not circular, and
+/// is shorter than 500 bp. Short nodes that entered resolution edge-less are
+/// native isolates rather than resolution residuals and are preserved.
+/// Returns the number of nodes newly marked deleted.
+pub fn cleanup_orphaned_short_nodes(
+    graph: &mut CdbgGraph,
+    had_edge_before: &HashSet<u32>,
+    cleanup_protected_nodes: &HashSet<u32>,
+) -> usize {
+    let connected = collect_connected_node_ids(graph);
+    let mut deleted = 0usize;
     for node in graph.nodes.iter_mut() {
-        if !node.is_circular
-            && node.seq_len < 500
-            && !cleanup_protected_nodes.contains(&node.id)
+        if !node.is_deleted
+            && had_edge_before.contains(&node.id)
             && !connected.contains(&node.id)
+            && !cleanup_protected_nodes.contains(&node.id)
+            && !node.is_circular
+            && node.seq_len < 500
         {
             node.is_deleted = true;
+            deleted += 1;
         }
     }
-
-    stats
+    deleted
 }
 
 /// Resolves repeats in `graph` using paired-end link constraints from `PairLinkMatrix`.
@@ -3112,12 +3821,13 @@ pub fn resolve_repeats_exspander(
         stats.rejected_invalid_joins
     );
     tracing::info!(
-        "[exSPAnder] F23 Horizon/PAG stats: withheld no unique anchor = {} (si2_seed = {}, horizon = {}, no_attr_anchor = {}, pag_empty = {})",
+        "[exSPAnder] F23 Horizon/PAG stats: withheld no unique anchor = {} (si2_seed = {}, horizon = {}, no_attr_anchor = {}, pag_empty = {}, terminal_bridge_008_6 = {})",
         stats.withheld_no_unique_anchor,
         stats.withheld_si2_seed,
         stats.withheld_horizon,
         stats.withheld_no_attributable_anchor,
-        stats.withheld_pag_empty
+        stats.withheld_pag_empty,
+        stats.withheld_terminal_bridge
     );
     Ok(())
 }
@@ -3416,5 +4126,628 @@ mod tests {
             prov.anchor_clean(DirUnitigId::new(a, false)),
             "cyclic source SCC must be anchor-clean"
         );
+    }
+
+    fn dna_seq(seed: u64, len: usize) -> Vec<u8> {
+        let alphabet = [b'A', b'C', b'G', b'T'];
+        (0..len)
+            .map(|i| alphabet[(splitmix64(seed.wrapping_add(i as u64)) % 4) as usize])
+            .collect()
+    }
+
+    fn push_seq_node(graph: &mut CdbgGraph, seq: &[u8], kmer_cov: f32) -> u32 {
+        let id = graph.nodes.len() as u32;
+        let seq_id = graph.arena.push_seq(seq);
+        graph
+            .nodes
+            .push(UnitigNode::new(id, seq_id, seq.len() as u32, kmer_cov));
+        id
+    }
+
+    fn link_with_support(
+        graph: &mut CdbgGraph,
+        from: DirUnitigId,
+        to: DirUnitigId,
+        ov: u8,
+        support: u32,
+    ) {
+        graph.nodes[from.id() as usize]
+            .add_edge(from.is_rc(), GraphEdge::with_support(to, ov, support));
+        graph.nodes[to.id() as usize].add_edge(
+            to.twin().is_rc(),
+            GraphEdge::with_support(from.twin(), ov, support),
+        );
+    }
+
+    /// M1D-04 (`FB-AUD-008.2`): composite `kmer_cov` must equal the exact
+    /// overlap-aware k-mer-weighted mean of its constituents (never hardcoded
+    /// 20.0), reflected in FASTA headers, GFA `KC:i:`/`dp:f:`, and `--min-cov`
+    /// curation filtering across both `k - 1` and `k` overlaps.
+    #[test]
+    fn m1d_04_composite_kmer_cov_exact_overlap_aware_mean() {
+        let k = 31usize;
+
+        for (ov, expected_cov, expected_kc) in [
+            // A: 650 bp (620 k-mers) @ 10x, B: 250 bp (220 k-mers) @ 40x, ov = 30 (s = 0)
+            // Exact mean = (620 * 10 + 220 * 40) / 840 = 15000 / 840 = 17.85714286
+            (30usize, (620.0 * 10.0 + 220.0 * 40.0) / 840.0f64, 15_000i64),
+            // A: 650 bp (620 k-mers) @ 10x, B: 250 bp (220 k-mers) @ 40x, ov = 31 (s = 1)
+            // Exact mean = (619.5 * 10 + 219.5 * 40) / 839 = 14975 / 839 = 17.84862932
+            (31usize, (619.5 * 10.0 + 219.5 * 40.0) / 839.0f64, 14_975i64),
+        ] {
+            let mut graph = CdbgGraph::new(k);
+            let seq_a = dna_seq(0x0082_0001 + ov as u64, 650);
+            let mut seq_b = seq_a[seq_a.len() - ov..].to_vec();
+            seq_b.extend_from_slice(&dna_seq(0x0082_0100 + ov as u64, 250 - ov));
+            assert_eq!(seq_b.len(), 250);
+
+            let a_id = push_seq_node(&mut graph, &seq_a, 10.0);
+            let b_id = push_seq_node(&mut graph, &seq_b, 40.0);
+            link_with_support(
+                &mut graph,
+                DirUnitigId::new(a_id, false),
+                DirUnitigId::new(b_id, false),
+                ov as u8,
+                15,
+            );
+
+            let matrix = PairLinkMatrix::new();
+            let dist = InsertSizeDist::default();
+            resolve_repeats_exspander(&mut graph, &matrix, &dist, ExspanderParams::default())
+                .expect("repeat resolution failed");
+
+            let live: Vec<&UnitigNode> = graph.nodes.iter().filter(|n| !n.is_deleted).collect();
+            assert_eq!(live.len(), 1, "expected one spliced composite for ov={ov}");
+            let comp = live[0];
+            assert_eq!(comp.seq_len as usize, 650 + 250 - ov);
+            assert!(
+                (comp.kmer_cov as f64 - expected_cov).abs() < 1e-4,
+                "ov={ov}: expected exact k-mer-weighted mean {expected_cov}, got {}",
+                comp.kmer_cov
+            );
+            assert!(
+                (comp.kmer_cov - 20.0).abs() > 1.0,
+                "ov={ov}: composite must not emit synthetic 20.0 sentinel"
+            );
+
+            // Verify --min-cov filtering distinguishes true depth (~17.85x) from 20.0x.
+            let kept = crate::polish::output::curate_contigs(&graph, 100, 17.0);
+            assert_eq!(kept.len(), 1, "ov={ov}: composite must pass min_cov=17.0");
+            assert!((kept[0].cov as f64 - expected_cov).abs() < 1e-4);
+
+            let dropped = crate::polish::output::curate_contigs(&graph, 100, 18.0);
+            assert!(
+                dropped.is_empty(),
+                "ov={ov}: composite (~17.85x) must be filtered out at min_cov=18.0"
+            );
+
+            // Verify FASTA header and GFA KC:i: / dp:f: tags reflect true composite coverage.
+            let outdir = std::env::temp_dir().join(format!(
+                "fastbact_m1d_04_cov_{}_{}",
+                std::process::id(),
+                ov
+            ));
+            let _ = std::fs::remove_dir_all(&outdir);
+            crate::polish::output::write_outputs(&graph, &kept, &outdir)
+                .expect("write_outputs must succeed for composite");
+            let fa = std::fs::read_to_string(outdir.join("contigs.fa")).expect("read contigs.fa");
+            let header = fa.lines().next().expect("FASTA header");
+            assert!(
+                header.contains(&format!("cov={:.1}", comp.kmer_cov)),
+                "FASTA header '{header}' missing true cov={:.1}",
+                comp.kmer_cov
+            );
+            let gfa = std::fs::read_to_string(outdir.join("assembly_graph.gfa"))
+                .expect("read assembly_graph.gfa");
+            let seg = gfa
+                .lines()
+                .find(|l| l.starts_with("S\t"))
+                .expect("GFA S line");
+            assert!(
+                seg.contains(&format!("KC:i:{expected_kc}")),
+                "GFA segment '{seg}' missing exact KC:i:{expected_kc}"
+            );
+            assert!(
+                seg.contains(&format!("dp:f:{}", comp.kmer_cov)),
+                "GFA segment '{seg}' missing exact dp:f:{}",
+                comp.kmer_cov
+            );
+            let _ = std::fs::remove_dir_all(&outdir);
+        }
+    }
+
+    /// M1D-05 (`FB-AUD-008.3`): post-pass restoration must attach valid
+    /// reciprocal terminal frontier edges (exact strand, overlap, support) to
+    /// surviving external neighbors at both composite terminals, emit valid GFA
+    /// `L` links, and never turn internal branches into false terminal links.
+    #[test]
+    fn m1d_05_post_pass_restores_reciprocal_terminal_frontiers_without_internal_leakage() {
+        let k = 31usize;
+        let mut graph = CdbgGraph::new(k);
+
+        // Upstream bubble root P -> {L1+, L2-} -> U0+ gives U0 single context
+        // (origin = P) while blocking backward extension from U0- at the fork.
+        let p_seq = dna_seq(0x0083_0001, 550);
+        let p_suf30 = p_seq[p_seq.len() - 30..].to_vec();
+
+        let u0_seq = dna_seq(0x0083_0002, 700);
+        let u0_pre30 = u0_seq[..30].to_vec();
+        let u0_pre31 = u0_seq[..31].to_vec();
+        let u0_suf30 = u0_seq[u0_seq.len() - 30..].to_vec();
+
+        let mut l1_seq = p_suf30.clone();
+        l1_seq.extend_from_slice(&dna_seq(0x0083_0003, 140));
+        l1_seq.extend_from_slice(&u0_pre30);
+        assert_eq!(l1_seq.len(), 200);
+
+        // L2 is entered on its reverse strand (L2-): P+ -> L2- (ov=30), L2- -> U0+ (ov=31).
+        let mut l2_rc_seq = p_suf30.clone();
+        l2_rc_seq.extend_from_slice(&dna_seq(0x0083_0004, 139));
+        l2_rc_seq.extend_from_slice(&u0_pre31);
+        assert_eq!(l2_rc_seq.len(), 200);
+        let l2_seq = reverse_complement_ascii(&l2_rc_seq);
+
+        // Middle node M (120 bp) connects U0+ -> M+ -> U1+, with internal branches:
+        //   M+ -> B_out+ (outgoing from middle node)
+        //   B_in+ -> U1+ (incoming into 5' internal side of U1+)
+        let mut m_seq = u0_suf30.clone();
+        m_seq.extend_from_slice(&dna_seq(0x0083_0005, 90));
+        assert_eq!(m_seq.len(), 120);
+        let m_suf30 = m_seq[m_seq.len() - 30..].to_vec();
+
+        let mut u1_seq = m_suf30.clone();
+        u1_seq.extend_from_slice(&dna_seq(0x0083_0006, 570));
+        assert_eq!(u1_seq.len(), 600);
+        let u1_suf30 = u1_seq[u1_seq.len() - 30..].to_vec();
+        let u1_suf31 = u1_seq[u1_seq.len() - 31..].to_vec();
+
+        let mut b_out_seq = m_suf30.clone();
+        b_out_seq.extend_from_slice(&dna_seq(0x0083_0007, 490));
+        assert_eq!(b_out_seq.len(), 520);
+
+        let mut b_in_seq = dna_seq(0x0083_0008, 490);
+        b_in_seq.extend_from_slice(&m_suf30);
+        assert_eq!(b_in_seq.len(), 520);
+
+        // 3' terminal external neighbors of U1+: U1+ -> R1+ (ov=30) and U1+ -> R2- (ov=31).
+        let mut r1_seq = u1_suf30.clone();
+        r1_seq.extend_from_slice(&dna_seq(0x0083_0009, 520));
+        assert_eq!(r1_seq.len(), 550);
+
+        let mut r2_rc_seq = u1_suf31.clone();
+        r2_rc_seq.extend_from_slice(&dna_seq(0x0083_000A, 519));
+        assert_eq!(r2_rc_seq.len(), 550);
+        let r2_seq = reverse_complement_ascii(&r2_rc_seq);
+
+        let p_id = push_seq_node(&mut graph, &p_seq, 30.0);
+        let l1_id = push_seq_node(&mut graph, &l1_seq, 30.0);
+        let l2_id = push_seq_node(&mut graph, &l2_seq, 30.0);
+        let u0_id = push_seq_node(&mut graph, &u0_seq, 30.0);
+        let m_id = push_seq_node(&mut graph, &m_seq, 30.0);
+        let u1_id = push_seq_node(&mut graph, &u1_seq, 30.0);
+        let b_out_id = push_seq_node(&mut graph, &b_out_seq, 30.0);
+        let b_in_id = push_seq_node(&mut graph, &b_in_seq, 30.0);
+        let r1_id = push_seq_node(&mut graph, &r1_seq, 30.0);
+        let r2_id = push_seq_node(&mut graph, &r2_seq, 30.0);
+
+        let p_fwd = DirUnitigId::new(p_id, false);
+        let l1_fwd = DirUnitigId::new(l1_id, false);
+        let l2_rev = DirUnitigId::new(l2_id, true);
+        let u0_fwd = DirUnitigId::new(u0_id, false);
+        let m_fwd = DirUnitigId::new(m_id, false);
+        let u1_fwd = DirUnitigId::new(u1_id, false);
+        let b_out_fwd = DirUnitigId::new(b_out_id, false);
+        let b_in_fwd = DirUnitigId::new(b_in_id, false);
+        let r1_fwd = DirUnitigId::new(r1_id, false);
+        let r2_rev = DirUnitigId::new(r2_id, true);
+
+        link_with_support(&mut graph, p_fwd, l1_fwd, 30, 12);
+        link_with_support(&mut graph, p_fwd, l2_rev, 30, 14);
+        link_with_support(&mut graph, l1_fwd, u0_fwd, 30, 17);
+        link_with_support(&mut graph, l2_rev, u0_fwd, 31, 23);
+        link_with_support(&mut graph, u0_fwd, m_fwd, 30, 19);
+        link_with_support(&mut graph, m_fwd, u1_fwd, 30, 15);
+        link_with_support(&mut graph, m_fwd, b_out_fwd, 30, 13);
+        link_with_support(&mut graph, b_in_fwd, u1_fwd, 30, 11);
+        link_with_support(&mut graph, u1_fwd, r1_fwd, 30, 29);
+        link_with_support(&mut graph, u1_fwd, r2_rev, 31, 37);
+
+        // Paired-end support from U0+ to U1+ across M (sep = 120 - 30 - 30 = 60 bp)
+        // resolves M+ -> U1+ over M+ -> B_out+.
+        let mut matrix = PairLinkMatrix::new();
+        for pair_id in 0..10u32 {
+            matrix.add_evidence(
+                u0_fwd,
+                u1_fwd,
+                ReadPairEvidence {
+                    pair_id,
+                    dist_u1_exit: 220,
+                    dist_u2_entry: 220,
+                    r1_len: 100,
+                    r2_len: 100,
+                },
+            );
+        }
+
+        let dist = InsertSizeDist::default();
+        resolve_repeats_exspander(&mut graph, &matrix, &dist, ExspanderParams::default())
+            .expect("repeat resolution failed");
+
+        // U0, M, U1 must be consumed into a single 1360 bp composite.
+        assert!(graph.nodes[u0_id as usize].is_deleted);
+        assert!(graph.nodes[m_id as usize].is_deleted);
+        assert!(graph.nodes[u1_id as usize].is_deleted);
+
+        let expected_comp_len = (700 + 120 - 30 + 600 - 30) as u32;
+        let comp = graph
+            .nodes
+            .iter()
+            .find(|n| !n.is_deleted && n.seq_len == expected_comp_len)
+            .expect("expected 1360 bp composite [U0+, M+, U1+]");
+        let comp_fwd = DirUnitigId::new(comp.id, false);
+        let comp_rev = DirUnitigId::new(comp.id, true);
+
+        // 3' terminal frontier of C+: R1+ (ov=30, sup=29) and R2- (ov=31, sup=37).
+        assert_eq!(
+            comp.edges_fwd.len(),
+            2,
+            "C+ must have exactly 2 3' frontier edges"
+        );
+        assert_eq!(
+            comp.find_edge(false, r1_fwd, 30),
+            Some(&GraphEdge::with_support(r1_fwd, 30, 29))
+        );
+        assert_eq!(
+            comp.find_edge(false, r2_rev, 31),
+            Some(&GraphEdge::with_support(r2_rev, 31, 37))
+        );
+        // Exact reciprocals on surviving 3' neighbors, with replaced dangling edges removed.
+        assert_eq!(
+            graph.nodes[r1_id as usize].find_edge(true, comp_rev, 30),
+            Some(&GraphEdge::with_support(comp_rev, 30, 29))
+        );
+        assert!(
+            graph.nodes[r1_id as usize]
+                .find_edge(true, u1_fwd.twin(), 30)
+                .is_none(),
+            "dangling edge R1- -> U1- must be replaced"
+        );
+        assert_eq!(
+            graph.nodes[r2_id as usize].find_edge(false, comp_rev, 31),
+            Some(&GraphEdge::with_support(comp_rev, 31, 37))
+        );
+        assert!(
+            graph.nodes[r2_id as usize]
+                .find_edge(false, u1_fwd.twin(), 31)
+                .is_none(),
+            "dangling edge R2+ -> U1- must be replaced"
+        );
+
+        // 5' terminal frontier of C+ (outgoing from C-): L1- (ov=30, sup=17) and L2+ (ov=31, sup=23).
+        assert_eq!(
+            comp.edges_rev.len(),
+            2,
+            "C- must have exactly 2 5' frontier edges"
+        );
+        assert_eq!(
+            comp.find_edge(true, l1_fwd.twin(), 30),
+            Some(&GraphEdge::with_support(l1_fwd.twin(), 30, 17))
+        );
+        assert_eq!(
+            comp.find_edge(true, l2_rev.twin(), 31),
+            Some(&GraphEdge::with_support(l2_rev.twin(), 31, 23))
+        );
+        // Exact reciprocals on surviving 5' neighbors, with replaced dangling edges removed.
+        assert_eq!(
+            graph.nodes[l1_id as usize].find_edge(false, comp_fwd, 30),
+            Some(&GraphEdge::with_support(comp_fwd, 30, 17))
+        );
+        assert!(
+            graph.nodes[l1_id as usize]
+                .find_edge(false, u0_fwd, 30)
+                .is_none(),
+            "dangling edge L1+ -> U0+ must be replaced"
+        );
+        assert_eq!(
+            graph.nodes[l2_id as usize].find_edge(true, comp_fwd, 31),
+            Some(&GraphEdge::with_support(comp_fwd, 31, 23))
+        );
+        assert!(
+            graph.nodes[l2_id as usize]
+                .find_edge(true, u0_fwd, 31)
+                .is_none(),
+            "dangling edge L2- -> U0+ must be replaced"
+        );
+
+        // Internal branches (B_out from M+, B_in into U1+) must survive and must NOT
+        // attach to either composite terminal.
+        assert!(!graph.nodes[b_out_id as usize].is_deleted);
+        assert!(!graph.nodes[b_in_id as usize].is_deleted);
+        for e in comp.edges_fwd.iter().chain(comp.edges_rev.iter()) {
+            assert_ne!(
+                e.target.id(),
+                b_out_id,
+                "internal branch B_out must not become a composite terminal link"
+            );
+            assert_ne!(
+                e.target.id(),
+                b_in_id,
+                "internal branch B_in must not become a composite terminal link"
+            );
+        }
+        for &internal_id in &[b_out_id, b_in_id] {
+            let node = &graph.nodes[internal_id as usize];
+            for e in node.edges_fwd.iter().chain(node.edges_rev.iter()) {
+                assert_ne!(
+                    e.target.id(),
+                    comp.id,
+                    "internal branch node {internal_id} must not point to composite"
+                );
+            }
+        }
+
+        // Verify GFA export validates all reciprocal links and emits exact terminal L records.
+        let contigs = crate::polish::output::curate_contigs(&graph, 100, 1.0);
+        let outdir =
+            std::env::temp_dir().join(format!("fastbact_m1d_05_frontier_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outdir);
+        crate::polish::output::write_outputs(&graph, &contigs, &outdir)
+            .expect("GFA export must validate restored reciprocal terminal frontiers");
+        let gfa = std::fs::read_to_string(outdir.join("assembly_graph.gfa"))
+            .expect("read assembly_graph.gfa");
+        let name_of = |nid: u32| -> String {
+            contigs
+                .iter()
+                .find(|c| c.node_id == nid)
+                .unwrap_or_else(|| panic!("missing curated contig for node {nid}"))
+                .name
+                .clone()
+        };
+        let comp_name = name_of(comp.id);
+        let b_out_name = name_of(b_out_id);
+        let b_in_name = name_of(b_in_id);
+        let comp_links: Vec<&str> = gfa
+            .lines()
+            .filter(|l| l.starts_with("L\t"))
+            .filter(|l| {
+                let cols: Vec<&str> = l.split('\t').collect();
+                cols[1] == comp_name || cols[3] == comp_name
+            })
+            .collect();
+        assert_eq!(
+            comp_links.len(),
+            4,
+            "composite must have exactly 4 canonical GFA L links (2 per terminal), got {comp_links:?}"
+        );
+        for link_line in &comp_links {
+            assert!(
+                !link_line.contains(&b_out_name) && !link_line.contains(&b_in_name),
+                "internal branch leaked into composite GFA link: {link_line}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&outdir);
+    }
+
+    /// M1D-06 (`FB-AUD-008.4`): `composite_provenance` must populate
+    /// `entry_shadow_reach_rev` from `last_step.dir.twin().is_rc()` (the 5'
+    /// entry of the reverse-complement composite) across both terminal
+    /// orientations, enforcing the exact reverse shadow evidence cutoff
+    /// `p > entry_shadow_reach_rev + max_insert` including the boundary row.
+    #[test]
+    fn m1d_06_composite_provenance_reverse_shadow_reach_both_orientations() {
+        let dist = InsertSizeDist::default(); // median=500, mad=50, min=250, max=700 (H=700)
+        let kernel = |span: i64| -> f64 {
+            let z = (span as f64 - dist.median).abs() / (1.4826 * dist.mad);
+            (-0.5 * z * z).exp()
+        };
+
+        // Case 1: terminal constituent walked forward (last_step.dir = T+).
+        // Reverse entry of composite C- is T-, so entry_shadow_reach_rev must
+        // read T.entry_shadow_reach_rev (= 400), NOT T.entry_shadow_reach_fwd (= 100).
+        {
+            let mut graph = CdbgGraph::new(31);
+            let a_id = push_plain_node(&mut graph, 765);
+            let t_id = push_plain_node(&mut graph, 765);
+            let comp_id = push_plain_node(&mut graph, 1500);
+            let dst_id = push_plain_node(&mut graph, 400);
+
+            let mut prov = ProvenanceTable::default();
+            prov.push_composite(NodeProvenanceMeta {
+                external_context_count_fwd: 1,
+                external_context_count_rev: 1,
+                entry_shadow_reach_fwd: 50,
+                entry_shadow_reach_rev: 25,
+                ..NodeProvenanceMeta::default()
+            });
+            prov.push_composite(NodeProvenanceMeta {
+                external_context_count_fwd: 1,
+                external_context_count_rev: 1,
+                entry_shadow_reach_fwd: 100,
+                entry_shadow_reach_rev: 400,
+                ..NodeProvenanceMeta::default()
+            });
+
+            let full_path = vec![
+                PathStep {
+                    dir: DirUnitigId::new(a_id, false),
+                    incoming_edge: None,
+                    overlap: 0,
+                    support: 0,
+                },
+                PathStep {
+                    dir: DirUnitigId::new(t_id, false),
+                    incoming_edge: None,
+                    overlap: 30,
+                    support: 10,
+                },
+            ];
+            let comp_meta = composite_provenance(&graph, &prov, &full_path);
+            assert_eq!(comp_meta.entry_shadow_reach_fwd, 50);
+            assert_eq!(
+                comp_meta.entry_shadow_reach_rev, 400,
+                "forward terminal T+ must supply T-'s shadow reach (400) for composite C-"
+            );
+
+            prov.push_composite(comp_meta);
+            prov.push_composite(NodeProvenanceMeta {
+                external_context_count_fwd: 1,
+                external_context_count_rev: 1,
+                ..NodeProvenanceMeta::default()
+            });
+
+            // Cutoff for C- (len=1500, b=400, H=700): p = 1500 - dist_u1_exit > 1100.
+            let c_rev = DirUnitigId::new(comp_id, true);
+            let dst = DirUnitigId::new(dst_id, false);
+            let mut matrix = PairLinkMatrix::new();
+            // p = 950 (dist_u1_exit = 550): inside true shadow (<= 1100), outside buggy cutoff (800).
+            matrix.add_evidence(
+                c_rev,
+                dst,
+                ReadPairEvidence {
+                    pair_id: 0,
+                    dist_u1_exit: 550,
+                    dist_u2_entry: 100,
+                    r1_len: 100,
+                    r2_len: 100,
+                },
+            );
+            // Exact boundary row: p = 1100 (dist_u1_exit = 400) -> p <= b + H -> MUST be excluded.
+            matrix.add_evidence(
+                c_rev,
+                dst,
+                ReadPairEvidence {
+                    pair_id: 1,
+                    dist_u1_exit: 400,
+                    dist_u2_entry: 100,
+                    r1_len: 100,
+                    r2_len: 100,
+                },
+            );
+            // Just past boundary: p = 1101 (dist_u1_exit = 399) -> p > b + H -> MUST be admitted.
+            matrix.add_evidence(
+                c_rev,
+                dst,
+                ReadPairEvidence {
+                    pair_id: 2,
+                    dist_u1_exit: 399,
+                    dist_u2_entry: 100,
+                    r1_len: 100,
+                    r2_len: 100,
+                },
+            );
+
+            let (count, weight) =
+                score_candidate_path_prov(&matrix, &graph, &prov, &dist, c_rev, dst, 50);
+            assert_eq!(count, 1, "only p=1101 strictly beyond b+H=1100 may count");
+            assert!(
+                (weight - kernel(399 + 50 + 100)).abs() < 1e-12,
+                "expected exact kernel weight for span 549, got {weight}"
+            );
+        }
+
+        // Case 2: terminal constituent walked reverse-complement (last_step.dir = T-).
+        // Reverse entry of composite C- is T+, so entry_shadow_reach_rev must
+        // read T.entry_shadow_reach_fwd (= 100), NOT T.entry_shadow_reach_rev (= 400).
+        {
+            let mut graph = CdbgGraph::new(31);
+            let a_id = push_plain_node(&mut graph, 665);
+            let t_id = push_plain_node(&mut graph, 665);
+            let comp_id = push_plain_node(&mut graph, 1300);
+            let dst_id = push_plain_node(&mut graph, 400);
+
+            let mut prov = ProvenanceTable::default();
+            prov.push_composite(NodeProvenanceMeta {
+                external_context_count_fwd: 1,
+                external_context_count_rev: 1,
+                entry_shadow_reach_fwd: 50,
+                entry_shadow_reach_rev: 25,
+                ..NodeProvenanceMeta::default()
+            });
+            prov.push_composite(NodeProvenanceMeta {
+                external_context_count_fwd: 1,
+                external_context_count_rev: 1,
+                entry_shadow_reach_fwd: 100,
+                entry_shadow_reach_rev: 400,
+                ..NodeProvenanceMeta::default()
+            });
+
+            let full_path = vec![
+                PathStep {
+                    dir: DirUnitigId::new(a_id, false),
+                    incoming_edge: None,
+                    overlap: 0,
+                    support: 0,
+                },
+                PathStep {
+                    dir: DirUnitigId::new(t_id, true),
+                    incoming_edge: None,
+                    overlap: 30,
+                    support: 10,
+                },
+            ];
+            let comp_meta = composite_provenance(&graph, &prov, &full_path);
+            assert_eq!(comp_meta.entry_shadow_reach_fwd, 50);
+            assert_eq!(
+                comp_meta.entry_shadow_reach_rev, 100,
+                "RC terminal T- must supply T+'s shadow reach (100) for composite C-"
+            );
+
+            prov.push_composite(comp_meta);
+            prov.push_composite(NodeProvenanceMeta {
+                external_context_count_fwd: 1,
+                external_context_count_rev: 1,
+                ..NodeProvenanceMeta::default()
+            });
+
+            // Cutoff for C- (len=1300, b=100, H=700): p = 1300 - dist_u1_exit > 800.
+            let c_rev = DirUnitigId::new(comp_id, true);
+            let dst = DirUnitigId::new(dst_id, false);
+            let mut matrix = PairLinkMatrix::new();
+            // Exact boundary row: p = 800 (dist_u1_exit = 500) -> p <= b + H -> MUST be excluded.
+            matrix.add_evidence(
+                c_rev,
+                dst,
+                ReadPairEvidence {
+                    pair_id: 0,
+                    dist_u1_exit: 500,
+                    dist_u2_entry: 0,
+                    r1_len: 100,
+                    r2_len: 100,
+                },
+            );
+            // Just past boundary: p = 801 (dist_u1_exit = 499) -> MUST be admitted
+            // (old buggy b=400 cutoff 1100 would wrongly exclude this row).
+            matrix.add_evidence(
+                c_rev,
+                dst,
+                ReadPairEvidence {
+                    pair_id: 1,
+                    dist_u1_exit: 499,
+                    dist_u2_entry: 0,
+                    r1_len: 100,
+                    r2_len: 100,
+                },
+            );
+            // Clean row at p = 950 (dist_u1_exit = 350) -> MUST be admitted.
+            matrix.add_evidence(
+                c_rev,
+                dst,
+                ReadPairEvidence {
+                    pair_id: 2,
+                    dist_u1_exit: 350,
+                    dist_u2_entry: 0,
+                    r1_len: 100,
+                    r2_len: 100,
+                },
+            );
+
+            let (count, weight) =
+                score_candidate_path_prov(&matrix, &graph, &prov, &dist, c_rev, dst, 0);
+            assert_eq!(count, 2, "p=801 and p=950 must both count beyond b+H=800");
+            assert!(
+                (weight - (kernel(499) + kernel(350))).abs() < 1e-12,
+                "expected exact kernel weight sum for spans 499 and 350, got {weight}"
+            );
+        }
     }
 }
