@@ -527,7 +527,70 @@ pub fn pop_bubbles_tracked(graph: &mut CdbgGraph) -> (usize, usize) {
     (popped_count, popped_bp)
 }
 
-fn delete_node(graph: &mut CdbgGraph, id: u32) -> usize {
+/// Deletes `id` and strips every edge into it through the prebuilt in-neighbour
+/// index `in_nbrs` (see `build_in_neighbors`) instead of one full
+/// `graph.nodes` scan per deletion (M6B-1 Class A speedup).
+///
+/// The graph state after the call is identical to the former full-scan
+/// deletion (`delete_node_fullscan`), residual edges on deleted nodes
+/// included:
+/// - `in_nbrs[id]` lists every node, deleted ones included, that held an edge
+///   to `id` when the index was built. The victim's own lists are cleared
+///   first, which also covers its self-loops, the one thing the index omits.
+/// - Callers keep the index only inside a deletion-only window: no edge is
+///   added between the build and the last use, so the list stays a superset
+///   of the current holders. Rebuild it after any add-edge or rewire.
+/// - `retain` is order-stable and a no-op on a list without a match, so
+///   untouched lists keep their exact order and holders lose exactly the
+///   edges naming `id`.
+#[inline]
+fn delete_node_indexed(graph: &mut CdbgGraph, id: u32, in_nbrs: &[Vec<u32>]) -> usize {
+    // Test-build-only differential hook: run the retained full-scan reference
+    // so old-vs-new equivalence is asserted on the production decision logic.
+    #[cfg(test)]
+    {
+        if FORCE_FULLSCAN_DELETE.with(|flag| flag.get()) {
+            return delete_node_fullscan(graph, id);
+        }
+    }
+    let in_nbrs = &in_nbrs[id as usize];
+    #[cfg(debug_assertions)]
+    assert_in_nbrs_cover_holders(graph, id, in_nbrs);
+    delete_node_with_in_neighbors(graph, id, in_nbrs)
+}
+
+/// Debug-only guard of the `delete_node_indexed` contract: every node still
+/// holding an edge into `id` must be listed in `in_nbrs`.
+#[cfg(debug_assertions)]
+fn assert_in_nbrs_cover_holders(graph: &CdbgGraph, id: u32, in_nbrs: &[u32]) {
+    for (src, node) in graph.nodes.iter().enumerate() {
+        if src as u32 != id
+            && !in_nbrs.contains(&(src as u32))
+            && node
+                .edges_fwd
+                .iter()
+                .chain(node.edges_rev.iter())
+                .any(|e| e.target.id() == id)
+        {
+            panic!(
+                "in-neighbour index for node {id} misses holder {src}: the index \
+                 predates an added edge; rebuild it after add-edge or rewire"
+            );
+        }
+    }
+}
+
+// Test-build-only switch that routes `delete_node_indexed` through the
+// full-scan reference for old-vs-new differential tests.
+#[cfg(test)]
+thread_local! {
+    static FORCE_FULLSCAN_DELETE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+/// Pre-M6B-1 deletion primitive: one full `graph.nodes` scan per deletion.
+/// Retained verbatim as the differential-test oracle for `delete_node_indexed`.
+#[cfg(test)]
+fn delete_node_fullscan(graph: &mut CdbgGraph, id: u32) -> usize {
     let node = &mut graph.nodes[id as usize];
     if node.is_deleted {
         return 0;
@@ -540,6 +603,8 @@ fn delete_node(graph: &mut CdbgGraph, id: u32) -> usize {
     bp
 }
 
+/// Full-scan strip: drops every edge into `id` from all nodes (oracle only).
+#[cfg(test)]
 fn strip_edges_to(graph: &mut CdbgGraph, id: u32) {
     for node in graph.nodes.iter_mut() {
         node.edges_fwd.retain(|e| e.target.id() != id);
@@ -617,10 +682,17 @@ fn clip_tips_sibling(graph: &mut CdbgGraph, params: &SimplifyParams) -> (usize, 
 
     let mut removed = 0usize;
     let mut removed_bp = 0usize;
+    if tips.is_empty() {
+        return (removed, removed_bp);
+    }
+    // M6B-1 Class A: strip through an in-neighbour index instead of one full
+    // `graph.nodes` scan per deleted tip (was O(tips x N)). The index is built
+    // after the last read of the tip scan and this loop only removes edges.
+    let in_nbrs = build_in_neighbors(graph);
     for tip_id in tips {
-        let bp = delete_node(graph, tip_id);
+        let bp = delete_node_indexed(graph, tip_id, &in_nbrs);
         if bp > 0 || graph.nodes[tip_id as usize].is_deleted {
-            // delete_node returns 0 only when the node was already deleted.
+            // Deletion returns 0 only when the node was already deleted.
             if bp > 0 {
                 removed += 1;
                 removed_bp += bp;
@@ -753,6 +825,13 @@ fn pop_bubbles_careful(graph: &mut CdbgGraph, params: &SimplifyParams) -> (usize
         }
     }
 
+    if planned.is_empty() {
+        return (0, 0, refused_pairs.len());
+    }
+    // M6B-1 Class A: in-neighbour index for the deletions below instead of one
+    // full `graph.nodes` scan per popped arm. The planning loop above only
+    // reads, and the apply loop below changes no edge except by deletion.
+    let in_nbrs = build_in_neighbors(graph);
     let mut popped_count = 0usize;
     let mut popped_bp = 0usize;
     for (del_id, keep_id) in planned {
@@ -761,7 +840,7 @@ fn pop_bubbles_careful(graph: &mut CdbgGraph, params: &SimplifyParams) -> (usize
         }
         let added = graph.nodes[del_id as usize].kmer_cov;
         graph.nodes[keep_id as usize].kmer_cov += added;
-        let bp = delete_node(graph, del_id);
+        let bp = delete_node_indexed(graph, del_id, &in_nbrs);
         if bp > 0 {
             popped_count += 1;
             popped_bp += bp;
@@ -987,6 +1066,10 @@ pub fn remove_erroneous_connections(
 
     let mut removed = 0usize;
     let mut removed_bp = 0usize;
+    // M6B-1 Class A: in-neighbour index for the deletions below, built at the
+    // first one. Before that point this loop only reads; after it, it only
+    // reads and deletes, so the index stays a superset of every later holder.
+    let mut in_nbrs: Option<Vec<Vec<u32>>> = None;
 
     for id in 0..n as u32 {
         let (u_handle, v_handle) = {
@@ -1039,7 +1122,8 @@ pub fn remove_erroneous_connections(
             continue;
         }
 
-        let bp = delete_node(graph, id);
+        let in_nbrs = in_nbrs.get_or_insert_with(|| build_in_neighbors(graph));
+        let bp = delete_node_indexed(graph, id, in_nbrs.as_slice());
         if bp > 0 {
             removed += 1;
             removed_bp += bp;
@@ -1071,8 +1155,15 @@ pub fn remove_isolated_edges(graph: &mut CdbgGraph, params: &SimplifyParams) -> 
     victims.sort_unstable();
     let mut removed = 0usize;
     let mut removed_bp = 0usize;
+    if victims.is_empty() {
+        return (removed, removed_bp);
+    }
+    // M6B-1 Class A: in-neighbour index for the deletions below instead of one
+    // full `graph.nodes` scan per isolated node. The victim scan above only
+    // reads and this loop only removes edges.
+    let in_nbrs = build_in_neighbors(graph);
     for id in victims {
-        let bp = delete_node(graph, id);
+        let bp = delete_node_indexed(graph, id, &in_nbrs);
         if bp > 0 {
             removed += 1;
             removed_bp += bp;
@@ -1274,7 +1365,12 @@ impl RdeBfsScratch {
 }
 
 /// Builds sorted, duplicate-free incoming physical neighbor lists (`src != dst`)
-/// across all nodes in `graph`.
+/// across all nodes in `graph`, deleted sources included.
+///
+/// Snapshot semantics (M6B-1): a list stays a superset of its target's holders
+/// only while no edge is added or rewired. Removing edges needs no upkeep; an
+/// index must be rebuilt after any add-edge or rewire (e.g. `recompact_graph`)
+/// before it is used for deletion again.
 fn build_in_neighbors(graph: &CdbgGraph) -> Vec<Vec<u32>> {
     let n = graph.nodes.len();
     let mut in_neighbors: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -3644,5 +3740,663 @@ mod tests {
         assert!(!pf.nodes[bridge as usize].is_deleted);
         assert_survivors_lack(&pf, u_tip);
         assert_survivors_lack(&pf, mid);
+    }
+
+    // ------------------------------------------------------------------
+    // M6B-1 Class A: in-neighbour-indexed deletion. `delete_node_fullscan`
+    // (the pre-change primitive, kept verbatim) is the oracle; every test in
+    // this block asserts that the indexed path leaves the identical state.
+    // ------------------------------------------------------------------
+
+    /// RAII switch: while alive, every `delete_node_indexed` on this thread
+    /// runs the full-scan reference instead (pre-M6B-1 semantics).
+    struct FullscanDeleteGuard;
+
+    impl FullscanDeleteGuard {
+        fn arm() -> Self {
+            FORCE_FULLSCAN_DELETE.with(|flag| flag.set(true));
+            Self
+        }
+    }
+
+    impl Drop for FullscanDeleteGuard {
+        fn drop(&mut self) {
+            FORCE_FULLSCAN_DELETE.with(|flag| flag.set(false));
+        }
+    }
+
+    /// Deterministic `u64` stream: splitmix64 over a Weyl sequence.
+    fn m6b1_rng(seed: u64) -> impl FnMut() -> u64 {
+        let mut state = seed;
+        move || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            splitmix64(state)
+        }
+    }
+
+    fn m6b1_random_seq(rng: &mut dyn FnMut() -> u64, len: usize) -> Vec<u8> {
+        const ALPHABET: [u8; 4] = [b'A', b'C', b'G', b'T'];
+        (0..len)
+            .map(|_| ALPHABET[(rng() % 4) as usize])
+            .collect()
+    }
+
+    fn m6b1_substitution(rng: &mut dyn FnMut() -> u64, base: u8) -> u8 {
+        const ALPHABET: [u8; 4] = [b'A', b'C', b'G', b'T'];
+        let idx = ALPHABET.iter().position(|&b| b == base).unwrap_or(0);
+        ALPHABET[(idx + 1 + (rng() % 3) as usize) % 4]
+    }
+
+    /// Adds random reciprocal and one-way edges (multi-edges included), never
+    /// touching circular nodes, whose single-loop contract must survive.
+    fn m6b1_add_random_edges(graph: &mut CdbgGraph, seed: u64) {
+        let mut rng = m6b1_rng(seed);
+        let n = graph.nodes.len();
+        if n < 2 {
+            return;
+        }
+        for _ in 0..n {
+            let src = (rng() % n as u64) as u32;
+            let dst = (rng() % n as u64) as u32;
+            if graph.nodes[src as usize].is_circular || graph.nodes[dst as usize].is_circular {
+                continue;
+            }
+            let from = DirUnitigId::new(src, rng() % 2 == 1);
+            let to = DirUnitigId::new(dst, rng() % 2 == 1);
+            let ov = if rng() % 3 == 0 {
+                graph.k.min(255) as u8
+            } else {
+                overlap(graph)
+            };
+            let support = 1 + (rng() % 30) as u32;
+            if rng() % 3 == 0 {
+                link_dir(graph, from, to, ov, support);
+            } else {
+                graph.nodes[src as usize].add_edge(
+                    from.is_rc(),
+                    GraphEdge::with_support(to, ov, support),
+                );
+            }
+        }
+    }
+
+    /// Leaves the state the legacy passes leave: nodes marked deleted whose own
+    /// edge lists were never cleared, so they still point at other nodes.
+    fn m6b1_legacy_residue(graph: &mut CdbgGraph, seed: u64) -> usize {
+        let mut rng = m6b1_rng(seed);
+        let n = graph.nodes.len();
+        let mut marked = 0usize;
+        if n == 0 {
+            return 0;
+        }
+        for _ in 0..(n / 4).max(2) {
+            let id = (rng() % n as u64) as u32;
+            let node = &mut graph.nodes[id as usize];
+            if !node.is_deleted && !node.is_circular {
+                node.is_deleted = true;
+                marked += 1;
+            }
+        }
+        marked
+    }
+
+    /// Random partially bidirected graph: reciprocal and one-way edges,
+    /// multi-edges differing in `overlap_k`, self-loops, bare circular nodes,
+    /// and legacy residue (deleted nodes that still carry outgoing edges).
+    fn m6b1_random_graph(seed: u64, n: usize) -> CdbgGraph {
+        let mut rng = m6b1_rng(seed);
+        let k = [21usize, 31, 63][(seed % 3) as usize];
+        let mut graph = CdbgGraph::new(k);
+        for _ in 0..n {
+            let len = 20 + (rng() % 400) as u32;
+            let cov = 0.5 + (rng() % 200) as f32 / 5.0;
+            add_node(&mut graph, cov, &m6b1_random_seq(&mut rng, len as usize));
+        }
+        for id in 0..n as u32 {
+            match rng() % 25 {
+                0 => bare_circle_loops(&mut graph, id, 7 + (rng() % 20) as u32),
+                1 => self_loop(&mut graph, id),
+                _ => {}
+            }
+        }
+        m6b1_add_random_edges(&mut graph, seed.wrapping_mul(7919));
+        m6b1_legacy_residue(&mut graph, seed.wrapping_add(0xBEEF));
+        graph
+    }
+
+    /// Realistic cDBG from simulated 150 bp reads over a genome with a long
+    /// repeat: 30 % of reads come from a haplotype differing every ~50 bp, and
+    /// every read carries ~1 % residual errors, so the real builder produces
+    /// tips, bubbles and the repeat junction.
+    fn m6b1_simulated_graph(seed: u64, k: usize) -> CdbgGraph {
+        let mut rng = m6b1_rng(seed);
+        let repeat = m6b1_random_seq(&mut rng, 200);
+        let left_len = 800 + (rng() % 600) as usize;
+        let left = m6b1_random_seq(&mut rng, left_len);
+        let right_len = 800 + (rng() % 600) as usize;
+        let right = m6b1_random_seq(&mut rng, right_len);
+        let mut genome = Vec::new();
+        genome.extend_from_slice(&repeat);
+        genome.extend_from_slice(&left);
+        genome.extend_from_slice(&repeat);
+        genome.extend_from_slice(&right);
+
+        let mut haplotype = genome.clone();
+        for pos in (25..haplotype.len()).step_by(50) {
+            haplotype[pos] = m6b1_substitution(&mut rng, haplotype[pos]);
+        }
+
+        let mut bank = ReadBank::new();
+        let num_reads = (genome.len() * 20) / 150;
+        for i in 0..num_reads {
+            let template: &Vec<u8> = if i % 10 < 3 { &haplotype } else { &genome };
+            let start = (rng() as usize) % template.len();
+            let mut read = Vec::with_capacity(150);
+            for j in 0..150 {
+                let base = template[(start + j) % template.len()];
+                if rng() % 100 == 0 {
+                    read.push(m6b1_substitution(&mut rng, base));
+                } else {
+                    read.push(base);
+                }
+            }
+            bank.merged_reads.push_seq(&read);
+        }
+        build_cdbg::<u64>(&bank, k, Some(3))
+    }
+
+    /// Complete observable state of node `id`: scalar fields, both edge lists
+    /// in stored order, and the arena bytes it points at.
+    fn m6b1_node_state(graph: &CdbgGraph, id: u32) -> Vec<u8> {
+        let node = &graph.nodes[id as usize];
+        let mut state = Vec::new();
+        state.extend_from_slice(&node.id.to_le_bytes());
+        state.extend_from_slice(&node.seq_id.to_le_bytes());
+        state.extend_from_slice(&node.seq_len.to_le_bytes());
+        state.extend_from_slice(&node.kmer_cov.to_bits().to_le_bytes());
+        state.push(node.is_deleted as u8);
+        state.push(node.is_circular as u8);
+        state.push(node.is_prior_contig as u8);
+        for list in [&node.edges_fwd, &node.edges_rev] {
+            state.extend_from_slice(&(list.len() as u64).to_le_bytes());
+            for e in list.iter() {
+                state.extend_from_slice(&e.target.0.to_le_bytes());
+                state.push(e.overlap_k);
+                state.extend_from_slice(&e.support.to_le_bytes());
+            }
+        }
+        state.extend_from_slice(&graph.get_unitig_seq(id));
+        state
+    }
+
+    fn m6b1_assert_same_state(reference: &CdbgGraph, indexed: &CdbgGraph, label: &str) {
+        assert_eq!(reference.k, indexed.k, "{label}: k");
+        assert_eq!(reference.nodes.len(), indexed.nodes.len(), "{label}: node count");
+        assert_eq!(
+            reference.resolver_state(),
+            indexed.resolver_state(),
+            "{label}: resolver state"
+        );
+        assert_eq!(
+            reference.min_trans_cov(),
+            indexed.min_trans_cov(),
+            "{label}: min_trans_cov"
+        );
+        for id in 0..reference.nodes.len() as u32 {
+            let expected = m6b1_node_state(reference, id);
+            let actual = m6b1_node_state(indexed, id);
+            if expected != actual {
+                panic!(
+                    "{label}: node {id} state differs\n reference: {expected:?}\n indexed:   {actual:?}"
+                );
+            }
+        }
+    }
+
+    /// Runs `pass` on two clones of `graph`: once with every indexed deletion
+    /// routed through the full-scan reference (pre-M6B-1), once through the
+    /// production index. The results and the final states must be identical.
+    fn m6b1_assert_differential<T: PartialEq + std::fmt::Debug>(
+        graph: &CdbgGraph,
+        label: &str,
+        pass: impl Fn(&mut CdbgGraph) -> T,
+    ) -> T {
+        let mut reference = graph.clone();
+        let expected = {
+            let _guard = FullscanDeleteGuard::arm();
+            pass(&mut reference)
+        };
+        let mut indexed = graph.clone();
+        let actual = pass(&mut indexed);
+        assert_eq!(actual, expected, "{label}: pass result differs");
+        m6b1_assert_same_state(&reference, &indexed, label);
+        actual
+    }
+
+    #[test]
+    fn test_m6b1_build_in_neighbors_index_consistency() {
+        assert!(build_in_neighbors(&CdbgGraph::new(31)).is_empty(), "empty graph");
+
+        let mut lone = CdbgGraph::new(31);
+        let only = add_len(&mut lone, 100, 1.0);
+        assert_eq!(build_in_neighbors(&lone), vec![Vec::<u32>::new()]);
+        self_loop(&mut lone, only);
+        assert_eq!(
+            build_in_neighbors(&lone),
+            vec![Vec::<u32>::new()],
+            "self-loops are not in-neighbours"
+        );
+
+        let mut pair = CdbgGraph::new(31);
+        let a = add_len(&mut pair, 100, 1.0);
+        let b = add_len(&mut pair, 100, 1.0);
+        let c = add_len(&mut pair, 100, 1.0);
+        link_one_way(&mut pair, a, b);
+        // A multi-edge differing only in `overlap_k` must not duplicate `a`.
+        pair.nodes[a as usize].add_edge(
+            true,
+            GraphEdge::with_support(DirUnitigId::new(b, true), 7, 3),
+        );
+        let pair_overlap = overlap(&pair);
+        link_dir(
+            &mut pair,
+            DirUnitigId::new(c, false),
+            DirUnitigId::new(b, false),
+            pair_overlap,
+            9,
+        );
+        // `b` is pointed at by `a` (two multi-edges) and `c`; `c` is pointed at
+        // by `b` through the reciprocal arc of `link_dir`.
+        assert_eq!(build_in_neighbors(&pair), vec![vec![], vec![a, c], vec![b]]);
+        // A holder that is already deleted stays indexed: its residual edge is
+        // exactly what the full-scan deletion used to strip.
+        pair.nodes[a as usize].is_deleted = true;
+        assert_eq!(
+            build_in_neighbors(&pair),
+            vec![vec![], vec![a, c], vec![b]],
+            "deleted holders stay indexed"
+        );
+        // Removing edges is reflected by the next build and needs no upkeep.
+        pair.nodes[c as usize].edges_fwd.clear();
+        pair.nodes[c as usize].edges_rev.clear();
+        assert_eq!(build_in_neighbors(&pair), vec![vec![], vec![a], vec![b]]);
+
+        for seed in 1..=60u64 {
+            let n = 1 + (seed as usize * 13) % 150;
+            let graph = m6b1_random_graph(seed, n);
+            let in_nbrs = build_in_neighbors(&graph);
+            assert_eq!(in_nbrs.len(), n, "seed={seed}: one list per node");
+            for (dst, list) in in_nbrs.iter().enumerate() {
+                assert!(
+                    list.windows(2).all(|w| w[0] < w[1]),
+                    "seed={seed} dst={dst}: strictly ascending, duplicate-free"
+                );
+                assert!(!list.contains(&(dst as u32)), "seed={seed} dst={dst}: no self entry");
+                let expected: Vec<u32> = (0..n as u32)
+                    .filter(|&src| src as usize != dst && points_at(&graph, src, dst as u32))
+                    .collect();
+                assert_eq!(list, &expected, "seed={seed} dst={dst}: exact holder set");
+            }
+        }
+    }
+
+    #[test]
+    fn test_m6b1_indexed_delete_matches_fullscan_for_every_node() {
+        // Boundary graphs: a single self-looping node, then the same node
+        // deleted a second time.
+        let mut lone = CdbgGraph::new(31);
+        let only = add_len(&mut lone, 60, 2.0);
+        self_loop(&mut lone, only);
+        let in_nbrs = build_in_neighbors(&lone);
+        let mut reference = lone.clone();
+        assert_eq!(delete_node_fullscan(&mut reference, only), 60);
+        let mut indexed = lone.clone();
+        assert_eq!(delete_node_indexed(&mut indexed, only, &in_nbrs), 60);
+        m6b1_assert_same_state(&reference, &indexed, "single self-looping node");
+        assert_eq!(delete_node_indexed(&mut indexed, only, &in_nbrs), 0);
+        m6b1_assert_same_state(&reference, &indexed, "already-deleted victim");
+
+        let mut live_victims = 0usize;
+        for seed in 1..=40u64 {
+            let n = 1 + (seed as usize * 7) % 120;
+            let graph = m6b1_random_graph(seed, n);
+            let in_nbrs = build_in_neighbors(&graph);
+            for id in 0..n as u32 {
+                let mut reference = graph.clone();
+                let expected = delete_node_fullscan(&mut reference, id);
+                let mut indexed = graph.clone();
+                let actual = delete_node_indexed(&mut indexed, id, &in_nbrs);
+                assert_eq!(actual, expected, "seed={seed} id={id}: returned bp");
+                if expected > 0 {
+                    live_victims += 1;
+                }
+                m6b1_assert_same_state(&reference, &indexed, &format!("seed={seed} id={id}"));
+            }
+        }
+        assert!(live_victims > 0, "corpus must contain live victims");
+    }
+
+    #[test]
+    fn test_m6b1_stale_index_survives_deletion_only_window() {
+        for seed in 1..=40u64 {
+            let graph = m6b1_random_graph(seed, 1 + (seed as usize * 13) % 200);
+            let in_nbrs = build_in_neighbors(&graph);
+            let n = graph.nodes.len() as u32;
+            // Ascending victim order, as in every production deletion loop ...
+            let ascending: Vec<u32> = (0..n).filter(|&id| (id as u64 * 7 + seed) % 3 != 0).collect();
+            // ... and a shuffled order: identity holds per deletion, so the
+            // order in which one stale index serves many deletions is moot.
+            let mut shuffled = ascending.clone();
+            let mut rng = m6b1_rng(seed ^ 0x5DEE_CE66);
+            for i in (1..shuffled.len()).rev() {
+                let j = (rng() % (i as u64 + 1)) as usize;
+                shuffled.swap(i, j);
+            }
+            for (order, victims) in [("ascending", &ascending), ("shuffled", &shuffled)] {
+                let mut reference = graph.clone();
+                let expected: Vec<usize> = victims
+                    .iter()
+                    .map(|&v| delete_node_fullscan(&mut reference, v))
+                    .collect();
+                let mut indexed = graph.clone();
+                let actual: Vec<usize> = victims
+                    .iter()
+                    .map(|&v| delete_node_indexed(&mut indexed, v, &in_nbrs))
+                    .collect();
+                assert_eq!(actual, expected, "seed={seed} order={order}: returned bp sequence");
+                m6b1_assert_same_state(&reference, &indexed, &format!("seed={seed} order={order}"));
+            }
+        }
+    }
+
+    /// Negative control for the add-edge path: an index older than an added
+    /// edge is not a superset any more and must be rejected (debug builds).
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "in-neighbour index for node")]
+    fn test_m6b1_debug_guard_rejects_index_older_than_an_added_edge() {
+        let mut graph = CdbgGraph::new(31);
+        let a = add_len(&mut graph, 200, 40.0);
+        let b = add_len(&mut graph, 200, 40.0);
+        let in_nbrs = build_in_neighbors(&graph);
+        // `a` now holds an edge into `b` but is absent from `in_nbrs[b]`.
+        link_one_way(&mut graph, a, b);
+        delete_node_indexed(&mut graph, b, &in_nbrs);
+    }
+
+    #[test]
+    fn test_m6b1_each_deletion_site_matches_fullscan() {
+        let p = params();
+
+        // S1 `clip_tips_sibling`: one spur beside a deep continuation.
+        let mut tips = CdbgGraph::new(31);
+        let branch = add_len(&mut tips, 500, 40.0);
+        let spur = add_len(&mut tips, 40, 2.0);
+        let cont = add_len(&mut tips, 500, 40.0);
+        let anchor = add_len(&mut tips, 500, 40.0);
+        link(&mut tips, branch, spur);
+        link(&mut tips, branch, cont);
+        link(&mut tips, anchor, cont);
+        let (removed, bp) = m6b1_assert_differential(&tips, "clip_tips_sibling", |g| {
+            clip_tips_sibling(g, &p)
+        });
+        assert_eq!((removed, bp), (1, 40));
+        m6b1_assert_differential(&tips, "tip fixture / cycle", |g| {
+            simplify_graph_with(g, &p)
+        });
+        let mut noisy_tips = tips.clone();
+        m6b1_add_random_edges(&mut noisy_tips, 91);
+        let residue = m6b1_legacy_residue(&mut noisy_tips, 92);
+        assert!(residue > 0, "tip fixture residue must mark a node");
+        m6b1_assert_differential(&noisy_tips, "noisy tip fixture / cycle", |g| {
+            simplify_graph_with(g, &p)
+        });
+
+        // S2 `remove_isolated_edges`: a live holder pointing at the victim,
+        // and a legacy-residue holder whose own edge list was never cleared.
+        let mut isolated = CdbgGraph::new(31);
+        let short = add_len(&mut isolated, 120, 1.5);
+        let _long = add_len(&mut isolated, 400, 1.5);
+        let _deep = add_len(&mut isolated, 120, 3.0);
+        let live = add_len(&mut isolated, 2000, 40.0);
+        let live2 = add_len(&mut isolated, 2000, 40.0);
+        link(&mut isolated, live, live2);
+        link_one_way(&mut isolated, live, short);
+        let (n_iso, bp_iso) = m6b1_assert_differential(&isolated, "remove_isolated_edges", |g| {
+            remove_isolated_edges(g, &p)
+        });
+        assert_eq!((n_iso, bp_iso), (1, 120));
+        let mut ghost_graph = CdbgGraph::new(31);
+        let victim = add_len(&mut ghost_graph, 120, 1.5);
+        let holder = add_len(&mut ghost_graph, 500, 40.0);
+        let other = add_len(&mut ghost_graph, 500, 40.0);
+        link(&mut ghost_graph, holder, other);
+        link_one_way(&mut ghost_graph, holder, victim);
+        ghost_graph.nodes[holder as usize].is_deleted = true;
+        m6b1_assert_differential(&ghost_graph, "remove_isolated_edges / deleted holder", |g| {
+            remove_isolated_edges(g, &p)
+        });
+        let mut indexed = ghost_graph.clone();
+        remove_isolated_edges(&mut indexed, &p);
+        assert!(
+            !points_at(&indexed, holder, victim),
+            "residual edge from a deleted holder must be stripped"
+        );
+
+        // S3 `pop_bubbles_careful`: shallow arm popped while a legacy-residue
+        // node still points at it.
+        let (mut bubbles, _fork, _major, minor, _sink) = bubble(40.0, 4.0);
+        let ghost = add_len(&mut bubbles, 300, 40.0);
+        link_one_way(&mut bubbles, ghost, minor);
+        bubbles.nodes[ghost as usize].is_deleted = true;
+        let (pops, bp, refused) = m6b1_assert_differential(&bubbles, "pop_bubbles_careful", |g| {
+            pop_bubbles_careful(g, &p)
+        });
+        assert_eq!((pops, bp, refused), (1, 60, 0));
+        let mut indexed = bubbles.clone();
+        pop_bubbles_careful(&mut indexed, &p);
+        assert!(!points_at(&indexed, ghost, minor));
+
+        // S4 `remove_erroneous_connections`: the index is built lazily at the
+        // first deletion and must also serve every later one.
+        let (mut ec, left, mid, right, _bypass) = bridge_with_bypass(80, 1.5, 40.0, 40.0);
+        protect_flanks(&mut ec, left, right);
+        let ghost = add_len(&mut ec, 300, 40.0);
+        link_one_way(&mut ec, ghost, mid);
+        ec.nodes[ghost as usize].is_deleted = true;
+        let (n_ec, bp_ec) = m6b1_assert_differential(&ec, "remove_erroneous_connections", |g| {
+            remove_erroneous_connections(g, &p)
+        });
+        assert_eq!((n_ec, bp_ec), (1, 80));
+        let mut indexed = ec.clone();
+        remove_erroneous_connections(&mut indexed, &p);
+        assert!(!points_at(&indexed, ghost, mid));
+
+        let mut two = CdbgGraph::new(31);
+        let l1 = add_len(&mut two, 2000, 40.0);
+        let b1 = add_len(&mut two, 80, 1.5);
+        let p1 = add_len(&mut two, 250, 40.0);
+        let r1 = add_len(&mut two, 2000, 40.0);
+        let l2 = add_len(&mut two, 2000, 40.0);
+        let b2 = add_len(&mut two, 70, 1.0);
+        let p2 = add_len(&mut two, 250, 40.0);
+        let r2 = add_len(&mut two, 2000, 40.0);
+        link(&mut two, l1, b1);
+        link(&mut two, b1, r1);
+        link(&mut two, l1, p1);
+        link(&mut two, p1, r1);
+        link(&mut two, l2, b2);
+        link(&mut two, b2, r2);
+        link(&mut two, l2, p2);
+        link(&mut two, p2, r2);
+        let (n_two, _) = m6b1_assert_differential(&two, "remove_erroneous_connections / two bridges", |g| {
+            remove_erroneous_connections(g, &p)
+        });
+        assert_eq!(n_two, 2, "one lazily built index must serve both deletions");
+    }
+
+    struct M6b1Case {
+        label: String,
+        graph: CdbgGraph,
+        /// Larger graph: run a reduced configuration matrix.
+        heavy: bool,
+    }
+
+    fn m6b1_corpus() -> Vec<M6b1Case> {
+        let mut cases: Vec<M6b1Case> = Vec::new();
+        let mut push = |label: String, graph: CdbgGraph, heavy: bool| {
+            cases.push(M6b1Case { label, graph, heavy });
+        };
+
+        let mut tip_fixture = CdbgGraph::new(31);
+        let branch = add_len(&mut tip_fixture, 500, 40.0);
+        let spur = add_len(&mut tip_fixture, 40, 2.0);
+        let cont = add_len(&mut tip_fixture, 500, 40.0);
+        let anchor = add_len(&mut tip_fixture, 500, 40.0);
+        link(&mut tip_fixture, branch, spur);
+        link(&mut tip_fixture, branch, cont);
+        link(&mut tip_fixture, anchor, cont);
+
+        let (bubble_pop, ..) = bubble(40.0, 4.0);
+        let (bubble_refused, ..) = bubble(40.0, 30.0);
+        let (mut ec_fixture, left, _mid, right, _bypass) =
+            bridge_with_bypass(80, 1.5, 40.0, 40.0);
+        protect_flanks(&mut ec_fixture, left, right);
+
+        let mut isolated_fixture = CdbgGraph::new(31);
+        let _short = add_len(&mut isolated_fixture, 120, 1.5);
+        let _long = add_len(&mut isolated_fixture, 400, 1.5);
+        let circle = add_len(&mut isolated_fixture, 120, 1.5);
+        bare_circle_loops(&mut isolated_fixture, circle, 17);
+
+        let (rde_fixture, _spur) = shallow_dead_end(400, 2.0);
+
+        let mut circle_fixture = CdbgGraph::new(31);
+        let period: Vec<u8> = (0..120).map(|i| b"ACGT"[i % 4]).collect();
+        let circle = add_node(&mut circle_fixture, 1.5, &period);
+        bare_circle_loops(&mut circle_fixture, circle, 27);
+        let anchor = add_len(&mut circle_fixture, 2000, 100.0);
+        add_connected_fillers(&mut circle_fixture, anchor, 10);
+
+        let mut tiny = CdbgGraph::new(3);
+        let seqs: [&[u8]; 8] = [
+            b"GGAA", b"TTAA", b"AACT", b"CTGA", b"GATC", b"TCGC", b"GCAA", b"GCTT",
+        ];
+        let handles: Vec<DirUnitigId> = seqs
+            .iter()
+            .map(|s| DirUnitigId::new(add_node(&mut tiny, 20.0, s), false))
+            .collect();
+        link_dir(&mut tiny, handles[0], handles[2], 2, 11);
+        link_dir(&mut tiny, handles[1], handles[2], 2, 13);
+        link_dir(&mut tiny, handles[2], handles[3], 2, 21);
+        link_dir(&mut tiny, handles[3], handles[4], 2, 22);
+        link_dir(&mut tiny, handles[4], handles[5], 2, 23);
+        link_dir(&mut tiny, handles[5], handles[6], 2, 17);
+        link_dir(&mut tiny, handles[5], handles[7], 2, 19);
+
+        let fixtures: Vec<(&str, CdbgGraph)> = vec![
+            ("tip", tip_fixture),
+            ("bubble_pop", bubble_pop),
+            ("bubble_refused", bubble_refused),
+            ("ec", ec_fixture),
+            ("isolated", isolated_fixture),
+            ("rde", rde_fixture),
+            ("circle", circle_fixture),
+            ("m1c03", tiny),
+        ];
+        for (name, base) in fixtures {
+            push(name.to_string(), base.clone(), false);
+            // The legacy passes leave residual edges on deleted nodes.
+            let mut legacy = base.clone();
+            let tips = clip_tips_tracked(&mut legacy).0;
+            let pops = pop_bubbles_tracked(&mut legacy).0;
+            push(format!("{name}+legacy_prepass(tips={tips},pops={pops})"), legacy, false);
+            for seed in [11u64, 22, 33] {
+                let mut noisy = base.clone();
+                m6b1_add_random_edges(&mut noisy, seed);
+                let marked = m6b1_legacy_residue(&mut noisy, seed ^ 0x5EED);
+                push(format!("{name}+noise(seed={seed},residue={marked})"), noisy, false);
+            }
+        }
+
+        for seed in [1u64, 2, 3, 4] {
+            for k in [21usize, 31] {
+                let graph = m6b1_simulated_graph(seed, k);
+                push(
+                    format!("simulated(seed={seed},k={k},nodes={})", graph.nodes.len()),
+                    graph,
+                    true,
+                );
+            }
+        }
+        for seed in [1u64, 2, 3, 4, 5, 6] {
+            let graph = m6b1_random_graph(seed, 1 + (seed as usize * 29) % 150);
+            push(format!("random(seed={seed})"), graph, false);
+        }
+        cases
+    }
+
+    #[test]
+    fn test_m6b1_simplify_cycle_old_vs_new_differential() {
+        use ResolverLifecycleState::{Completed, Failed, NeverRun, Running};
+
+        let mut sibling_off = SimplifyParams::isolate(150, 2.0);
+        sibling_off.use_sibling_tip_test = false;
+        let variants = [
+            SimplifyParams::isolate(150, 2.0),
+            SimplifyParams::isolate(101, 2.0),
+            sibling_off,
+            SimplifyParams::legacy(true, true),
+        ];
+        let states = [NeverRun, Completed, Failed, Running];
+        let mut configs = 0usize;
+        let mut exercised = [0usize; 5];
+
+        let corpus = m6b1_corpus();
+        assert_eq!(
+            corpus.len(),
+            8 * 5 + 4 * 2 + 6,
+            "corpus: 8 fixtures x 5 variants, 4 seeds x 2 k, 6 random graphs"
+        );
+        for case in corpus {
+            for state in states {
+                for (vi, p) in variants.iter().enumerate() {
+                    if case.heavy && (matches!(state, Failed | Running) || vi == 3) {
+                        continue;
+                    }
+                    let mut probe = case.graph.clone();
+                    probe.set_resolver_state(state);
+                    let label = format!("{} state={state:?} variant={vi}", case.label);
+                    let stats = m6b1_assert_differential(&probe, &label, |g| {
+                        simplify_graph_with(g, p)
+                    });
+                    configs += 1;
+                    if !case.heavy && state == NeverRun && vi == 0 {
+                        // tips, careful bubbles, EC, isolated edges, RDE
+                        exercised[0] += stats.deleted_tips_count;
+                        exercised[1] += stats.popped_bubbles_count;
+                        exercised[2] += stats.removed_ec_count;
+                        exercised[3] += stats.removed_isolated_count;
+                        exercised[4] += stats.removed_relative_dead_ends;
+                    }
+                }
+            }
+        }
+
+        // 40 fixture cases x 16 + 8 simulated x 6 + 6 random x 16.
+        assert_eq!(configs, 40 * 16 + 8 * 6 + 6 * 16, "configuration matrix");
+        let names = [
+            "tip clipping",
+            "careful bubble popping",
+            "erroneous-connection removal",
+            "isolated-edge removal",
+            "relative dead-end filtering",
+        ];
+        for (count, name) in exercised.iter().zip(names) {
+            assert!(
+                *count > 0,
+                "corpus never exercised {name} (deletions = {count})"
+            );
+        }
     }
 }
