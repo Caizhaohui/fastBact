@@ -32,6 +32,25 @@ fn isolate_simplify_params(
     params
 }
 
+/// Stage-4 `later_params` for the outer post-upgrade simplification (M6B-3).
+///
+/// Relative dead-end filtering is the M6B-3 single variable and is enabled for
+/// the OUTER post-upgrade pass only. The in-upgrade simplify inside
+/// `upgrade_multik_*` still runs with RDE disabled: `simplify_upgraded_graph`
+/// (`local_multik.rs`) clones the caller's parameters and forces
+/// `enable_relative_dead_ends = false`, because an intermediate multi-k graph is
+/// not a calibrated depth signal. Stage 5 is untouched, and its `Completed`
+/// lifecycle state keeps RDE off there regardless of this flag.
+fn stage4_outer_simplify_params(
+    median_read_len: usize,
+    no_tip_clip: bool,
+    no_bubble_pop: bool,
+) -> fastbact::graph::simplify::SimplifyParams {
+    let mut params = isolate_simplify_params(median_read_len, 4.0, no_tip_clip, no_bubble_pop);
+    params.enable_relative_dead_ends = true;
+    params
+}
+
 fn read_peak_rss_mb() -> f64 {
     #[cfg(target_os = "linux")]
     {
@@ -494,16 +513,16 @@ fn main() -> Result<()> {
         info!("[Stage 4/6] Iterative local multi-k repeat bridging...");
         let t_s4 = Instant::now();
         for &next_k in &kmers[1..] {
-            let mut later_params = isolate_simplify_params(
+            // M6B-3 single variable: relative dead-end filtering is enabled for
+            // the OUTER post-upgrade Stage-4 pass only. The in-upgrade simplify
+            // inside `upgrade_multik_*` re-forces the flag off
+            // (`simplify_upgraded_graph`), so intermediate multi-k graphs still
+            // skip RDE, and Stage 5's `Completed` state keeps it off there too.
+            let later_params = stage4_outer_simplify_params(
                 estimate.median_read_len,
-                4.0,
                 args.no_tip_clip,
                 args.no_bubble_pop,
             );
-            // Intermediate multi-k graphs are not a calibrated depth signal.
-            // RDE stays on at k1 (subject to the length cap) and off here, so
-            // both the in-upgrade simplify and the post-upgrade pass skip it.
-            later_params.enable_relative_dead_ends = false;
             let upgrade_res = if args.legacy_multik_cms {
                 info!(
                     "Upgrading graph to k={} (LEGACY Var 1 capacity path)...",
@@ -761,4 +780,112 @@ fn main() -> Result<()> {
     info!("============================================================");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod m6b3_stage4_outer_rde_tests {
+    use super::{isolate_simplify_params, stage4_outer_simplify_params};
+    use fastbact::graph::cdbg::{CdbgGraph, DirUnitigId, GraphEdge, UnitigNode};
+    use fastbact::graph::simplify::simplify_graph_with;
+
+    fn push_len(graph: &mut CdbgGraph, len: u32, cov: f32) -> u32 {
+        let id = graph.nodes.len() as u32;
+        let seq_id = graph.arena.push_seq(&vec![b'A'; len.max(1) as usize]);
+        graph
+            .nodes
+            .push(UnitigNode::new(id, seq_id, len.max(1), cov));
+        id
+    }
+
+    fn link(graph: &mut CdbgGraph, from: u32, to: u32) {
+        let ov = graph.k.saturating_sub(1).min(255) as u8;
+        let from_fwd = DirUnitigId::new(from, false);
+        let to_fwd = DirUnitigId::new(to, false);
+        graph.nodes[from as usize].add_edge(false, GraphEdge::new(to_fwd, ov, 10));
+        graph.nodes[to as usize].add_edge(true, GraphEdge::new(from_fwd.twin(), ov, 10));
+    }
+
+    /// k=31 component with a defined local depth: a 5,000 bp 40x backbone, a
+    /// 400 bp 2x one-ended dead end, and ten connected 2,000 bp 40x fillers
+    /// (the RDE component reference requires >= 10 non-circular unitigs).
+    fn rde_fixture() -> (CdbgGraph, u32) {
+        let mut graph = CdbgGraph::new(31);
+        let chrom = push_len(&mut graph, 5000, 40.0);
+        let spur = push_len(&mut graph, 400, 2.0);
+        link(&mut graph, chrom, spur);
+        for _ in 0..10 {
+            let filler = push_len(&mut graph, 2000, 40.0);
+            link(&mut graph, filler, chrom);
+        }
+        (graph, spur)
+    }
+
+    /// The Stage-4 outer parameters differ from the RDE-disabled parameters the
+    /// same call site used before M6B-3 in exactly one field.
+    #[test]
+    fn stage4_outer_params_change_only_relative_dead_ends() {
+        let outer = stage4_outer_simplify_params(150, false, false);
+        let mut disabled = isolate_simplify_params(150, 4.0, false, false);
+        disabled.enable_relative_dead_ends = false;
+
+        assert!(
+            outer.enable_relative_dead_ends,
+            "M6B-3 outer Stage-4 pass must enable RDE"
+        );
+        assert_eq!(outer.read_length, disabled.read_length);
+        assert_eq!(outer.solid_floor, disabled.solid_floor);
+        assert_eq!(outer.tip_relative_coverage, disabled.tip_relative_coverage);
+        assert_eq!(outer.tip_short_coefficient, disabled.tip_short_coefficient);
+        assert_eq!(outer.bulge_coverage_ratio, disabled.bulge_coverage_ratio);
+        assert_eq!(outer.bulge_min_similarity, disabled.bulge_min_similarity);
+        assert_eq!(outer.ec_flank_ratio, disabled.ec_flank_ratio);
+        assert_eq!(outer.ier_max_coverage, disabled.ier_max_coverage);
+        assert_eq!(outer.ier_min_length_floor, disabled.ier_min_length_floor);
+        assert_eq!(
+            outer.relative_depth_fraction,
+            disabled.relative_depth_fraction
+        );
+        assert_eq!(outer.max_iterations, disabled.max_iterations);
+        assert_eq!(outer.enable_tip_clip, disabled.enable_tip_clip);
+        assert_eq!(outer.enable_bubble_pop, disabled.enable_bubble_pop);
+        assert_eq!(
+            outer.enable_erroneous_connections,
+            disabled.enable_erroneous_connections
+        );
+        assert_eq!(outer.enable_isolated_edges, disabled.enable_isolated_edges);
+        assert_eq!(outer.use_sibling_tip_test, disabled.use_sibling_tip_test);
+        assert_eq!(outer.enable_careful_bulge, disabled.enable_careful_bulge);
+        assert_eq!(outer.max_ec_length, disabled.max_ec_length);
+        assert_eq!(
+            outer.max_relative_dead_end_len,
+            disabled.max_relative_dead_end_len
+        );
+    }
+
+    /// Behavioural half: the flag alone decides whether the shallow dead end is
+    /// pruned by the outer Stage-4 simplify. With RDE off (the pre-M6B-3 and
+    /// in-upgrade setting) the spur survives every other pass.
+    #[test]
+    fn stage4_outer_rde_prunes_shallow_dead_end_only_when_enabled() {
+        let (mut kept, kept_spur) = rde_fixture();
+        let mut rde_off = stage4_outer_simplify_params(150, false, false);
+        rde_off.enable_relative_dead_ends = false;
+        let stats_off = simplify_graph_with(&mut kept, &rde_off);
+        assert_eq!(stats_off.removed_relative_dead_ends, 0);
+        assert!(
+            !kept.nodes[kept_spur as usize].is_deleted,
+            "RDE-disabled outer pass must not prune the shallow dead end"
+        );
+
+        let (mut pruned, pruned_spur) = rde_fixture();
+        let stats_on = simplify_graph_with(
+            &mut pruned,
+            &stage4_outer_simplify_params(150, false, false),
+        );
+        assert!(stats_on.removed_relative_dead_ends >= 1);
+        assert!(
+            pruned.nodes[pruned_spur as usize].is_deleted,
+            "RDE-enabled outer pass must prune the shallow dead end"
+        );
+    }
 }
