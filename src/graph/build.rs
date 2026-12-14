@@ -7276,13 +7276,13 @@ mod tests {
     /// freezing halves the observation count.
     fn m6b2_frozen_kmer_cov(bank: &ReadBank, k: usize, seq: &[u8]) -> u16 {
         let shards = accumulate_solid_shards::<u64>(bank, &[], k, Some(2), None);
-        let (can, _) = u64::from_ascii(seq).canonical(k);
+        let (can, _) = <u64 as KmerInt>::from_ascii(seq).canonical(k);
         shards[shard_idx(can)].get(&can).expect("k-mer must be solid").cov
     }
 
     /// The stored `DirKmer` that spells `seq` forward.
     fn m6b2_dir_kmer(seq: &[u8]) -> DirKmer<u64> {
-        let (can, is_rc) = u64::from_ascii(seq).canonical(seq.len());
+        let (can, is_rc) = <u64 as KmerInt>::from_ascii(seq).canonical(seq.len());
         DirKmer::new(can, is_rc)
     }
 
