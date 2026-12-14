@@ -806,13 +806,17 @@ mod m6b3_stage4_outer_rde_tests {
     }
 
     /// k=31 component with a defined local depth: a 5,000 bp 40x backbone, a
-    /// 400 bp 2x one-ended dead end, and ten connected 2,000 bp 40x fillers
-    /// (the RDE component reference requires >= 10 non-circular unitigs).
+    /// 400 bp 2x one-ended dead end, one 2,000 bp 40x sibling branch (so the
+    /// backbone is a genuine fork and recompaction cannot absorb the dead end),
+    /// and ten connected 2,000 bp 40x fillers (the RDE component reference
+    /// requires >= 10 non-circular unitigs).
     fn rde_fixture() -> (CdbgGraph, u32) {
         let mut graph = CdbgGraph::new(31);
         let chrom = push_len(&mut graph, 5000, 40.0);
         let spur = push_len(&mut graph, 400, 2.0);
+        let side = push_len(&mut graph, 2000, 40.0);
         link(&mut graph, chrom, spur);
+        link(&mut graph, chrom, side);
         for _ in 0..10 {
             let filler = push_len(&mut graph, 2000, 40.0);
             link(&mut graph, filler, chrom);
