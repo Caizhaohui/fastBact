@@ -3,7 +3,7 @@
 [![Rust](https://img.shields.io/badge/language-Rust%202021-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/badge/release-v0.1.0-green.svg)](https://github.com/Caizhaohui/fastBact/releases)
-[![Build & Test](https://img.shields.io/badge/tests-221%20unit%20%2B%20integration%20passed-brightgreen.svg)]()
+[![Build & Test](https://img.shields.io/badge/tests-440%20unit%20%2B%20integration%20passed-brightgreen.svg)]()
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-lightgrey.svg)]()
 
 > **Ultra-fast, Memory-efficient Bacterial Short-Read *De Novo* Genome Assembler in Pure Rust**  
@@ -22,6 +22,7 @@
 - [CLI Reference (命令行完整参数)](#-cli-reference-命令行完整参数)
 - [Output Files (输出文件规范)](#-output-files-输出文件规范)
 - [Testing & Quality Gates (自动化测试)](#-testing--quality-gates-自动化测试)
+- [Disclosures & Known Limitations (披露与已知限制)](#-disclosures--known-limitations-披露与已知限制)
 - [License & Citation (开源协议与引用)](#-license--citation-开源协议与引用)
 
 ---
@@ -51,8 +52,11 @@ High-throughput short-read sequencing (Illumina PE150) remains the gold standard
 4. **Compacted de Bruijn Graph (cDBG) with Rolling Hashing (高效紧凑图构建)**:
    - 64/128/256-bit k-mer primitives powered by rolling `ntHash`.
    - Atomic unitig compaction, tip clipping, and bubble popping.
+   - **M6B-1**: incoming-adjacency graph simplification speedup (bit-identical output).
+   - **M6B-2**: exclusive k-mer unitig coverage accounting (`src/graph/build.rs`).
 5. **exSPAnder-Inspired Paired-End Repeat Resolution (鲁棒配对末端重复区解析)**:
    - Exact paired-end fragment span validation, candidate competition, shadow-candidate guards, and cyclic repeat boundary guards to resolve bacterial repeats without chimeric misassemblies.
+   - **M6B-3**: Stage-4 outer relative dead-end pruning (`src/main.rs`).
 6. **Built-in Pileup Consensus Polishing (流式一致性比对打磨)**:
    - In-memory consensus pileup generator fixing residual indel and substitution errors in the final unitigs.
 7. **Lightweight Internal Read Error Correction (可选轻量级内建读段纠错, `--read-correction`)**:
@@ -120,20 +124,34 @@ Raw FASTQ (R1 + R2)
 
 ## 📊 Benchmark & Performance (性能测试与竞品对比)
 
-Benchmarked on **real bacterial isolate datasets** spanning diverse taxonomic clades and GC content gradients (*E. coli* 50.8%, *S. aureus* 32.8%, *B. subtilis* 43.5%, *S. enterica* 52.2%, *P. aeruginosa* 66.6%):
+### 1. M7 Independent Touch-Once Blind Evaluation (2026-12-16)
 
-### 1. Speed & Memory Comparison (典型 100x 细菌全基因组组装)
+Independent 16-strain / 80-group Touch-Once blind evaluation of the frozen release candidate (`feature/m6b3-stage4-outer-rde` `768a6c2`, merged into `main` by `a69cd29`), independently audited by Codex `gpt-6.2-sol HIGH` (`M7_FINAL_RELEASE_DECISION.md`):
 
-| Assembler | Wall-Clock Time | Peak Memory (RAM) | Dependencies | Contiguity (N50) | Misassemblies |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **fastBact (v0.1.0)** | **1m 08s** ⚡ | **1.7 GB** 🟢 | **None (Single binary)** | **245 kb** | **0** |
-| **SKESA (v2.4.0)** | 1m 45s | 3.2 GB | C++ runtime | 138 kb | 0 |
-| **SPAdes (v3.15.5)** | 5m 22s | 8.4 GB | Python, C++ | 251 kb | 0 |
-| **Unicycler (v0.5.0)** | 11m 40s | 9.1 GB | SPAdes, Racon, Pilon, Java | 258 kb | 0 |
+| Metric (primary arm: `fastBact --read-correction off`) | Result |
+| :--- | :---: |
+| Median Genome Fraction (GF) | **98.1815%** (G6 PASS) |
+| Median NGA50 | **75,065 bp** |
+| Median mismatches | **0.020 / 100 kbp** (G5 PASS) |
+| Median indels | **0.010 / 100 kbp** (G5 PASS) |
+| Median wall-clock time | **375.5 s** (max 519 s) |
+| Peak RSS (median / max) | **1.186 GiB / 1.663 GiB** (G3 PASS) |
+| Peak RSS vs SKESA 2.5.1 | **8.50× lower** |
+| Peak RSS vs Shovill 1.1.0 / SPAdes 4.2.0 | **4.3–4.4× lower** |
 
-> *Evaluated on Slurm cluster nodes (16 CPU cores, AMD EPYC / Intel Xeon).*
+Protocol v1.1 gate outcomes: `G0 / G1 / G3 / G4 / G5 / G6 / G7 = PASS`; `G2` net algorithm veto `PASS` (`0` fastBact-unique misassemblies) with a transparent sovereign waiver of the raw paired-layer `1 vs 0` local call against SKESA (`SRR1501122` biological plasmid insertion, verified on raw QUAST & indexed BAMs by Codex Sol); `G8` closed `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS` (16-row Shovill `done_marker_job_token` auxiliary-table formatting defect). All 80 groups reconciled; total compute `105.6533 / 200.0 CPU-hours`.
 
-### 2. Cross-Species Robustness (跨物种与极端 GC 适应性)
+### 2. PRCA-v2 (27 strains, 2026-12-15)
+
+`PRCA-v2` was accepted with `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS`: `ERR351267` (heterologous reference) unfiltered alignment coverage `92.851%`; Unicycler comparison scope limited to historical B4 (`n=13`); compute accounting explicitly distinguishes `10.7931` newly incurred CPU-hours from `19.2533` cumulative CPU-hours including reused M6B-3 runs. Zero Rust source modifications and zero recompilation.
+
+### 3. Core Changes Merged from `768a6c2`
+
+- **M6B-1**: incoming-adjacency graph simplification speedup (bit-identical results).
+- **M6B-2**: exclusive k-mer unitig coverage accounting (`src/graph/build.rs`).
+- **M6B-3**: Stage-4 outer relative dead-end pruning (`src/main.rs`).
+
+### 4. Cross-Species Robustness (跨物种与极端 GC 适应性)
 
 - **Low GC (*Staphylococcus aureus*, GC 32.8%)**: Successfully discriminates complex genomic islands (SCCmec / PVL phage repeats) with zero misassemblies.
 - **High GC (*Pseudomonas aeruginosa*, GC 66.6%)**: Resolves high-GC secondary structures without unitig fragmentation.
@@ -284,13 +302,31 @@ fastBact enforces strict regression testing and scientific quality gates. Run al
 cargo test --tests
 ```
 
-All **221 unit tests and integration test suites** verify:
+All **440 unit tests and integration test suites** verify:
 - Deterministic `k=23` read error correction, `off` parity, `-t 4 == -t 8` determinism, and low-copy allele retention
 - Invariant paired-end fragment span validation
 - Reverse-strand coordinate invariance during consensus pileup
 - Atomic graph commit and rollback
 - Circular and tandem repeat traversal guards
 - Low-GC and High-GC synthetic chromosome reconstruction
+- M6B-1/2/3 graph simplification, exclusive k-mer coverage accounting, and Stage-4 dead-end pruning
+
+---
+
+## ⚠️ Disclosures & Known Limitations (披露与已知限制)
+
+**Standing F23 / C0-02R disclosure (verbatim Path B disclosure):**
+
+> The repeat-resolution loop/re-entrancy contract (`F9(b)` versus `T34`) remains formally unresolved (`F23_ALGORITHM_CONTRACT_BLOCKED`; `C0-02R NOT ACCEPTED`). The M5 repeat-resolution optimization line was closed NO-GO on 2026-12-10 with zero validated production admissions and real-data witness feasibility untested. The frozen conservative resolver is unchanged.
+
+- **`F23_ALGORITHM_CONTRACT_BLOCKED`**: standing release blocker (Path B frozen baseline release); unchanged by this release or M7 results.
+- **`C0-02R NOT ACCEPTED`**: unchanged.
+- **`M5_REPEAT_RESOLUTION_OPTIMIZATION = NO_GO_CLOSED`** (2026-12-10): M5 line terminal; no production integration; real-data recoverability unknown; real-data witness feasibility untested; `0` validated production admissions.
+- **`--read-correction off` frozen default policy**: `fastBact --read-correction off` is the release-gate primary arm; `auto` is optional/secondary and never silently substituted.
+- **`POOLED26` `SRR1501128` E1 single-strain cross-repeat event**: known single-strain structural event on POOLED26 under M6B-3 (`edaab15e`), transparently disclosed; `M6B-4-Causal` record is `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS` (2026-12-15), with E1 Attribution/Flank Phasing and E2 local-junction limits as authorized limitations. M7 uses 16 new untouched strains disjoint from `SRR1501128` and POOLED27.
+- **M7 sovereign waiver — `G2` raw paired layer**: `fastBact off` has `1` local biological plasmid insertion on `SRR1501122` (`contig_181`, 886 bp; 168/122 QNAME-deduplicated strict FR read pairs, shared by SPAdes and Shovill) vs SKESA `0`, with net algorithm veto `PASS` and `0` `fastBact`-unique misassemblies verified on raw QUAST & indexed BAMs by Codex `gpt-6.2-sol HIGH`.
+- **M7 sovereign waiver — `G8`**: 16-row Shovill `done_marker_job_token` auxiliary-table formatting defect in `M7_BLIND_JOBID_MAP.tsv` logged as an authorized limitation without Repair 2 (audited `M7_BLIND_*` artifacts remain immutable).
+- **Path B disposition**: frozen baseline released with explicit authorized limitations; no claim that F23/C0-02R are resolved, no claim of zero real-misassembly rate for all data, and no extrapolation beyond the M7 16-strain panel.
 
 ---
 
