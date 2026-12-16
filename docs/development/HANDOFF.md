@@ -1,5 +1,13 @@
 # fastBact Development Handoff
 
+> ## STATUS BANNER — IMMUTABLE HISTORICAL ARCHIVE BELOW (2026-12-16)
+>
+> **All records below this banner are an immutable historical archive and must not be edited or treated as current status.**
+> Current status lives in [`ACTIVE_TASK.md`](../../ACTIVE_TASK.md), [`docs/development/ACTIVE_TASK.md`](ACTIVE_TASK.md), and the archived M9A receipts under `/hpcfs/fhome/caizhh/fastbact-benchmark-data/reports/m9a/` (especially `M9A_FINAL_ACCEPTANCE_PACKAGE.md`).
+> M9A (`feature/m9a-release-hardening`) is the local `v0.2.1` release-engineering hardening pass; `main` (`587f4d6`), tag `v0.2.0` (`0359ddc6...`), the frozen resolver files (`src/resolve/exspander.rs`, `src/resolve/mapper.rs`), and the audited M7/PRCA-v2 raw artifacts remain untouched. No `git merge`, `git push`, or `git tag` was performed in M9A. Remote CI gate `G5` is `PENDING_REMOTE_CI_PUSH`.
+
+---
+
 ## M8 Local Integration — M6B-1/2/3 Release Candidate (`768a6c2`) — 2026-12-16
 
 - **Status:** `M8_LOCAL_INTEGRATE_PENDING_POST_INTEGRATION_GATE` — `feature/m6b3-stage4-outer-rde` (`768a6c2dba4c56bd73ea29b8a635e56fd99eea9e`) has been merged (`--no-ff`) into local `main` as merge commit `a69cd29eeeb63afacbfa3423bb965ce867db0145`; standalone pure-docs release commit follows. `git push` and `git tag` are withheld.
