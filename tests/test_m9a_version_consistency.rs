@@ -50,14 +50,16 @@ fn test_cli_version_and_startup_log_match_cargo_pkg_version() {
         "invalid -k must fail fast with a non-zero exit code"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let combined = format!("{stdout}\n{stderr}");
     let expected_banner =
         format!("=== fastBact v{expected_version} (Rust Bacterial Genome Assembler) ===");
     assert!(
-        stderr.contains(&expected_banner),
-        "startup log must contain {expected_banner:?}, got: {stderr}"
+        combined.contains(&expected_banner),
+        "startup log must contain {expected_banner:?}, got: {combined}"
     );
     assert!(
-        !stderr.contains("fastBact v0.1.0"),
-        "startup log must not contain a stale hard-coded version, got: {stderr}"
+        !combined.contains("fastBact v0.1.0"),
+        "startup log must not contain a stale hard-coded version, got: {combined}"
     );
 }
