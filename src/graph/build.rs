@@ -3605,8 +3605,7 @@ fn build_cdbg_with_recount_config<K: KmerInt>(
                 if u.is_rc {
                     path_seq = reverse_complement_ascii(&path_seq);
                 }
-                let (ext, cov_acc, has_prior) =
-                    walk_linear_extension(&mut shards, k, u, b, true);
+                let (ext, cov_acc, has_prior) = walk_linear_extension(&mut shards, k, u, b, true);
                 path_seq.extend_from_slice(&ext);
 
                 let final_seq = canonicalize_linear_seq(path_seq);
@@ -7277,7 +7276,10 @@ mod tests {
     fn m6b2_frozen_kmer_cov(bank: &ReadBank, k: usize, seq: &[u8]) -> u16 {
         let shards = accumulate_solid_shards::<u64>(bank, &[], k, Some(2), None);
         let (can, _) = <u64 as KmerInt>::from_ascii(seq).canonical(k);
-        shards[shard_idx(can)].get(&can).expect("k-mer must be solid").cov
+        shards[shard_idx(can)]
+            .get(&can)
+            .expect("k-mer must be solid")
+            .cov
     }
 
     /// The stored `DirKmer` that spells `seq` forward.
@@ -7317,9 +7319,7 @@ mod tests {
             .nodes
             .iter()
             .find(|node| !node.is_deleted && graph.get_unitig_seq(node.id) == canonical)
-            .unwrap_or_else(|| {
-                panic!("no live unitig spells {}", String::from_utf8_lossy(seq))
-            })
+            .unwrap_or_else(|| panic!("no live unitig spells {}", String::from_utf8_lossy(seq)))
     }
 
     /// Deep backbone `<stem><G><tail>` (990 reads) plus a `k+1` dead-end stub
@@ -7383,8 +7383,8 @@ mod tests {
             }
         }
         let [dead_end_first, fork_first] = drawn;
-        let dead_end_first = dead_end_first
-            .expect("a stub walked dead-end -> fork must be drawable");
+        let dead_end_first =
+            dead_end_first.expect("a stub walked dead-end -> fork must be drawable");
         let fork_first = fork_first.expect("a stub walked fork -> dead-end must be drawable");
 
         // (a) The walk itself, started at either end of the same stub on
@@ -7393,8 +7393,7 @@ mod tests {
         let plus = &fork_first.stub[fork_first.stub.len() - k - 1..];
         let minus = reverse_complement_ascii(plus);
         let from_fork = m6b2_directed_walk(&fork_first.bank, k, &plus[..k], two_bit(plus[k]));
-        let from_dead_end =
-            m6b2_directed_walk(&fork_first.bank, k, &minus[..k], two_bit(minus[k]));
+        let from_dead_end = m6b2_directed_walk(&fork_first.bank, k, &minus[..k], two_bit(minus[k]));
         let dead_end_only = UnitigCovAcc {
             excl_cov_sum: 5,
             excl_count: 1,
@@ -7437,8 +7436,7 @@ mod tests {
             // The alternative continuation out of the same fork stays at
             // backbone depth: 200 internal tail k-mers at 990 plus the
             // read-end k-mer at 495, over 201 exclusive k-mers.
-            let continuation =
-                m6b2_unitig_spelling(&graph, &fx.backbone[fx.stem_len - k..]);
+            let continuation = m6b2_unitig_spelling(&graph, &fx.backbone[fx.stem_len - k..]);
             let expected = ((200 * 990 + 495) as f32) / 201.0;
             assert!(
                 (continuation.kmer_cov - expected).abs() < 1e-3,
@@ -7497,12 +7495,10 @@ mod tests {
         // (a) The walk, started at either fork: no exclusive k-mer, both fork
         //     k-mers in the full-path sum, a finite two-k-mer mean.
         for (label, spelled) in [("C1 -> C2", &bridge), ("C2 -> C1", &rc_bridge)] {
-            let (ext, cov_acc) =
-                m6b2_directed_walk(&bank, k, &spelled[..k], two_bit(spelled[k]));
+            let (ext, cov_acc) = m6b2_directed_walk(&bank, k, &spelled[..k], two_bit(spelled[k]));
             assert_eq!(ext.as_slice(), &spelled[k..], "{label}");
             assert_eq!(
-                cov_acc.excl_count,
-                0,
+                cov_acc.excl_count, 0,
                 "{label}: fork -> fork owns no exclusive k-mer"
             );
             assert_eq!(cov_acc.excl_cov_sum, 0, "{label}");
@@ -7546,7 +7542,10 @@ mod tests {
         assert_eq!(clip_tips_with_params(&mut graph, &params), (0, 0));
         simplify_graph_with(&mut graph, &params);
         let bridge_node = &graph.nodes[bridge_id as usize];
-        assert!(!bridge_node.is_deleted, "the bridge must survive simplification");
+        assert!(
+            !bridge_node.is_deleted,
+            "the bridge must survive simplification"
+        );
         assert_eq!(bridge_node.kmer_cov, 1100.0);
         assert_eq!(graph.num_active_nodes(), 5);
     }
@@ -7592,8 +7591,14 @@ mod tests {
         };
         assert_eq!(ext.as_slice(), &stub_seq[k..]);
         assert_eq!(rc_ext.as_slice(), &rc_stub[k..]);
-        assert_eq!(cov_acc, expected_k2_acc, "fork -> dead-end walk over the k+2 stub");
-        assert_eq!(rc_cov_acc, expected_k2_acc, "dead-end -> fork walk over the k+2 stub");
+        assert_eq!(
+            cov_acc, expected_k2_acc,
+            "fork -> dead-end walk over the k+2 stub"
+        );
+        assert_eq!(
+            rc_cov_acc, expected_k2_acc,
+            "dead-end -> fork walk over the k+2 stub"
+        );
         assert_eq!(cov_acc.mean(), 7.5);
         assert_eq!(rc_cov_acc.mean(), 7.5);
 
@@ -7650,13 +7655,21 @@ mod tests {
                 assert_eq!(cov_acc.excl_cov_sum, depth * k as u64, "{label} arm");
                 assert_eq!(cov_acc.all_count, (k + 2) as u64, "{label} arm");
                 assert_eq!(cov_acc.all_cov_sum, 2000 + depth * k as u64, "{label} arm");
-                assert_eq!(cov_acc.mean(), depth as f32, "{label} arm must keep its own depth");
+                assert_eq!(
+                    cov_acc.mean(),
+                    depth as f32,
+                    "{label} arm must keep its own depth"
+                );
             }
         }
 
         let graph = build_cdbg::<u64>(&bank, k, Some(2));
         assert_valid_built_graph(&graph);
-        assert_eq!(graph.nodes.len(), 4, "stem unitig, two arms and tail unitig");
+        assert_eq!(
+            graph.nodes.len(),
+            4,
+            "stem unitig, two arms and tail unitig"
+        );
         assert_eq!(
             m6b2_unitig_spelling(&graph, &snp_arm).kmer_cov,
             5.0,

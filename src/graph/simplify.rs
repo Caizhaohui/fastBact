@@ -3776,9 +3776,7 @@ mod tests {
 
     fn m6b1_random_seq(rng: &mut dyn FnMut() -> u64, len: usize) -> Vec<u8> {
         const ALPHABET: [u8; 4] = [b'A', b'C', b'G', b'T'];
-        (0..len)
-            .map(|_| ALPHABET[(rng() % 4) as usize])
-            .collect()
+        (0..len).map(|_| ALPHABET[(rng() % 4) as usize]).collect()
     }
 
     fn m6b1_substitution(rng: &mut dyn FnMut() -> u64, base: u8) -> u8 {
@@ -3812,10 +3810,8 @@ mod tests {
             if rng() % 3 == 0 {
                 link_dir(graph, from, to, ov, support);
             } else {
-                graph.nodes[src as usize].add_edge(
-                    from.is_rc(),
-                    GraphEdge::with_support(to, ov, support),
-                );
+                graph.nodes[src as usize]
+                    .add_edge(from.is_rc(), GraphEdge::with_support(to, ov, support));
             }
         }
     }
@@ -3931,7 +3927,11 @@ mod tests {
 
     fn m6b1_assert_same_state(reference: &CdbgGraph, indexed: &CdbgGraph, label: &str) {
         assert_eq!(reference.k, indexed.k, "{label}: k");
-        assert_eq!(reference.nodes.len(), indexed.nodes.len(), "{label}: node count");
+        assert_eq!(
+            reference.nodes.len(),
+            indexed.nodes.len(),
+            "{label}: node count"
+        );
         assert_eq!(
             reference.resolver_state(),
             indexed.resolver_state(),
@@ -3975,7 +3975,10 @@ mod tests {
 
     #[test]
     fn test_m6b1_build_in_neighbors_index_consistency() {
-        assert!(build_in_neighbors(&CdbgGraph::new(31)).is_empty(), "empty graph");
+        assert!(
+            build_in_neighbors(&CdbgGraph::new(31)).is_empty(),
+            "empty graph"
+        );
 
         let mut lone = CdbgGraph::new(31);
         let only = add_len(&mut lone, 100, 1.0);
@@ -4031,7 +4034,10 @@ mod tests {
                     list.windows(2).all(|w| w[0] < w[1]),
                     "seed={seed} dst={dst}: strictly ascending, duplicate-free"
                 );
-                assert!(!list.contains(&(dst as u32)), "seed={seed} dst={dst}: no self entry");
+                assert!(
+                    !list.contains(&(dst as u32)),
+                    "seed={seed} dst={dst}: no self entry"
+                );
                 let expected: Vec<u32> = (0..n as u32)
                     .filter(|&src| src as usize != dst && points_at(&graph, src, dst as u32))
                     .collect();
@@ -4083,7 +4089,9 @@ mod tests {
             let in_nbrs = build_in_neighbors(&graph);
             let n = graph.nodes.len() as u32;
             // Ascending victim order, as in every production deletion loop ...
-            let ascending: Vec<u32> = (0..n).filter(|&id| (id as u64 * 7 + seed) % 3 != 0).collect();
+            let ascending: Vec<u32> = (0..n)
+                .filter(|&id| (id as u64 * 7 + seed) % 3 != 0)
+                .collect();
             // ... and a shuffled order: identity holds per deletion, so the
             // order in which one stale index serves many deletions is moot.
             let mut shuffled = ascending.clone();
@@ -4103,7 +4111,10 @@ mod tests {
                     .iter()
                     .map(|&v| delete_node_indexed(&mut indexed, v, &in_nbrs))
                     .collect();
-                assert_eq!(actual, expected, "seed={seed} order={order}: returned bp sequence");
+                assert_eq!(
+                    actual, expected,
+                    "seed={seed} order={order}: returned bp sequence"
+                );
                 m6b1_assert_same_state(&reference, &indexed, &format!("seed={seed} order={order}"));
             }
         }
@@ -4137,13 +4148,10 @@ mod tests {
         link(&mut tips, branch, spur);
         link(&mut tips, branch, cont);
         link(&mut tips, anchor, cont);
-        let (removed, bp) = m6b1_assert_differential(&tips, "clip_tips_sibling", |g| {
-            clip_tips_sibling(g, &p)
-        });
+        let (removed, bp) =
+            m6b1_assert_differential(&tips, "clip_tips_sibling", |g| clip_tips_sibling(g, &p));
         assert_eq!((removed, bp), (1, 40));
-        m6b1_assert_differential(&tips, "tip fixture / cycle", |g| {
-            simplify_graph_with(g, &p)
-        });
+        m6b1_assert_differential(&tips, "tip fixture / cycle", |g| simplify_graph_with(g, &p));
         let mut noisy_tips = tips.clone();
         m6b1_add_random_edges(&mut noisy_tips, 91);
         let residue = m6b1_legacy_residue(&mut noisy_tips, 92);
@@ -4173,9 +4181,11 @@ mod tests {
         link(&mut ghost_graph, holder, other);
         link_one_way(&mut ghost_graph, holder, victim);
         ghost_graph.nodes[holder as usize].is_deleted = true;
-        m6b1_assert_differential(&ghost_graph, "remove_isolated_edges / deleted holder", |g| {
-            remove_isolated_edges(g, &p)
-        });
+        m6b1_assert_differential(
+            &ghost_graph,
+            "remove_isolated_edges / deleted holder",
+            |g| remove_isolated_edges(g, &p),
+        );
         let mut indexed = ghost_graph.clone();
         remove_isolated_edges(&mut indexed, &p);
         assert!(
@@ -4229,9 +4239,10 @@ mod tests {
         link(&mut two, b2, r2);
         link(&mut two, l2, p2);
         link(&mut two, p2, r2);
-        let (n_two, _) = m6b1_assert_differential(&two, "remove_erroneous_connections / two bridges", |g| {
-            remove_erroneous_connections(g, &p)
-        });
+        let (n_two, _) =
+            m6b1_assert_differential(&two, "remove_erroneous_connections / two bridges", |g| {
+                remove_erroneous_connections(g, &p)
+            });
         assert_eq!(n_two, 2, "one lazily built index must serve both deletions");
     }
 
@@ -4245,7 +4256,11 @@ mod tests {
     fn m6b1_corpus() -> Vec<M6b1Case> {
         let mut cases: Vec<M6b1Case> = Vec::new();
         let mut push = |label: String, graph: CdbgGraph, heavy: bool| {
-            cases.push(M6b1Case { label, graph, heavy });
+            cases.push(M6b1Case {
+                label,
+                graph,
+                heavy,
+            });
         };
 
         let mut tip_fixture = CdbgGraph::new(31);
@@ -4259,8 +4274,7 @@ mod tests {
 
         let (bubble_pop, ..) = bubble(40.0, 4.0);
         let (bubble_refused, ..) = bubble(40.0, 30.0);
-        let (mut ec_fixture, left, _mid, right, _bypass) =
-            bridge_with_bypass(80, 1.5, 40.0, 40.0);
+        let (mut ec_fixture, left, _mid, right, _bypass) = bridge_with_bypass(80, 1.5, 40.0, 40.0);
         protect_flanks(&mut ec_fixture, left, right);
 
         let mut isolated_fixture = CdbgGraph::new(31);
@@ -4310,12 +4324,20 @@ mod tests {
             let mut legacy = base.clone();
             let tips = clip_tips_tracked(&mut legacy).0;
             let pops = pop_bubbles_tracked(&mut legacy).0;
-            push(format!("{name}+legacy_prepass(tips={tips},pops={pops})"), legacy, false);
+            push(
+                format!("{name}+legacy_prepass(tips={tips},pops={pops})"),
+                legacy,
+                false,
+            );
             for seed in [11u64, 22, 33] {
                 let mut noisy = base.clone();
                 m6b1_add_random_edges(&mut noisy, seed);
                 let marked = m6b1_legacy_residue(&mut noisy, seed ^ 0x5EED);
-                push(format!("{name}+noise(seed={seed},residue={marked})"), noisy, false);
+                push(
+                    format!("{name}+noise(seed={seed},residue={marked})"),
+                    noisy,
+                    false,
+                );
             }
         }
 
@@ -4367,9 +4389,8 @@ mod tests {
                     let mut probe = case.graph.clone();
                     probe.set_resolver_state(state);
                     let label = format!("{} state={state:?} variant={vi}", case.label);
-                    let stats = m6b1_assert_differential(&probe, &label, |g| {
-                        simplify_graph_with(g, p)
-                    });
+                    let stats =
+                        m6b1_assert_differential(&probe, &label, |g| simplify_graph_with(g, p));
                     configs += 1;
                     if !case.heavy && state == NeverRun && vi == 0 {
                         // tips, careful bubbles, EC, isolated edges, RDE

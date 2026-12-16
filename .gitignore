@@ -5,7 +5,6 @@ target/
 data/
 benchmark-results/
 benchmark/
-benchmarks/
 scripts/
 shovill/
 shovill-master/

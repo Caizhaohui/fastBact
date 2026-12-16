@@ -109,9 +109,9 @@ pub fn parse_and_validate_kmers(spec: &str) -> Result<Vec<usize>, String> {
 #[command(
     name = "fastBact",
     author = "fastBact Developers",
-    version = "0.1.0",
     about = "Ultra-fast bacterial short-read genome assembler fusing Shovill and SPAdes"
 )]
+#[command(version)]
 pub struct Cli {
     /// Forward paired-end reads (FASTQ, optionally gzipped)
     #[arg(short = '1', long = "r1", required = true)]

@@ -1,4 +1,7 @@
 # M1A-08 (FB-AUD-022.3): Continuous Integration workflow.
+# M9A-02 (FB-V020-02, FB-V020-17): pinned primary Rust toolchain 1.89.0 plus a
+# `stable` compatibility channel, `--locked` on every Cargo command, runner
+# OS/arch and toolchain version logging.
 #
 # Runs the exact locally-verified gate set on every push and pull request:
 # a repo-wide format check, clippy across all targets, the full test
@@ -6,19 +9,11 @@
 # integration tests, which include the F23/C0-02R gate suites), and a
 # clean release build. Any test failure fails the build.
 #
-# FORMAT NOTE (Repair 3, M1A-REV M1A-08): the whole repository is now
-# rustfmt-formatted. During Repair 3 the previously unformatted frozen-A3
-# files (src/resolve/*.rs, src/common/bitseq.rs, src/graph/cdbg.rs,
-# src/polish/output.rs, tests/test_c0_02r_*.rs, src/bin/*.rs, ...) were
-# formatted with `cargo fmt`; those changes are formatting-only and do
-# not alter decision semantics (the F23 prospective freeze governs
-# resolver semantics, not whitespace). The format gate is therefore
-# repo-wide: `cargo fmt --check`.
-#
-# RELEASE TESTS (Repair 3): `cargo test --release --lib` and
-# `cargo test --release --tests` mirror the qfree verification runs and
-# catch optimizations-only failures (e.g. release-only UB) that debug
-# profiles can mask.
+# G5 REMOTE CI STATUS: PENDING_REMOTE_CI_PUSH.
+# M9A performs no git push and no tag; this workflow is authored and
+# validated locally on Slurm `qfree` but has not yet executed on GitHub
+# Actions. Remote G5 remains PENDING_REMOTE_CI_PUSH until a later
+# authorized push.
 #
 # NOTE: on the HPC cluster these same commands must run on Slurm `qfree`
 # compute nodes, never on login nodes. This workflow only executes on
@@ -35,16 +30,32 @@ env:
 
 jobs:
   test:
-    name: fmt, clippy, tests (debug+release), release build
+    name: fmt, clippy, tests (debug+release), release build (${{ matrix.toolchain }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - channel: primary
+            toolchain: "1.89.0"
+          - channel: compatibility
+            toolchain: stable
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain (stable, rustfmt + clippy)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (${{ matrix.toolchain }}, rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ matrix.toolchain }}
           components: rustfmt, clippy
+
+      - name: Print runner OS/arch and toolchain versions
+        run: |
+          uname -a
+          echo "RUNNER_OS=${RUNNER_OS} RUNNER_ARCH=${RUNNER_ARCH}"
+          rustc -Vv
+          cargo -V
 
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2
@@ -52,20 +63,20 @@ jobs:
       - name: Format check (repo-wide)
         run: cargo fmt --check
 
-      - name: Clippy (all targets)
-        run: cargo clippy --all-targets
+      - name: Clippy (all targets, locked)
+        run: cargo clippy --locked --all-targets
 
-      - name: Library unit tests (debug)
-        run: cargo test --lib
+      - name: Library unit tests (debug, locked)
+        run: cargo test --locked --lib
 
-      - name: Integration & F23 gate tests (debug)
-        run: cargo test --tests
+      - name: Integration & F23 gate tests (debug, locked)
+        run: cargo test --locked --tests
 
-      - name: Library unit tests (release)
-        run: cargo test --release --lib
+      - name: Library unit tests (release, locked)
+        run: cargo test --locked --release --lib
 
-      - name: Integration & F23 gate tests (release)
-        run: cargo test --release --tests
+      - name: Integration & F23 gate tests (release, locked)
+        run: cargo test --locked --release --tests
 
-      - name: Release build
-        run: cargo build --release
+      - name: Release build (locked)
+        run: cargo build --locked --release --bin fastBact

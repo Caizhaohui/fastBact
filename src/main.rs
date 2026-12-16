@@ -81,7 +81,10 @@ fn main() -> Result<()> {
 
     let args = Cli::parse();
 
-    info!("=== fastBact v0.1.0 (Rust Bacterial Genome Assembler) ===");
+    info!(
+        "=== fastBact v{} (Rust Bacterial Genome Assembler) ===",
+        env!("CARGO_PKG_VERSION")
+    );
     info!("R1: {:?}", args.r1);
     info!("R2: {:?}", args.r2);
     info!("Outdir: {:?}", args.outdir);
@@ -767,7 +770,7 @@ fn main() -> Result<()> {
     info!("  Total Assembled Length: {} bp", total_len);
     info!("  Longest Contig: {} bp", max_len);
     info!("  N50: {} bp", n50);
-    info!("  Circular Plasmids: {}", circular_count);
+    info!("  Circular Contigs: {}", circular_count);
     info!("  Subsampling Enabled: {}", subsampling_enabled);
     info!("  Subsampling Reason: {}", subsampling_reason);
     info!("  Actual Input Pairs: {}", ingest_stats.input_read_pairs);
