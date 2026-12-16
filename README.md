@@ -31,8 +31,8 @@
 
 High-throughput short-read sequencing (Illumina PE150) remains widely used for bacterial surveillance, clinical epidemiology, and microbial genomics. Existing assemblers span a range of runtime, memory, and contiguity trade-offs:
 
-- **SPAdes / Unicycler**: strong contiguity and repeat handling, with higher runtime and peak memory in the evaluated panels (median peak RSS 5.12–5.19 GiB in the 27-isolate cross-species panel).
-- **SKESA / MegaHit**: fast execution with differing contiguity/memory trade-offs (SKESA median peak RSS 10.13 GiB in the same panel).
+- **SPAdes / Unicycler**: strong contiguity and repeat handling, with higher runtime and peak memory in the evaluated panels. In the PRCA-v2 27-isolate `POOLED27` panel, median peak RSS was 5.12 GiB for SPAdes and Shovill and 10.13 GiB for SKESA (`10.128 GiB`). Unicycler 0.5.1 is compared only on the historical `B4` subset (`n = 13`, **not** the 27-isolate panel), where its median peak RSS was 5.13 GiB (`5.126 GiB`). In the M7 16-strain panel, median peak RSS was 5.12–5.19 GiB for Shovill–SPAdes (Shovill `5.122 GiB`, SPAdes `5.192 GiB`) and 10.12 GiB for SKESA (`10.121 GiB`).
+- **SKESA / MegaHit**: fast execution with differing contiguity/memory trade-offs (SKESA median peak RSS 10.13 GiB in PRCA-v2 `POOLED27`; 10.12 GiB in the M7 16-strain panel).
 - **Shovill wrapper**: combines multiple external tools (including SPAdes and read preprocessing) behind a wrapper.
 
 **fastBact** is a pure Rust native executable that integrates read preprocessing, compacted de Bruijn graph construction, conservative paired-end repeat resolution, and consensus polishing without external aligner or assembler runtime dependencies. On the frozen release candidate evaluated in the M7 16-strain panel (`--read-correction off`, 8 CPUs / 16 GiB per run), median peak RSS was **1.186 GiB** (max **1.663 GiB**) and median wall-clock time was **375.5 s** (max **519 s**), while median genome fraction was **98.1815%** and median NGA50 was **75,065 bp**. See [Benchmark & Performance](#-benchmark--performance-性能测试与竞品对比) and the sanitized reproducible artifacts in [`benchmarks/`](benchmarks/README.md) for exact scope, trade-offs, and limitations.
@@ -154,7 +154,7 @@ Scope and trade-offs: on this panel fastBact was non-dominated on the 10-metric 
 
 ### 2. PRCA-v2 Cross-Species Panel (27 strains, 2026-12-15)
 
-`PRCA-v2` was accepted `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS`: 27 strains (25 unique BioSamples; `POOLED27` includes a shared-BioSample note), frozen binary `edaab15e`, `--read-correction off`, 8 CPUs / 16 GiB. Medians over `POOLED27`: NGA50 `64,509.5 bp`, N50 `66,337 bp`, contigs ≥500 bp `175`, GF `97.568%`, peak RSS `1.06 GiB`, wall time `195.35 s`. Limitations: `ERR351267` uses a heterologous reference (unfiltered alignment coverage `92.851%`; excluded from `POOLED26` structural aggregation); Unicycler comparison scope limited to historical B4 (`n=13`); compute accounting distinguishes `10.7931` newly incurred CPU-hours from `19.2533` cumulative CPU-hours including reused M6B-3 runs. Structural regressions are disclosed below.
+`PRCA-v2` was accepted `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS`: 27 strains (25 unique BioSamples; `POOLED27` includes a shared-BioSample note), frozen binary `edaab15e`, `--read-correction off`, 8 CPUs / 16 GiB. Medians over `POOLED27`: NGA50 `64,509.5 bp`, N50 `66,337 bp`, contigs ≥500 bp `175`, GF `97.568%`, peak RSS `1.06 GiB`, wall time `195.35 s`. Limitations: `ERR351267` uses a heterologous reference (unfiltered alignment coverage `92.851%`; excluded from `POOLED26` structural aggregation); Unicycler 0.5.1 comparison scope is strictly limited to the historical `B4` subset (`n = 13`), **not** the 27-isolate panel; compute accounting distinguishes `10.7931` newly incurred CPU-hours from `19.2533` cumulative CPU-hours including reused M6B-3 runs. Structural regressions are disclosed below.
 
 ### 3. Core Changes in v0.2.1
 
@@ -214,11 +214,13 @@ Release assets reference `fastBact-v0.2.1-linux-x86_64.tar.gz` with `SHA256SUMS`
 fastBact -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -o assembly_out
 ```
 
-Results: `assembly_out/contigs.fa` and `assembly_out/assembly_graph.gfa`. Logs are emitted to stderr; capture them with shell redirection:
+Results: `assembly_out/contigs.fa` and `assembly_out/assembly_graph.gfa`. Startup and progress logs are emitted to stdout and stderr. Create the output directory first and capture both streams (with `set -o pipefail` so the pipeline preserves `fastBact`'s exit code):
 
 ```bash
+mkdir -p assembly_out
+set -o pipefail
 fastBact -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -o assembly_out \
-  > assembly_out/fastbact.stdout.log 2> assembly_out/fastbact.log
+  2>&1 | tee assembly_out/fastbact.log
 ```
 
 ### 2. Multi-threaded Assembly (多线程加速)
@@ -304,7 +306,7 @@ After execution, the output directory contains:
 | `contigs.fa` | Final curated bacterial contigs in FASTA format. |
 | `assembly_graph.gfa` | Assembly graph in GFA v1.0 format. |
 
-The assembly log is printed to stderr (use shell redirection such as `2> fastbact.log` to save it); it includes read trimming statistics, estimated genome size, k-mer metrics, peak RSS, and timing.
+The assembly log is printed to stdout and stderr (create the output directory first and capture both streams, e.g. `mkdir -p assembly_out && set -o pipefail && fastBact ... -o assembly_out 2>&1 | tee assembly_out/fastbact.log`); it includes read trimming statistics, estimated genome size, k-mer metrics, peak RSS, and timing.
 
 Contig FASTA headers follow standard conventions:
 ```fasta
@@ -318,7 +320,7 @@ CGGCTA...
 
 ## 🧪 Testing & Quality Gates (自动化测试)
 
-Run the locked test suite (441 tests: 440 existing tests plus the M9A version-consistency integration test):
+Run the locked test suite (debug: 441 tests = 440 existing tests plus the M9A version-consistency integration test; release: 440 tests because one existing `#[cfg(debug_assertions)]` library test is compiled out in release, while the new integration test passes in both profiles):
 
 ```bash
 cargo fmt --check
