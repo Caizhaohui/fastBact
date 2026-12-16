@@ -2599,18 +2599,91 @@ fn probe_directed_cycle<K: KmerInt>(
     }
 }
 
+/// A k-mer is exclusive to the unitig spelling it when no other unitig can
+/// share it, i.e. when it is not a fork: `in_deg <= 1 && out_deg <= 1`.
+/// In- and out-degree swap under reverse complement, so the canonical forward
+/// mask answers for both orientations.
+#[inline(always)]
+fn is_exclusive_kmer(mask: u8) -> bool {
+    (mask & 0x0F).count_ones() <= 1 && ((mask >> 4) & 0x0F).count_ones() <= 1
+}
+
+/// Per-unitig k-mer coverage accumulators filled by `walk_linear_extension`
+/// (M6B-2).
+///
+/// A walked unitig spells `1 + ext.len()` k-mers: its start k-mer, every
+/// internal 1-in/1-out k-mer, and the terminal k-mer reached by the last
+/// appended base. Only the *exclusive* k-mers ([`is_exclusive_kmer`]:
+/// internal k-mers plus non-branching dead-end endpoints) describe the
+/// unitig's own depth. A fork k-mer is shared by every unitig meeting at it,
+/// so its depth says nothing about any single one of them; it is kept only in
+/// the full-path `all_*` sums, the fallback for a unitig that owns no
+/// exclusive k-mer at all (a `k + 1` `fork -> fork` bridge).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UnitigCovAcc {
+    excl_cov_sum: u64,
+    excl_count: u64,
+    all_cov_sum: u64,
+    all_count: u64,
+}
+
+impl UnitigCovAcc {
+    /// Records one spelled k-mer of coverage `cov`.
+    #[inline(always)]
+    fn push(&mut self, cov: u16, exclusive: bool) {
+        if exclusive {
+            self.excl_cov_sum += cov as u64;
+            self.excl_count += 1;
+        }
+        self.all_cov_sum += cov as u64;
+        self.all_count += 1;
+    }
+
+    /// Folds in the accumulators of a second walk over the same unitig (the
+    /// backward extension of a residual linear path).
+    #[inline(always)]
+    fn merge(&mut self, other: &Self) {
+        self.excl_cov_sum += other.excl_cov_sum;
+        self.excl_count += other.excl_count;
+        self.all_cov_sum += other.all_cov_sum;
+        self.all_count += other.all_count;
+    }
+
+    /// Mean k-mer coverage: over the exclusive k-mers when the unitig has
+    /// any, otherwise over the full path. Never divides by zero; an empty
+    /// accumulator yields `0.0`, which the callers' `.max(1.0)` floor turns
+    /// into the historical `1.0` default.
+    fn mean(&self) -> f32 {
+        if self.excl_count > 0 {
+            self.excl_cov_sum as f32 / self.excl_count as f32
+        } else if self.all_count > 0 {
+            self.all_cov_sum as f32 / self.all_count as f32
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Extends linearly forward from `(start_dir, first_b)` after marking that
 /// initial transition and its twin, stopping at any boundary, missing node, or
-/// already-visited transition. Returns appended bases, summed coverage,
-/// k-mer count (excluding the initial `start_dir` k-mer unless `include_start`
-/// is set), and whether any walked transition connected two prior-contig k-mers.
+/// already-visited transition. Returns appended bases, per-k-mer coverage
+/// accumulators, and whether any walked transition connected two prior-contig
+/// k-mers.
+///
+/// Coverage accounting is direction-symmetric (M6B-2). Every k-mer the walked
+/// path spells is recorded in `all_*`: the start k-mer (only when
+/// `include_start` is set; the residual backward walk leaves it to the forward
+/// walk that already counted it), each internal k-mer, and the terminal k-mer
+/// at the boundary where the walk stops. Only non-branching k-mers also feed
+/// `excl_*`; shared fork k-mers never do, so a dead-end stub reports its own
+/// depth whether it was walked from the fork or from the dead end.
 fn walk_linear_extension<K: KmerInt>(
     shards: &mut [SortedSolidKmerShard<K>],
     k: usize,
     start_dir: DirKmer<K>,
     first_b: u8,
     include_start: bool,
-) -> (Vec<u8>, u64, u64, bool) {
+) -> (Vec<u8>, UnitigCovAcc, bool) {
     let s_u = shard_idx(start_dir.kmer);
     let node_u = *shards[s_u].get(&start_dir.kmer).unwrap();
     let edge_bit_u = if !start_dir.is_rc {
@@ -2652,8 +2725,10 @@ fn walk_linear_extension<K: KmerInt>(
         2 => b'G',
         _ => b'T',
     });
-    let mut total_cov = if include_start { node_u.cov as u64 } else { 0 };
-    let mut cov_points = if include_start { 1u64 } else { 0 };
+    let mut cov_acc = UnitigCovAcc::default();
+    if include_start {
+        cov_acc.push(node_u.cov, is_exclusive_kmer(node_u.mask));
+    }
 
     loop {
         let s_c = shard_idx(curr.kmer);
@@ -2671,9 +2746,16 @@ fn walk_linear_extension<K: KmerInt>(
         } else {
             n_c.mask & 0x0F
         };
-        if c_in_mask.count_ones() == 1 && c_out_mask.count_ones() == 1 {
+        let in_deg = c_in_mask.count_ones();
+        let out_deg = c_out_mask.count_ones();
+        if in_deg == 1 && out_deg == 1 {
             let next_b = c_out_mask.trailing_zeros() as u8;
             let edge_bit = if !curr.is_rc { next_b } else { next_b + 4 };
+            // Internal k-mers are exclusive to this unitig. The base appended
+            // for the previous transition already spells `curr`, so it counts
+            // whether the walk continues through it or stops at its
+            // already-visited outgoing edge.
+            cov_acc.push(n_c.cov, true);
             if (n_c.visited & (1 << edge_bit)) != 0 {
                 break;
             }
@@ -2709,16 +2791,18 @@ fn walk_linear_extension<K: KmerInt>(
                 2 => b'G',
                 _ => b'T',
             });
-            total_cov += n_c.cov as u64;
-            cov_points += 1;
 
             curr = next_curr;
         } else {
+            // `curr` is the terminal k-mer at a branch or dead-end boundary.
+            // It is spelled by the last appended base and therefore belongs
+            // to the path: a dead end is exclusive, a fork k-mer is shared.
+            cov_acc.push(n_c.cov, in_deg <= 1 && out_deg <= 1);
             break;
         }
     }
 
-    (ext, total_cov, cov_points, has_prior)
+    (ext, cov_acc, has_prior)
 }
 
 /// Recovers any representable linear paths remaining unvisited after failed
@@ -2755,7 +2839,7 @@ fn walk_residual_linear<K: KmerInt>(
                     if is_rc {
                         center = reverse_complement_ascii(&center);
                     }
-                    let (fwd_ext, mut total_cov, mut cov_points, mut has_prior) =
+                    let (fwd_ext, mut cov_acc, mut has_prior) =
                         walk_linear_extension(shards, k, u, b, true);
 
                     // If the starting k-mer also has an unvisited incoming 1-in/1-out
@@ -2780,11 +2864,10 @@ fn walk_residual_linear<K: KmerInt>(
                         if rev_in.count_ones() == 1 && rev_out.count_ones() == 1 {
                             let back_b = rev_out.trailing_zeros() as u8;
                             if (rev_vis & (1 << back_b)) == 0 {
-                                let (back_ext, b_cov, b_pts, back_prior) =
+                                let (back_ext, back_acc, back_prior) =
                                     walk_linear_extension(shards, k, u.twin(), back_b, false);
                                 prefix = reverse_complement_ascii(&back_ext);
-                                total_cov += b_cov;
-                                cov_points += b_pts;
+                                cov_acc.merge(&back_acc);
                                 has_prior |= back_prior;
                             }
                         }
@@ -2800,7 +2883,7 @@ fn walk_residual_linear<K: KmerInt>(
                     raw_unitigs.push(RawUnitig {
                         ordinal,
                         seq: canonicalize_linear_seq(path_seq),
-                        cov: (total_cov as f32 / cov_points.max(1) as f32).max(1.0),
+                        cov: cov_acc.mean().max(1.0),
                         is_circular: false,
                         is_prior_contig: has_prior,
                         closure_support: 0,
@@ -3522,12 +3605,12 @@ fn build_cdbg_with_recount_config<K: KmerInt>(
                 if u.is_rc {
                     path_seq = reverse_complement_ascii(&path_seq);
                 }
-                let (ext, total_cov, cov_points, has_prior) =
+                let (ext, cov_acc, has_prior) =
                     walk_linear_extension(&mut shards, k, u, b, true);
                 path_seq.extend_from_slice(&ext);
 
                 let final_seq = canonicalize_linear_seq(path_seq);
-                let cov = (total_cov as f32 / cov_points as f32).max(1.0);
+                let cov = cov_acc.mean().max(1.0);
                 let ordinal = raw_unitigs.len();
                 raw_unitigs.push(RawUnitig {
                     ordinal,
@@ -3643,6 +3726,7 @@ mod tests {
     use crate::common::kmer::KmerInt;
     use crate::common::sketch::splitmix64;
     use crate::graph::cdbg::{CdbgGraph, DirUnitigId, GraphEdge};
+    use crate::graph::simplify::{clip_tips_with_params, simplify_graph_with, SimplifyParams};
     use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
@@ -7163,5 +7247,425 @@ mod tests {
                 est
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // M6B-2: exclusive k-mer coverage of linear unitigs.
+    //
+    // `walk_linear_extension` used to seed the unitig mean with the start
+    // k-mer and to drop the terminal one. A `k+1` stub therefore reported the
+    // shared fork depth when the compaction pass happened to start at the fork
+    // and its own depth when it started at the dead end. The fixtures below
+    // freeze real read banks into solid shards with exact per-k-mer depths and
+    // pin the walk direction explicitly.
+    // ------------------------------------------------------------------
+
+    /// `ReadBank` holding `copies` identical reads of each molecule.
+    fn m6b2_bank(molecules: &[(&[u8], usize)]) -> ReadBank {
+        let mut bank = ReadBank::new();
+        for &(molecule, copies) in molecules {
+            for _ in 0..copies {
+                bank.merged_reads.push_seq(molecule);
+            }
+        }
+        bank
+    }
+
+    /// Frozen coverage of the solid k-mer `seq` after a real accumulate pass.
+    /// A k-mer internal to a read is observed twice and a read-end k-mer once;
+    /// freezing halves the observation count.
+    fn m6b2_frozen_kmer_cov(bank: &ReadBank, k: usize, seq: &[u8]) -> u16 {
+        let shards = accumulate_solid_shards::<u64>(bank, &[], k, Some(2), None);
+        let (can, _) = <u64 as KmerInt>::from_ascii(seq).canonical(k);
+        shards[shard_idx(can)].get(&can).expect("k-mer must be solid").cov
+    }
+
+    /// The stored `DirKmer` that spells `seq` forward.
+    fn m6b2_dir_kmer(seq: &[u8]) -> DirKmer<u64> {
+        let (can, is_rc) = <u64 as KmerInt>::from_ascii(seq).canonical(seq.len());
+        DirKmer::new(can, is_rc)
+    }
+
+    /// `walk_linear_extension` over freshly frozen shards, started at `start`
+    /// (spelled forward) and leaving through the lane for 2-bit `next_base`.
+    fn m6b2_directed_walk(
+        bank: &ReadBank,
+        k: usize,
+        start: &[u8],
+        next_base: u8,
+    ) -> (Vec<u8>, UnitigCovAcc) {
+        let mut shards = accumulate_solid_shards::<u64>(bank, &[], k, Some(2), None);
+        let (ext, cov_acc, _) =
+            walk_linear_extension(&mut shards, k, m6b2_dir_kmer(start), next_base, true);
+        (ext, cov_acc)
+    }
+
+    /// Order in which the compaction pass of `build_cdbg_with_recount_config`
+    /// (step 4) reaches boundary k-mers: shards by index, k-mers in `Ord`
+    /// order, `+` before `-`. A unitig is spelled from whichever of its two
+    /// boundary ends is reached first, which is what decides the walk
+    /// direction of a stub.
+    fn m6b2_boundary_reach_order(dir: DirKmer<u64>) -> (usize, u64, bool) {
+        (shard_idx(dir.kmer), dir.kmer, dir.is_rc)
+    }
+
+    /// The live unitig spelling `seq` (either strand), found independently of
+    /// node IDs.
+    fn m6b2_unitig_spelling<'a>(graph: &'a CdbgGraph, seq: &[u8]) -> &'a UnitigNode {
+        let canonical = canonicalize_linear_seq(seq.to_vec());
+        graph
+            .nodes
+            .iter()
+            .find(|node| !node.is_deleted && graph.get_unitig_seq(node.id) == canonical)
+            .unwrap_or_else(|| {
+                panic!("no live unitig spells {}", String::from_utf8_lossy(seq))
+            })
+    }
+
+    /// Deep backbone `<stem><G><tail>` (990 reads) plus a `k+1` dead-end stub
+    /// `<stem><T>` (10 reads that end one base after the shared fork k-mer).
+    /// The fork `C` is internal to all 1000 reads; the dead end `D` is the last
+    /// k-mer of the 10 stub reads. They freeze at `C = 1000` and `D = 5`.
+    struct M6b2K1Stub {
+        bank: ReadBank,
+        stem_len: usize,
+        backbone: Vec<u8>,
+        stub: Vec<u8>,
+    }
+
+    fn m6b2_k1_stub(seed: u64) -> M6b2K1Stub {
+        let stem = dna_seq(200, seed);
+        let mut backbone = stem.clone();
+        backbone.push(b'G');
+        backbone.extend_from_slice(&dna_seq(200, seed ^ 0x5EED_5EED));
+        let mut stub = stem;
+        stub.push(b'T');
+        M6b2K1Stub {
+            bank: m6b2_bank(&[(&backbone, 990), (&stub, 10)]),
+            stem_len: 200,
+            backbone,
+            stub,
+        }
+    }
+
+    #[test]
+    fn test_m6b2_direction_symmetry_k1_stub_reports_dead_end_only_and_is_clipped() {
+        // M6B-2 direction symmetry. A `k+1` stub owns exactly one k-mer, its
+        // dead end. Pre-fix, a walk from the fork reported the fork alone
+        // (`C = 1000`) and a walk from the dead end the dead end alone
+        // (`D = 5`), so the same unitig was kept or clipped depending on
+        // which boundary the compaction pass reached first.
+        let k = 21;
+        let two_bit = |base: u8| ASCII_TO_2BIT[base as usize];
+
+        // One fixture per walk direction (index 0: the dead end is reached
+        // first, index 1: the fork is reached first).
+        let mut drawn: [Option<M6b2K1Stub>; 2] = [None, None];
+        for attempt in 0..64u64 {
+            let fx = m6b2_k1_stub(0x6B02_0001 + attempt);
+            let plus = &fx.stub[fx.stub.len() - k - 1..];
+            let fork_first = m6b2_boundary_reach_order(m6b2_dir_kmer(&plus[..k]))
+                < m6b2_boundary_reach_order(m6b2_dir_kmer(&plus[1..]).twin());
+            let slot = &mut drawn[usize::from(fork_first)];
+            if slot.is_none() {
+                assert_eq!(
+                    (
+                        m6b2_frozen_kmer_cov(&fx.bank, k, &plus[..k]),
+                        m6b2_frozen_kmer_cov(&fx.bank, k, &plus[1..]),
+                    ),
+                    (1000, 5),
+                    "fixture must freeze fork C = 1000 and dead-end D = 5"
+                );
+                *slot = Some(fx);
+            }
+            if drawn.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        let [dead_end_first, fork_first] = drawn;
+        let dead_end_first = dead_end_first
+            .expect("a stub walked dead-end -> fork must be drawable");
+        let fork_first = fork_first.expect("a stub walked fork -> dead-end must be drawable");
+
+        // (a) The walk itself, started at either end of the same stub on
+        //     fresh frozen shards. On the - strand the stub is `A + rc(C)`,
+        //     so its dead end is the start k-mer.
+        let plus = &fork_first.stub[fork_first.stub.len() - k - 1..];
+        let minus = reverse_complement_ascii(plus);
+        let from_fork = m6b2_directed_walk(&fork_first.bank, k, &plus[..k], two_bit(plus[k]));
+        let from_dead_end =
+            m6b2_directed_walk(&fork_first.bank, k, &minus[..k], two_bit(minus[k]));
+        let dead_end_only = UnitigCovAcc {
+            excl_cov_sum: 5,
+            excl_count: 1,
+            all_cov_sum: 1005,
+            all_count: 2,
+        };
+        assert_eq!(from_fork.0.as_slice(), &plus[k..]);
+        assert_eq!(from_dead_end.0.as_slice(), &minus[k..]);
+        assert_eq!(from_fork.1, dead_end_only, "fork -> dead-end walk");
+        assert_eq!(from_dead_end.1, dead_end_only, "dead-end -> fork walk");
+        assert_eq!(from_fork.1.mean(), 5.0);
+        assert_eq!(from_dead_end.1.mean(), 5.0);
+
+        // (b) The built graph and the sibling tip test (`2 * tip_cov < alt`).
+        let params = SimplifyParams::default();
+        assert!(params.use_sibling_tip_test);
+        assert_eq!(params.tip_relative_coverage, 2.0);
+        let mut reported = Vec::new();
+        for (label, fx) in [
+            ("dead-end -> fork", &dead_end_first),
+            ("fork -> dead-end", &fork_first),
+        ] {
+            let plus = &fx.stub[fx.stub.len() - k - 1..];
+            let mut graph = build_cdbg::<u64>(&fx.bank, k, Some(2));
+            assert_valid_built_graph(&graph);
+            assert_eq!(
+                graph.nodes.len(),
+                3,
+                "{label}: stem unitig, stub and backbone continuation"
+            );
+
+            let stub = m6b2_unitig_spelling(&graph, plus);
+            assert_eq!(stub.seq_len, (k + 1) as u32, "{label}");
+            assert_eq!(
+                stub.kmer_cov, 5.0,
+                "{label}: the stub must report its own depth, never the shared fork depth"
+            );
+            reported.push(stub.kmer_cov);
+
+            // The alternative continuation out of the same fork stays at
+            // backbone depth: 200 internal tail k-mers at 990 plus the
+            // read-end k-mer at 495, over 201 exclusive k-mers.
+            let continuation =
+                m6b2_unitig_spelling(&graph, &fx.backbone[fx.stem_len - k..]);
+            let expected = ((200 * 990 + 495) as f32) / 201.0;
+            assert!(
+                (continuation.kmer_cov - expected).abs() < 1e-3,
+                "{label}: continuation coverage {} != {expected}",
+                continuation.kmer_cov
+            );
+
+            let stub_id = stub.id;
+            let (removed, bp) = clip_tips_with_params(&mut graph, &params);
+            assert_eq!(
+                (removed, bp),
+                (1, k + 1),
+                "{label}: 2 * 5.0 < {expected} must clip exactly the stub"
+            );
+            assert!(graph.nodes[stub_id as usize].is_deleted, "{label}");
+            assert_eq!(graph.num_active_nodes(), 2, "{label}");
+        }
+        assert_eq!(reported, [5.0, 5.0]);
+    }
+
+    #[test]
+    fn test_m6b2_fork_to_fork_bridge_falls_back_to_full_path_mean() {
+        // M6B-2 fallback. `<stem><G><tail>` (990 reads) and the shallow arm
+        // `<stem><T><C1[1..]><G><tail>` (10 reads) form a bubble whose short
+        // arm is the `k+1` bridge `C1 -> C2`. A third molecule
+        // `<lead><b><C1[1..]><G><tail>` (200 reads, `b != C1[0]`) enters `C2`
+        // without passing `C1`, so the two forks freeze at different depths
+        // (`C1 = 1000`, `C2 = 1200`). Both ends of the bridge are forks: it
+        // owns no exclusive k-mer and must take the full-path mean.
+        let k = 21;
+        let two_bit = |base: u8| ASCII_TO_2BIT[base as usize];
+        let stem = dna_seq(200, 0x6B02_0011);
+        let tail = dna_seq(200, 0x6B02_0012);
+        let c1 = stem[stem.len() - k..].to_vec();
+        let mut main = stem.clone();
+        main.push(b'G');
+        main.extend_from_slice(&tail);
+        let mut alt = stem.clone();
+        alt.push(b'T');
+        alt.extend_from_slice(&c1[1..]);
+        alt.push(b'G');
+        alt.extend_from_slice(&tail);
+        let join = *b"ACGT".iter().find(|&&b| b != c1[0]).expect("four bases");
+        let mut extra = dna_seq(150, 0x6B02_0013);
+        extra.push(join);
+        extra.extend_from_slice(&c1[1..]);
+        extra.push(b'G');
+        extra.extend_from_slice(&tail);
+        let bank = m6b2_bank(&[(&main, 990), (&alt, 10), (&extra, 200)]);
+
+        let bridge = main[stem.len() - k..stem.len() + 1].to_vec();
+        let rc_bridge = reverse_complement_ascii(&bridge);
+        assert_eq!(m6b2_frozen_kmer_cov(&bank, k, &bridge[..k]), 1000);
+        assert_eq!(m6b2_frozen_kmer_cov(&bank, k, &bridge[1..]), 1200);
+
+        // (a) The walk, started at either fork: no exclusive k-mer, both fork
+        //     k-mers in the full-path sum, a finite two-k-mer mean.
+        for (label, spelled) in [("C1 -> C2", &bridge), ("C2 -> C1", &rc_bridge)] {
+            let (ext, cov_acc) =
+                m6b2_directed_walk(&bank, k, &spelled[..k], two_bit(spelled[k]));
+            assert_eq!(ext.as_slice(), &spelled[k..], "{label}");
+            assert_eq!(
+                cov_acc.excl_count,
+                0,
+                "{label}: fork -> fork owns no exclusive k-mer"
+            );
+            assert_eq!(cov_acc.excl_cov_sum, 0, "{label}");
+            assert_eq!(cov_acc.all_count, 2, "{label}");
+            assert_eq!(cov_acc.all_cov_sum, 2200, "{label}");
+            assert_eq!(cov_acc.mean(), 1100.0, "{label}");
+        }
+        // Never a division by zero: an accumulator without any spelled k-mer
+        // stays finite and is floored to the historical 1.0 by the callers.
+        assert_eq!(UnitigCovAcc::default().mean(), 0.0);
+        assert_eq!(UnitigCovAcc::default().mean().max(1.0), 1.0);
+
+        // (b) The built graph: the bridge is an internal edge at full-path
+        //     depth that neither the sibling tip test nor the complete isolate
+        //     simplification cycle prunes.
+        let arm = alt[stem.len() - k..stem.len() + k + 1].to_vec();
+        let mut graph = build_cdbg::<u64>(&bank, k, Some(2));
+        assert_valid_built_graph(&graph);
+        assert_eq!(
+            graph.nodes.len(),
+            5,
+            "stem unitig, bridge, long arm, joining unitig and tail unitig"
+        );
+        let bridge_id = m6b2_unitig_spelling(&graph, &bridge).id;
+        {
+            let node = &graph.nodes[bridge_id as usize];
+            assert_eq!(node.seq_len, (k + 1) as u32);
+            assert!(
+                !node.edges_fwd.is_empty() && !node.edges_rev.is_empty(),
+                "the bridge is an internal edge, not a dead end"
+            );
+            assert_eq!(node.kmer_cov, 1100.0);
+        }
+        assert_eq!(
+            m6b2_unitig_spelling(&graph, &arm).kmer_cov,
+            10.0,
+            "the long arm keeps its own depth"
+        );
+
+        let params = SimplifyParams::default();
+        assert_eq!(clip_tips_with_params(&mut graph, &params), (0, 0));
+        simplify_graph_with(&mut graph, &params);
+        let bridge_node = &graph.nodes[bridge_id as usize];
+        assert!(!bridge_node.is_deleted, "the bridge must survive simplification");
+        assert_eq!(bridge_node.kmer_cov, 1100.0);
+        assert_eq!(graph.num_active_nodes(), 5);
+    }
+
+    #[test]
+    fn test_m6b2_exclusive_cov_ignores_fork_depth_for_k2_stub_and_snp_bubble_arm() {
+        // M6B-2 contamination. Both fixtures hang shallow sequence off a
+        // 1000x fork k-mer `C`; only the k-mers the shallow unitig owns may
+        // enter its coverage.
+        let k = 21;
+        let two_bit = |base: u8| ASCII_TO_2BIT[base as usize];
+
+        // (a) `k+2` stub: `<stem><TA>` (10 reads) leaves two k-mers after the
+        //     fork. The first is internal to the stub reads (depth 10) and the
+        //     dead end is their last k-mer (depth 5). Pre-fix the mean was
+        //     seeded with the fork: `(1000 + 10) / 2 = 505`.
+        let stem = dna_seq(200, 0x6B02_0021);
+        let mut backbone = stem.clone();
+        backbone.push(b'G');
+        backbone.extend_from_slice(&dna_seq(200, 0x6B02_0022));
+        let mut stub = stem;
+        stub.extend_from_slice(b"TA");
+        let bank = m6b2_bank(&[(&backbone, 990), (&stub, 10)]);
+        let stub_seq = &stub[stub.len() - k - 2..];
+        let fork = stub_seq[..k].to_vec();
+        assert_eq!(
+            [
+                m6b2_frozen_kmer_cov(&bank, k, &fork),
+                m6b2_frozen_kmer_cov(&bank, k, &stub_seq[1..k + 1]),
+                m6b2_frozen_kmer_cov(&bank, k, &stub_seq[2..]),
+            ],
+            [1000, 10, 5],
+            "fixture must freeze fork C = 1000 and the two stub k-mers at 10 / 5"
+        );
+        let (ext, cov_acc) = m6b2_directed_walk(&bank, k, &fork, two_bit(b'T'));
+        let rc_stub = reverse_complement_ascii(stub_seq);
+        let (rc_ext, rc_cov_acc) = m6b2_directed_walk(&bank, k, &rc_stub[..k], two_bit(rc_stub[k]));
+        let expected_k2_acc = UnitigCovAcc {
+            excl_cov_sum: 15,
+            excl_count: 2,
+            all_cov_sum: 1015,
+            all_count: 3,
+        };
+        assert_eq!(ext.as_slice(), &stub_seq[k..]);
+        assert_eq!(rc_ext.as_slice(), &rc_stub[k..]);
+        assert_eq!(cov_acc, expected_k2_acc, "fork -> dead-end walk over the k+2 stub");
+        assert_eq!(rc_cov_acc, expected_k2_acc, "dead-end -> fork walk over the k+2 stub");
+        assert_eq!(cov_acc.mean(), 7.5);
+        assert_eq!(rc_cov_acc.mean(), 7.5);
+
+        let mut graph = build_cdbg::<u64>(&bank, k, Some(2));
+        assert_valid_built_graph(&graph);
+        assert_eq!(graph.nodes.len(), 3);
+        let stub_id = m6b2_unitig_spelling(&graph, stub_seq).id;
+        assert_eq!(graph.nodes[stub_id as usize].seq_len, (k + 2) as u32);
+        assert_eq!(
+            graph.nodes[stub_id as usize].kmer_cov, 7.5,
+            "k+2 stub must report (10 + 5) / 2, not the fork-seeded 505"
+        );
+        let params = SimplifyParams::default();
+        assert_eq!(clip_tips_with_params(&mut graph, &params), (1, k + 2));
+        assert!(graph.nodes[stub_id as usize].is_deleted);
+
+        // (b) Single-SNP bubble: `<stem><T><tail>` (5 reads) against
+        //     `<stem><G><tail>` (995 reads). Either arm is spelled between the
+        //     two shared fork k-mers and owns exactly its k internal k-mers,
+        //     all at its own allele depth. Pre-fix the shallow arm started at
+        //     the fork and reported `(1000 + 21 * 5) / 22 = 50.23`.
+        let stem = dna_seq(200, 0x6B02_0023);
+        let arm_at = stem.len() - k;
+        let tail = dna_seq(200, 0x6B02_0024);
+        let mut main = stem.clone();
+        main.push(b'G');
+        main.extend_from_slice(&tail);
+        let mut variant = stem;
+        variant.push(b'T');
+        variant.extend_from_slice(&tail);
+        let bank = m6b2_bank(&[(&main, 995), (&variant, 5)]);
+        let main_arm = main[arm_at..arm_at + 2 * k + 1].to_vec();
+        let snp_arm = variant[arm_at..arm_at + 2 * k + 1].to_vec();
+        assert_eq!(
+            [
+                m6b2_frozen_kmer_cov(&bank, k, &main_arm[..k]),
+                m6b2_frozen_kmer_cov(&bank, k, &main_arm[k + 1..]),
+            ],
+            [1000, 1000],
+            "fixture must freeze both fork k-mers at 1000"
+        );
+
+        // The walk, each arm started at either fork.
+        for (label, arm, depth) in [("shallow", &snp_arm, 5u64), ("deep", &main_arm, 995u64)] {
+            let rc_arm = reverse_complement_ascii(arm);
+            let from_fork = m6b2_directed_walk(&bank, k, &arm[..k], two_bit(arm[k]));
+            let from_merge = m6b2_directed_walk(&bank, k, &rc_arm[..k], two_bit(rc_arm[k]));
+            for ((ext, cov_acc), expected_ext) in
+                [(from_fork, &arm[k..]), (from_merge, &rc_arm[k..])]
+            {
+                assert_eq!(ext.len(), k + 1, "{label} arm");
+                assert_eq!(ext.as_slice(), expected_ext, "{label} arm");
+                assert_eq!(cov_acc.excl_count, k as u64, "{label} arm");
+                assert_eq!(cov_acc.excl_cov_sum, depth * k as u64, "{label} arm");
+                assert_eq!(cov_acc.all_count, (k + 2) as u64, "{label} arm");
+                assert_eq!(cov_acc.all_cov_sum, 2000 + depth * k as u64, "{label} arm");
+                assert_eq!(cov_acc.mean(), depth as f32, "{label} arm must keep its own depth");
+            }
+        }
+
+        let graph = build_cdbg::<u64>(&bank, k, Some(2));
+        assert_valid_built_graph(&graph);
+        assert_eq!(graph.nodes.len(), 4, "stem unitig, two arms and tail unitig");
+        assert_eq!(
+            m6b2_unitig_spelling(&graph, &snp_arm).kmer_cov,
+            5.0,
+            "the shallow SNP arm must not inherit the fork depth"
+        );
+        assert_eq!(
+            m6b2_unitig_spelling(&graph, &main_arm).kmer_cov,
+            995.0,
+            "the deep SNP arm keeps the backbone depth"
+        );
     }
 }
