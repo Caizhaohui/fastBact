@@ -66,6 +66,13 @@ jobs:
       - name: Clippy (all targets, locked)
         run: cargo clippy --locked --all-targets
 
+      # Test-only dependency for tests/test_c0_02r_frontier_preservation_gate.rs; fastBact runtime requires no external bioinformatics tools.
+      - name: Install test-only minimap2 dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minimap2
+          minimap2 --version
+
       - name: Library unit tests (debug, locked)
         run: cargo test --locked --lib
 
