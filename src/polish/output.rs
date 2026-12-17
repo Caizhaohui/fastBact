@@ -12,7 +12,7 @@ use crate::graph::cdbg::{CdbgGraph, DirUnitigId, UnitigNode};
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
 use std::fs::{create_dir_all, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
 /// Minimum rotated-sequence identity for circular contig deduplication
@@ -349,21 +349,100 @@ fn write_gfa<W: Write>(
     Ok(())
 }
 
-/// Writes final contigs to `<outdir>/contigs.fa` and `<outdir>/assembly_graph.gfa`.
+/// GFA v1.0 header bytes every emitted `assembly_graph.gfa` must start with.
+const GFA_HEADER: &[u8] = b"H\tVN:Z:1.0";
+
+/// Writes final contigs to `<outdir>/contigs.fa` and `<outdir>/assembly_graph.gfa`
+/// under the M9B staged-output integrity contract (FB-V020-13).
+///
+/// Both artifacts are first written into an isolated staging directory
+/// `.fastbact.tmp.<pid>.<nonce>` created inside the target output directory
+/// (same filesystem, so each commit is an atomic `rename`). Each staged file
+/// is flushed, `sync_all()`-ed to stable storage, and verified for integrity
+/// (the FASTA must carry exactly one `>` header per curated contig and is
+/// empty exactly when zero contigs were written; the GFA must be non-empty
+/// and start with the GFA v1.0 header) before either file is renamed into the
+/// target directory.
+///
+/// On any failure the staging directory and every file this run already
+/// renamed into the target directory are removed, so a failed run can never
+/// leave a partial `contigs.fa`, a truncated `assembly_graph.gfa`, or a
+/// mixed FASTA/GFA state behind. Files from previous runs that this run has
+/// not (yet) renamed over are never touched.
 pub fn write_outputs<P: AsRef<Path>>(
     graph: &CdbgGraph,
     contigs: &[AssembledContig],
     outdir: P,
 ) -> Result<()> {
-    create_dir_all(outdir.as_ref())
-        .with_context(|| format!("Failed to create output directory {:?}", outdir.as_ref()))?;
+    let outdir = outdir.as_ref();
+    create_dir_all(outdir)
+        .with_context(|| format!("Failed to create output directory {:?}", outdir))?;
 
-    // 1. Write contigs.fa
-    let fa_path = outdir.as_ref().join("contigs.fa");
-    let fa_file = File::create(&fa_path)
-        .with_context(|| format!("Failed to create FASTA output {:?}", fa_path))?;
+    // 1. Isolated staging directory inside the target directory. The pid
+    //    plus an 8-byte random nonce keeps concurrent runs collision-free;
+    //    the `TempDir` guard deletes the directory on drop as a final
+    //    safety net.
+    let staging = tempfile::Builder::new()
+        .prefix(&format!(".fastbact.tmp.{}.", std::process::id()))
+        .rand_bytes(8)
+        .tempdir_in(outdir)
+        .with_context(|| {
+            format!(
+                "Failed to create staging directory .fastbact.tmp.<pid>.<nonce> in {:?}",
+                outdir
+            )
+        })?;
+    let staging_path = staging.path().to_path_buf();
+
+    // 2. Stage both artifacts completely, fsync, and verify before anything
+    //    becomes visible in the target directory.
+    write_staged_outputs(graph, contigs, &staging_path)?;
+
+    // 3. Commit with atomic per-file renames. The rollback removes exactly
+    //    what this run already committed plus the staging tree; files from
+    //    previous runs that were not overwritten are left untouched.
+    let fa_target = outdir.join("contigs.fa");
+    let gfa_target = outdir.join("assembly_graph.gfa");
+    let rollback = |committed_fa: bool, committed_gfa: bool| {
+        if committed_fa {
+            let _ = std::fs::remove_file(&fa_target);
+        }
+        if committed_gfa {
+            let _ = std::fs::remove_file(&gfa_target);
+        }
+        let _ = std::fs::remove_dir_all(&staging_path);
+    };
+
+    if let Err(e) = std::fs::rename(staging_path.join("contigs.fa"), &fa_target)
+        .with_context(|| format!("Failed to commit contigs.fa into {:?}", outdir))
+    {
+        rollback(false, false);
+        return Err(e);
+    }
+
+    if let Err(e) = std::fs::rename(staging_path.join("assembly_graph.gfa"), &gfa_target)
+        .with_context(|| format!("Failed to commit assembly_graph.gfa into {:?}", outdir))
+    {
+        rollback(true, false);
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+/// Stages `contigs.fa` and `assembly_graph.gfa` inside `staging_path`, then
+/// flushes, fsyncs, and verifies both (FB-V020-13). Nothing is renamed into
+/// the target directory by this function.
+fn write_staged_outputs(
+    graph: &CdbgGraph,
+    contigs: &[AssembledContig],
+    staging_path: &Path,
+) -> Result<()> {
+    // (a) contigs.fa
+    let fa_staged = staging_path.join("contigs.fa");
+    let fa_file = File::create(&fa_staged)
+        .with_context(|| format!("Failed to create staged FASTA {:?}", fa_staged))?;
     let mut fa_writer = BufWriter::new(fa_file);
-
     for c in contigs {
         writeln!(
             fa_writer,
@@ -376,16 +455,104 @@ pub fn write_outputs<P: AsRef<Path>>(
             fa_writer.write_all(b"\n")?;
         }
     }
-    fa_writer.flush()?;
+    fa_writer
+        .flush()
+        .with_context(|| format!("Failed to flush staged FASTA {:?}", fa_staged))?;
+    let fa_file = fa_writer
+        .into_inner()
+        .map_err(|e| anyhow::anyhow!("Failed to finalize staged FASTA {:?}: {}", fa_staged, e))?;
+    fa_file
+        .sync_all()
+        .with_context(|| format!("Failed to fsync staged FASTA {:?}", fa_staged))?;
+    verify_staged_fasta(&fa_staged, contigs.len())?;
 
-    // 2. Write assembly_graph.gfa
-    let gfa_path = outdir.as_ref().join("assembly_graph.gfa");
-    let gfa_file = File::create(&gfa_path)
-        .with_context(|| format!("Failed to create GFA output {:?}", gfa_path))?;
+    // (b) assembly_graph.gfa
+    let gfa_staged = staging_path.join("assembly_graph.gfa");
+    let gfa_file = File::create(&gfa_staged)
+        .with_context(|| format!("Failed to create staged GFA {:?}", gfa_staged))?;
     let mut gfa_writer = BufWriter::new(gfa_file);
     write_gfa(graph, contigs, &mut gfa_writer)?;
-    gfa_writer.flush()?;
+    gfa_writer
+        .flush()
+        .with_context(|| format!("Failed to flush staged GFA {:?}", gfa_staged))?;
+    let gfa_file = gfa_writer
+        .into_inner()
+        .map_err(|e| anyhow::anyhow!("Failed to finalize staged GFA {:?}: {}", gfa_staged, e))?;
+    gfa_file
+        .sync_all()
+        .with_context(|| format!("Failed to fsync staged GFA {:?}", gfa_staged))?;
+    verify_staged_gfa(&gfa_staged)?;
 
+    Ok(())
+}
+
+/// Integrity gate for the staged `contigs.fa` (FB-V020-13): the file must
+/// exist, carry exactly one `>` FASTA header per curated contig, and be
+/// empty exactly when zero contigs were written.
+fn verify_staged_fasta(path: &Path, expected_contigs: usize) -> Result<()> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("Failed to stat staged FASTA {:?}", path))?;
+
+    if expected_contigs == 0 {
+        if meta.len() != 0 {
+            bail!(
+                "Staged FASTA {:?} integrity check failed: {} bytes written but zero contigs were curated",
+                path,
+                meta.len()
+            );
+        }
+        return Ok(());
+    }
+
+    if meta.len() == 0 {
+        bail!(
+            "Staged FASTA {:?} integrity check failed: file is empty but {} contigs were curated",
+            path,
+            expected_contigs
+        );
+    }
+
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("Failed to read back staged FASTA {:?}", path))?;
+    let header_count = bytes
+        .iter()
+        .enumerate()
+        .filter(|&(i, &b)| b == b'>' && (i == 0 || bytes[i - 1] == b'\n'))
+        .count();
+    if header_count != expected_contigs {
+        bail!(
+            "Staged FASTA {:?} integrity check failed: found {} '>' headers, expected {}",
+            path,
+            header_count,
+            expected_contigs
+        );
+    }
+    Ok(())
+}
+
+/// Integrity gate for the staged `assembly_graph.gfa` (FB-V020-13): the file
+/// must be non-empty and start with the GFA v1.0 header.
+fn verify_staged_gfa(path: &Path) -> Result<()> {
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("Failed to stat staged GFA {:?}", path))?;
+    if meta.len() < GFA_HEADER.len() as u64 {
+        bail!(
+            "Staged GFA {:?} integrity check failed: {} bytes written, expected at least the {}-byte GFA v1.0 header",
+            path,
+            meta.len(),
+            GFA_HEADER.len()
+        );
+    }
+    let mut header = [0u8; 10];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .with_context(|| format!("Failed to read staged GFA header {:?}", path))?;
+    if header != GFA_HEADER {
+        bail!(
+            "Staged GFA {:?} integrity check failed: does not start with the GFA v1.0 header",
+            path
+        );
+    }
     Ok(())
 }
 

@@ -165,7 +165,14 @@ Scope and trade-offs: on this panel fastBact was non-dominated on the 10-metric 
   - **M6B-2**: exclusive k-mer unitig coverage accounting (`src/graph/build.rs`).
   - **M6B-3**: Stage-4 outer relative dead-end pruning (`src/main.rs`).
 
-### 4. Scope of Species/GC/Coverage Testing
+### 4. Core Changes in v0.2.2 (M9B — Input & Output Reliability Hardening)
+
+- **PE FASTQ mate-ID consistency validation** (`src/ingest/trim_merge.rs`): every record pair is checked before trimming/merging using normalized IDs (whitespace comment stripped, `/1`-`/2` suffix removed). Accepts identical IDs, `/1`-`/2` suffixes, Illumina CASAVA 1.8+ (`1:N:0:ACT` vs `2:N:0:ACT`), and SRA/ENA headers, for plain and gzipped inputs. Reordered R2, wrong-sample FASTQs, unequal record counts, missing mates, and corrupt records fail fast with a non-zero error carrying the 1-based record index and the raw R1/R2 IDs.
+- **Staged FASTA/GFA output integrity** (`src/polish/output.rs`): `contigs.fa` and `assembly_graph.gfa` are written into an isolated `.fastbact.tmp.<pid>.<nonce>` staging directory inside the output directory, flushed, fsynced, and integrity-verified (one `>` header per curated contig; GFA starts with the `H\tVN:Z:1.0` header) before being atomically renamed into place. Any failure cleans up the staging directory and anything the current run already committed, so a failed run can never leave a partial `contigs.fa`, a truncated GFA, or mixed FASTA/GFA state.
+- **Explicit peak-RSS reporting** (`src/main.rs`): the peak-memory summary uses an explicit measurement result; unsupported platforms and read failures log `NA (platform_unsupported)` or `NA (read_failed: <reason>)` instead of a fabricated `0.0 MB`.
+- **No scientific algorithm changes**; frozen files (`src/resolve/exspander.rs`, `src/resolve/mapper.rs`, `src/graph/build.rs`, `src/graph/simplify.rs`, `src/graph/local_multik.rs`) are untouched.
+
+### 5. Scope of Species/GC/Coverage Testing
 
 - Tested panels include isolates spanning various GC contents (e.g., *Staphylococcus aureus* ~32.8% GC and *Pseudomonas aeruginosa* ~66.6% GC), but this is **not** a claim of generalized performance across all low/high-GC organisms.
 - Coverage-gradient experiments (30×/50×/100×/150×) are specific to the historical small-benchmark study and do not establish universal 100% completeness. See [`benchmarks/`](benchmarks/README.md) for disclosed scope.
@@ -308,6 +315,10 @@ After execution, the output directory contains:
 
 The assembly log is printed to stdout and stderr (create the output directory first and capture both streams, e.g. `mkdir -p assembly_out && set -o pipefail && fastBact ... -o assembly_out 2>&1 | tee assembly_out/fastbact.log`); it includes read trimming statistics, estimated genome size, k-mer metrics, peak RSS, and timing.
 
+Both files are produced atomically: they are staged inside a hidden `.fastbact.tmp.<pid>.<nonce>` directory, fsynced, integrity-checked, and only then renamed into the output directory. A failed or interrupted run cleans up after itself — no partial `contigs.fa`, truncated `assembly_graph.gfa`, or leftover `.fastbact.tmp.*` staging directories remain.
+
+The peak RSS in the summary log reports a real measurement when available; when the platform does not provide `VmHWM` accounting or the read fails, the log shows `NA (platform_unsupported)` or `NA (read_failed: <reason>)` rather than a fabricated number.
+
 Contig FASTA headers follow standard conventions:
 ```fasta
 >contig_1 length=285140 coverage=42.3
@@ -320,7 +331,7 @@ CGGCTA...
 
 ## 🧪 Testing & Quality Gates (自动化测试)
 
-Run the locked test suite (debug: 441 tests = 440 existing tests plus the M9A version-consistency integration test; release: 440 tests because one existing `#[cfg(debug_assertions)]` library test is compiled out in release, while the new integration test passes in both profiles):
+Run the locked test suite (debug: 463 tests = 441 existing tests plus the M9B mate-ID validation, staged-output contract, and peak-RSS unit/integration tests; release: 462 tests because one existing `#[cfg(debug_assertions)]` library test is compiled out in release, while the M9B tests pass in both profiles):
 
 ```bash
 cargo fmt --check
@@ -334,6 +345,9 @@ cargo build --locked --offline --release --bin fastBact
 
 The suites verify:
 - CLI `-k` schedule validation, version reporting, and startup-log consistency
+- PE FASTQ mate-ID consistency validation (M9B `FB-V020-07`: CASAVA 1.8+/SRA/`/1`-`/2` acceptance; reordered R2, wrong-sample, unequal-count, missing-mate, and corrupt-record rejection; `tests/test_m9b_mate_id_validation.rs`)
+- Staged FASTA/GFA output integrity contract (M9B `FB-V020-13`: normal/existing output dir writes, read-only target-dir failure, GFA-fault injection leaving no partial `contigs.fa`; `tests/test_m9b_output_contract.rs`)
+- Peak-RSS `NA` reporting semantics (M9B `FB-V020-11`, unit tests in `src/main.rs`)
 - Deterministic `k=23` read error correction, `off` parity, thread determinism, and low-copy allele retention
 - Pairwise fragment-span validation and reverse-strand coordinate invariance
 - Atomic graph commit/rollback and circular/tandem repeat guards

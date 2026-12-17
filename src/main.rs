@@ -51,23 +51,76 @@ fn stage4_outer_simplify_params(
     params
 }
 
-fn read_peak_rss_mb() -> f64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            for line in status.lines() {
-                if line.starts_with("VmHWM:") {
-                    let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 2 {
-                        if let Ok(kb) = parts[1].parse::<f64>() {
-                            return kb / 1024.0;
-                        }
-                    }
-                }
-            }
+/// Explicit peak-RSS measurement outcome (M9B, FB-V020-11).
+///
+/// The former `read_peak_rss_mb() -> f64` collapsed "unsupported platform",
+/// "unreadable `/proc/self/status`", and "malformed `VmHWM` entry" into a
+/// `0.0` sentinel that was then logged as `0.0 MB` — indistinguishable from
+/// a real (impossible) zero measurement and misleading in benchmarks. This
+/// enum makes every outcome explicit; the summary log renders
+/// `NA (platform_unsupported)` or `NA (read_failed: <reason>)` for the
+/// failure modes instead of a fabricated number.
+#[allow(dead_code)]
+enum RssMeasurement {
+    /// Peak resident set size from the kernel `VmHWM` accounting, in MB
+    /// (converted from the kB value in `/proc/self/status`).
+    MeasuredMb(f64),
+    /// `VmHWM` accounting does not exist on this platform.
+    UnsupportedPlatform,
+    /// The platform provides `VmHWM` accounting but reading or parsing it
+    /// failed.
+    ReadFailed(String),
+}
+
+/// Formats a peak-RSS measurement for the assembly summary log (FB-V020-11):
+/// a real measurement renders as `<MB> MB`; unsupported platforms and read
+/// failures render as explicit `NA (...)` markers — never a fabricated
+/// `0.0 MB`.
+fn format_peak_rss(measurement: &RssMeasurement) -> String {
+    match measurement {
+        RssMeasurement::MeasuredMb(mb) => format!("{:.1} MB", mb),
+        RssMeasurement::UnsupportedPlatform => "NA (platform_unsupported)".to_string(),
+        RssMeasurement::ReadFailed(reason) => format!("NA (read_failed: {})", reason),
+    }
+}
+
+/// Parses the `VmHWM:` entry (kB) out of a `/proc/self/status`-style text and
+/// returns the peak RSS in kB.
+#[cfg(target_os = "linux")]
+fn parse_vmhwm_kb(status: &str) -> Result<f64, String> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kb_field = rest.trim().split_whitespace().next().unwrap_or("");
+            return kb_field
+                .parse::<f64>()
+                .map_err(|e| format!("malformed VmHWM entry {:?}: {}", kb_field, e));
         }
     }
-    0.0
+    Err("VmHWM entry not found".to_string())
+}
+
+/// Reads the peak RSS (`VmHWM`) in kB from `path` (normally
+/// `/proc/self/status`).
+#[cfg(target_os = "linux")]
+fn read_vmhwm_kb_from(path: &std::path::Path) -> Result<f64, String> {
+    let status = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+    parse_vmhwm_kb(&status)
+}
+
+fn read_peak_rss_mb() -> RssMeasurement {
+    #[cfg(target_os = "linux")]
+    {
+        match read_vmhwm_kb_from(std::path::Path::new("/proc/self/status")) {
+            Ok(kb) if kb.is_finite() && kb >= 0.0 => RssMeasurement::MeasuredMb(kb / 1024.0),
+            Ok(kb) => RssMeasurement::ReadFailed(format!("nonsensical VmHWM value {} kB", kb)),
+            Err(e) => RssMeasurement::ReadFailed(e),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        RssMeasurement::UnsupportedPlatform
+    }
 }
 
 fn main() -> Result<()> {
@@ -778,7 +831,10 @@ fn main() -> Result<()> {
         "  Actual Retained Pairs: {}",
         ingest_stats.retained_read_pairs
     );
-    info!("  Peak Memory (RSS): {:.1} MB", read_peak_rss_mb());
+    info!(
+        "  Peak Memory (RSS): {}",
+        format_peak_rss(&read_peak_rss_mb())
+    );
     info!("  Total Wall Time: {:.2?}", t_start.elapsed());
     info!("============================================================");
 
@@ -894,5 +950,91 @@ mod m6b3_stage4_outer_rde_tests {
             pruned.nodes[pruned_spur as usize].is_deleted,
             "RDE-enabled outer pass must prune the shallow dead end"
         );
+    }
+}
+
+// ----------------------------------------------------------------------
+// M9B (FB-V020-11): explicit peak-RSS measurement semantics
+// ----------------------------------------------------------------------
+
+#[cfg(all(test, target_os = "linux"))]
+mod m9b_peak_rss_tests {
+    use super::{
+        format_peak_rss, parse_vmhwm_kb, read_peak_rss_mb, read_vmhwm_kb_from, RssMeasurement,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn test_parse_vmhwm_kb_valid_entry() {
+        // A realistic /proc/self/status snippet: VmHWM is not the first line
+        // and carries the standard "<value> kB" formatting.
+        let status = "Name:\tfastBact\nUmask:\t0022\nVmPeak:\t 2000000 kB\nVmHWM:\t 1234567 kB\nVmRSS:\t  900000 kB\n";
+        assert_eq!(parse_vmhwm_kb(status), Ok(1_234_567.0));
+    }
+
+    #[test]
+    fn test_parse_vmhwm_kb_missing_entry() {
+        // A status file without a VmHWM line must be an explicit ReadFailed,
+        // never a silent 0.0 MB.
+        let err = parse_vmhwm_kb("Name:\tproc\nVmRSS:\t 100 kB\n").unwrap_err();
+        assert!(
+            err.contains("VmHWM"),
+            "error must identify the missing VmHWM entry: {err}"
+        );
+    }
+
+    #[test]
+    fn test_parse_vmhwm_kb_invalid_number() {
+        let err = parse_vmhwm_kb("VmHWM:\tnot-a-number kB\n").unwrap_err();
+        assert!(
+            err.contains("malformed VmHWM entry") && err.contains("not-a-number"),
+            "error must name the malformed value: {err}"
+        );
+    }
+
+    #[test]
+    fn test_read_vmhwm_kb_from_unreadable_path() {
+        let err = read_vmhwm_kb_from(Path::new("/nonexistent/m9b/self/status")).unwrap_err();
+        assert!(
+            err.contains("failed to read") && err.contains("/nonexistent/m9b/self/status"),
+            "error must carry the failing path and reason: {err}"
+        );
+    }
+
+    #[test]
+    fn test_format_peak_rss_semantics() {
+        assert_eq!(
+            format_peak_rss(&RssMeasurement::MeasuredMb(1234.56)),
+            "1234.6 MB"
+        );
+        assert_eq!(
+            format_peak_rss(&RssMeasurement::UnsupportedPlatform),
+            "NA (platform_unsupported)"
+        );
+        assert_eq!(
+            format_peak_rss(&RssMeasurement::ReadFailed("proc vanished".to_string())),
+            "NA (read_failed: proc vanished)"
+        );
+    }
+
+    #[test]
+    fn test_read_peak_rss_mb_never_fabricates_zero() {
+        // On Linux CI this must be a real measurement; in any case it must
+        // never render as a fabricated 0.0 MB on failure.
+        match read_peak_rss_mb() {
+            RssMeasurement::MeasuredMb(mb) => {
+                assert!(
+                    mb > 0.0,
+                    "VmHWM peak RSS of a live process is always > 0 MB, got {mb}"
+                );
+            }
+            other => {
+                let rendered = format_peak_rss(&other);
+                assert!(
+                    rendered.starts_with("NA ("),
+                    "failure modes must log explicit NA markers, got {rendered:?}"
+                );
+            }
+        }
     }
 }
