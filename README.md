@@ -1,13 +1,13 @@
 # fastBact
 
+[![CI](https://github.com/Caizhaohui/fastBact/actions/workflows/ci.yml/badge.svg)](https://github.com/Caizhaohui/fastBact/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/language-Rust%202021-orange.svg)](https://www.rust-lang.org/)
-[![License](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v0.1.0-green.svg)](https://github.com/Caizhaohui/fastBact/releases)
-[![Build & Test](https://img.shields.io/badge/tests-440%20unit%20%2B%20integration%20passed-brightgreen.svg)]()
-[![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-lightgrey.svg)]()
+[![License](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-blue.svg)](#-license--citation-开源协议与引用)
+[![Release](https://img.shields.io/badge/release-v0.2.1-green.svg)](https://github.com/Caizhaohui/fastBact/releases)
+[![Platform](https://img.shields.io/badge/platform-Linux%20x86__64%20VERIFIED-lightgrey.svg)](#-installation--requirements-安装与构建)
 
-> **Ultra-fast, Memory-efficient Bacterial Short-Read *De Novo* Genome Assembler in Pure Rust**  
-> 融合高通量短读段智能预处理、多尺度紧凑 de Bruijn 图（cDBG）构建、exSPAnder 重复序列解析与一致性打磨的超快速纯 Rust 细菌基因组从头组装工具。
+> **Memory-efficient bacterial short-read *de novo* genome assembler in pure Rust**  
+> 纯 Rust 细菌短读段从头组装工具：流式预处理、多尺度紧凑 de Bruijn 图（cDBG）、保守 exSPAnder 配对末端重复解析与一致性打磨。
 
 ---
 
@@ -29,142 +29,155 @@
 
 ## 🌟 Overview (概述)
 
-High-throughput short-read sequencing (Illumina PE150) remains the gold standard for bacterial surveillance, clinical epidemiology, and microbial genomics. However, existing bacterial assemblers face significant trade-offs:
+High-throughput short-read sequencing (Illumina PE150) remains widely used for bacterial surveillance, clinical epidemiology, and microbial genomics. Existing assemblers span a range of runtime, memory, and contiguity trade-offs:
 
-- **SPAdes / Unicycler**: Excellent contiguity and repeat handling, but heavy runtime footprint (often 10–30 minutes per genome) and high peak memory (>8–16 GB RAM).
-- **SKESA / MegaHit**: Fast execution, but frequently suffer lower contiguity across repetitive regions and ribosomal RNA operons.
-- **Shovill wrapper**: Relies on complex multi-binary dependencies (Trimmomatic, FLASH, BWA, Pilon, SPAdes, Samtools).
+- **SPAdes / Unicycler**: strong contiguity and repeat handling, with higher runtime and peak memory in the evaluated panels. In the PRCA-v2 27-isolate `POOLED27` panel, median peak RSS was 5.12 GiB for SPAdes and Shovill and 10.13 GiB for SKESA (`10.128 GiB`). Unicycler 0.5.1 is compared only on the historical `B4` subset (`n = 13`, **not** the 27-isolate panel), where its median peak RSS was 5.13 GiB (`5.126 GiB`). In the M7 16-strain panel, median peak RSS was 5.12–5.19 GiB for Shovill–SPAdes (Shovill `5.122 GiB`, SPAdes `5.192 GiB`) and 10.12 GiB for SKESA (`10.121 GiB`).
+- **SKESA / MegaHit**: fast execution with differing contiguity/memory trade-offs (SKESA median peak RSS 10.13 GiB in PRCA-v2 `POOLED27`; 10.12 GiB in the M7 16-strain panel).
+- **Shovill wrapper**: combines multiple external tools (including SPAdes and read preprocessing) behind a wrapper.
 
-**fastBact** is written from scratch in pure Rust to deliver **SPAdes-grade assembly contiguity and accuracy with Shovill-class execution speed (<1–2 minutes per isolate, <2 GB peak RAM)** in a **single, standalone, zero-external-dependency static binary**.
+**fastBact** is a pure Rust native executable that integrates read preprocessing, compacted de Bruijn graph construction, conservative paired-end repeat resolution, and consensus polishing without external aligner or assembler runtime dependencies. On the frozen release candidate evaluated in the M7 16-strain panel (`--read-correction off`, 8 CPUs / 16 GiB per run), median peak RSS was **1.186 GiB** (max **1.663 GiB**) and median wall-clock time was **375.5 s** (max **519 s**), while median genome fraction was **98.1815%** and median NGA50 was **75,065 bp**. See [Benchmark & Performance](#-benchmark--performance-性能测试与竞品对比) and the sanitized reproducible artifacts in [`benchmarks/`](benchmarks/README.md) for exact scope, trade-offs, and limitations.
 
 ---
 
 ## ⚡ Key Features (核心特性)
 
-1. **Zero External Dependencies (零外部工具链依赖)**:
-   - Self-contained in a single native binary compiled via Rust. No Python, Java, BWA, Samtools, or external aligners required.
-2. **Integrated High-Throughput Preprocessing (内建高速预处理流)**:
+1. **Single Native Executable (单一原生可执行文件)**:
+   - Built with Rust; no Python, Java, BWA, Samtools, or external aligner/assembler is invoked at runtime.
+   - Produces a native dynamically linked Linux executable against the platform C runtime (not a static binary; see `ldd` in [`benchmarks/audits/`](benchmarks/audits/) and [Installation](#-installation--requirements-安装与构建)).
+2. **Integrated Preprocessing (内建预处理流)**:
    - Streaming Illumina adapter trimming and sliding-window quality filtering.
-   - Built-in FLASH-style read-pair overlap merging to reconstruct long single-end fragments directly in memory.
-3. **Adaptive Multi-scale Cardinality & Coverage Estimation (自适应多尺度基因组估计)**:
-   - HyperLogLog (HLL) sketching and Count-Min Sketch (CMS) for instantaneous genome size and coverage estimation directly from raw k-mer spectra.
-   - Intelligent auto-subsampling dynamically targets optimal ~100x–120x depth for ultra-deep sequencing runs (>150x).
-4. **Compacted de Bruijn Graph (cDBG) with Rolling Hashing (高效紧凑图构建)**:
-   - 64/128/256-bit k-mer primitives powered by rolling `ntHash`.
-   - Atomic unitig compaction, tip clipping, and bubble popping.
+   - Built-in FLASH-style read-pair overlap merging.
+3. **Adaptive Genome Size & Coverage Estimation (自适应基因组估计)**:
+   - HyperLogLog (HLL) sketching and Count-Min Sketch (CMS) for genome size/coverage estimation.
+   - **Opt-in** depth subsampling (`--enable-auto-subsample`): disabled by default; `--no-subsample` has highest priority; passing `--depth` or `--genome-size` alone never discards reads. When enabled, a conservative trigger (default `1.5 × --depth`) and estimator-confidence guards govern subsampling.
+4. **Compacted de Bruijn Graph (cDBG)**:
+   - 64/128/256-bit k-mer primitives with rolling `ntHash`.
+   - Unitig compaction, tip clipping, bubble popping, and local multi-k upgrading.
    - **M6B-1**: incoming-adjacency graph simplification speedup (bit-identical output).
-   - **M6B-2**: exclusive k-mer unitig coverage accounting (`src/graph/build.rs`).
-5. **exSPAnder-Inspired Paired-End Repeat Resolution (鲁棒配对末端重复区解析)**:
-   - Exact paired-end fragment span validation, candidate competition, shadow-candidate guards, and cyclic repeat boundary guards to resolve bacterial repeats without chimeric misassemblies.
-   - **M6B-3**: Stage-4 outer relative dead-end pruning (`src/main.rs`).
-6. **Built-in Pileup Consensus Polishing (流式一致性比对打磨)**:
-   - In-memory consensus pileup generator fixing residual indel and substitution errors in the final unitigs.
-7. **Lightweight Internal Read Error Correction (可选轻量级内建读段纠错, `--read-correction`)**:
-   - Opt-in (`--read-correction auto` / `on`, default `off`) deterministic 3-pass `k=23` Bloom-prefiltered exact trusted k-mer corrector running in Stage 2.5.
-   - Preserves read count, order, length, R1/R2 mate correspondence, low-copy plasmids, and authentic minority alleles while maintaining `< 2 GiB` peak RSS.
+   - **M6B-2**: direction-symmetric exclusive k-mer unitig coverage accounting (`src/graph/build.rs`).
+5. **Conservative Paired-End Repeat Resolution**:
+   - exSPAnder-inspired fragment-span validation, candidate competition, shadow-candidate guards, and cyclic repeat boundary guards.
+   - **M6B-3**: Stage-4 outer relative dead-end pruning (`src/main.rs`). The frozen conservative resolver (`src/resolve/exspander.rs`, `src/resolve/mapper.rs`) is unchanged; repeat-resolution limitations are disclosed below.
+6. **Consensus Polishing (一致性打磨)**:
+   - In-memory consensus pileup polishing of final unitigs.
+7. **Opt-in Read Error Correction (`--read-correction`, default `off`)**:
+   - Default is `off` (frozen release-gate primary arm). `auto`/`on` are optional secondary modes; `auto` applies only when post-ingest coverage is `>= 40x` within the memory budget.
+   - Deterministic 3-pass `k=23` Bloom-prefiltered trusted k-mer corrector running in Stage 2.5; preserves read count, order, length, R1/R2 mate correspondence, low-copy plasmids, and minority alleles.
 
 ---
 
 ## 🏗 Algorithmic Architecture (算法架构)
 
-fastBact executes an integrated four-stage pipeline:
+fastBact executes a six-stage pipeline plus an optional Stage 2.5 read-correction step:
 
 ```
 Raw FASTQ (R1 + R2)
         │
         ▼
-┌────────────────────────────────────────────────────────┐
-│ Stage 1–2: Ingest, Trimming & Adaptive Estimation      │
-│ • Adapter & sliding-window quality trimming            │
-│ • Overlapping read pair merging (FLASH-style)          │
-│ • HyperLogLog (HLL) multi-scale k-mer estimation       │
-│ • Dynamic coverage subsampling (depth calibration)     │
-└────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────┐
+│ Stage 1/6: Genome Size & Coverage Estimation               │
+│ • HLL/CMS k-mer estimation; confidence assessment          │
+│ • Optional auto-subsampling decision (opt-in only)         │
+└────────────────────────────────────────────────────────────┘
         │
         ▼
-┌────────────────────────────────────────────────────────┐
-│ Stage 2.5: Lightweight Read Error Correction (Opt-in)  │
-│ • Disabled by default (--read-correction off)          │
-│ • auto applies at >=40x coverage within memory budget  │
-│ • Deterministic sharded k=23 exact trusted k-mer table │
-│ • Conservative substitution-only in-place correction   │
-└────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────┐
+│ Stage 2/6: Streaming Ingest                                │
+│ • Adapter & sliding-window quality trimming                │
+│ • FLASH-style overlapping pair merging                     │
+│ • Deterministic depth subsampling only when requested       │
+└────────────────────────────────────────────────────────────┘
         │
         ▼
-┌────────────────────────────────────────────────────────┐
-│ Stage 2: Multi-k Compacted de Bruijn Graph (cDBG)      │
-│ • Rolling ntHash & Count-Min Sketch (CMS) filtering    │
-│ • Compacted unitig extraction & topological compaction │
-│ • Graph simplification (tip clipping, bubble popping)  │
-│ • Multi-k local graph upgrading (k1 -> k2 -> k3)       │
-└────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────┐
+│ Stage 2.5/6: Opt-in Read Error Correction (default off)    │
+│ • Disabled by default (--read-correction off)              │
+│ • auto: applies at >=40x within memory budget              │
+│ • Deterministic k=23 trusted k-mer substitution correction │
+└────────────────────────────────────────────────────────────┘
         │
         ▼
-┌────────────────────────────────────────────────────────┐
-│ Stage 3: Paired-End Repeat Resolution (exSPAnder)      │
-│ • Paired-end read coordinate mapping                   │
-│ • Unique anchor verification & separation budget       │
-│ • Multi-hop candidate competition & shadow guards      │
-│ • Circular & tandem repeat safe traversal              │
-└────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────┐
+│ Stage 3/6: Initial cDBG Construction (k1)                  │
+│ • Rolling ntHash + CMS filtering                           │
+│ • Atomic unitig compaction; Stage 3b initial simplify      │
+└────────────────────────────────────────────────────────────┘
         │
         ▼
-┌────────────────────────────────────────────────────────┐
-│ Stage 4: Consensus Pileup Polishing & Curation         │
-│ • Reverse-strand coordinate-invariant pileup polishing │
-│ • Minimum length (min_len) & k-mer coverage filtering  │
-│ • Clean FASTA output generation                        │
-└────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────┐
+│ Stage 4/6: Local Multi-k Graph Upgrading                   │
+│ • Iterative local k-mer upgrading (k1 -> k2 -> k3)         │
+│ • Outer post-upgrade simplification (M6B-3 RDE)            │
+└────────────────────────────────────────────────────────────┘
         │
         ▼
-   contigs.fa
+┌────────────────────────────────────────────────────────────┐
+│ Stage 5/6: Paired-End Repeat Resolution (exSPAnder-style)  │
+│ • Fragment-span validation & candidate competition         │
+│ • Shadow guards and cyclic boundary guards                 │
+└────────────────────────────────────────────────────────────┘
+        │
+        ▼
+┌────────────────────────────────────────────────────────────┐
+│ Stage 6/6: Consensus Polishing & Output Curation           │
+│ • Reverse-strand-invariant pileup polishing                │
+│ • min-len / min-cov filtering                              │
+│ • Writes contigs.fa and assembly_graph.gfa                 │
+└────────────────────────────────────────────────────────────┘
+        │
+        ▼
+   contigs.fa + assembly_graph.gfa
 ```
 
 ---
 
 ## 📊 Benchmark & Performance (性能测试与竞品对比)
 
-### 1. M7 Independent Touch-Once Blind Evaluation (2026-12-16)
+All published metrics below are linked to sanitized public TSVs in [`benchmarks/`](benchmarks/README.md) and to the evidence matrix [`benchmarks/protocols/M9A_README_CLAIM_EVIDENCE_MATRIX.tsv`](benchmarks/protocols/M9A_README_CLAIM_EVIDENCE_MATRIX.tsv). The M7 panel has been completed and audited; it is no longer an unopened blind panel. Results are limited to the evaluated panels and do not extrapolate to arbitrary genomes.
 
-Independent 16-strain / 80-group Touch-Once blind evaluation of the frozen release candidate (`feature/m6b3-stage4-outer-rde` `768a6c2`, merged into `main` by `a69cd29`), independently audited by Codex `gpt-6.2-sol HIGH` (`M7_FINAL_RELEASE_DECISION.md`):
+### 1. M7 Independent Touch-Once Evaluation (completed 2026-12-16)
+
+Frozen release candidate `768a6c2` (`edaab15e...` binary), 16 strains / 80 groups (`fastBact off`, `fastBact auto`, SPAdes 4.2.0, Shovill 1.1.0, SKESA 2.5.1), 8 CPUs / 16 GiB, QUAST v5.2.0 dual-channel (`--min-contig 500` primary; `--min-contig 200` secondary).
 
 | Metric (primary arm: `fastBact --read-correction off`) | Result |
 | :--- | :---: |
-| Median Genome Fraction (GF) | **98.1815%** (G6 PASS) |
+| Median Genome Fraction (GF) | **98.1815%** |
 | Median NGA50 | **75,065 bp** |
-| Median mismatches | **0.020 / 100 kbp** (G5 PASS) |
-| Median indels | **0.010 / 100 kbp** (G5 PASS) |
+| Median mismatches | **0.020 / 100 kbp** |
+| Median indels | **0.010 / 100 kbp** |
 | Median wall-clock time | **375.5 s** (max 519 s) |
-| Peak RSS (median / max) | **1.186 GiB / 1.663 GiB** (G3 PASS) |
-| Peak RSS vs SKESA 2.5.1 | **8.50× lower** |
-| Peak RSS vs Shovill 1.1.0 / SPAdes 4.2.0 | **4.3–4.4× lower** |
+| Peak RSS (median / max) | **1.186 GiB / 1.663 GiB** |
+| Median peak RSS vs SKESA 2.5.1 | **8.50× lower** |
+| Median peak RSS vs Shovill 1.1.0 / SPAdes 4.2.0 | **4.3–4.4× lower** |
 
-Protocol v1.1 gate outcomes: `G0 / G1 / G3 / G4 / G5 / G6 / G7 = PASS`; `G2` net algorithm veto `PASS` (`0` fastBact-unique misassemblies) with a transparent sovereign waiver of the raw paired-layer `1 vs 0` local call against SKESA (`SRR1501122` biological plasmid insertion, verified on raw QUAST & indexed BAMs by Codex Sol); `G8` closed `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS` (16-row Shovill `done_marker_job_token` auxiliary-table formatting defect). All 80 groups reconciled; total compute `105.6533 / 200.0 CPU-hours`.
+Scope and trade-offs: on this panel fastBact was non-dominated on the 10-metric median vector, with lower base-error and resource metrics but **lower contiguity** than the competitors (median NGA50: fastBact 75,065 bp vs SPAdes 204,137.5 bp, Shovill 248,331 bp, SKESA 223,060.5 bp) and slightly lower median GF (98.1815% vs 98.4790% SPAdes, 98.5495% Shovill, 98.4560% SKESA). Protocol v1.1 gate outcomes: `G0/G1/G3/G4/G5/G6/G7 = PASS`; `G2` net algorithm veto `PASS` (`0` fastBact-unique misassemblies) while the **raw paired layer failed** (`1` local call on `SRR1501122` vs SKESA `0`) and is transparently waived/disclosed; `G8` closed `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS` (16-row Shovill auxiliary-table formatting defect). All 80 groups reconciled; total compute `105.6533 / 200.0` allocated CPU-hours. `0` unique misassemblies on this panel is **not** a universal `0%` misassembly-rate claim.
 
-### 2. PRCA-v2 (27 strains, 2026-12-15)
+### 2. PRCA-v2 Cross-Species Panel (27 strains, 2026-12-15)
 
-`PRCA-v2` was accepted with `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS`: `ERR351267` (heterologous reference) unfiltered alignment coverage `92.851%`; Unicycler comparison scope limited to historical B4 (`n=13`); compute accounting explicitly distinguishes `10.7931` newly incurred CPU-hours from `19.2533` cumulative CPU-hours including reused M6B-3 runs. Zero Rust source modifications and zero recompilation.
+`PRCA-v2` was accepted `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS`: 27 strains (25 unique BioSamples; `POOLED27` includes a shared-BioSample note), frozen binary `edaab15e`, `--read-correction off`, 8 CPUs / 16 GiB. Medians over `POOLED27`: NGA50 `64,509.5 bp`, N50 `66,337 bp`, contigs ≥500 bp `175`, GF `97.568%`, peak RSS `1.06 GiB`, wall time `195.35 s`. Limitations: `ERR351267` uses a heterologous reference (unfiltered alignment coverage `92.851%`; excluded from `POOLED26` structural aggregation); Unicycler 0.5.1 comparison scope is strictly limited to the historical `B4` subset (`n = 13`), **not** the 27-isolate panel; compute accounting distinguishes `10.7931` newly incurred CPU-hours from `19.2533` cumulative CPU-hours including reused M6B-3 runs. Structural regressions are disclosed below.
 
-### 3. Core Changes Merged from `768a6c2`
+### 3. Core Changes in v0.2.1
 
-- **M6B-1**: incoming-adjacency graph simplification speedup (bit-identical results).
-- **M6B-2**: exclusive k-mer unitig coverage accounting (`src/graph/build.rs`).
-- **M6B-3**: Stage-4 outer relative dead-end pruning (`src/main.rs`).
+- Version/reporting hardening (`0.2.1`): CLI `--version`/`-V` and startup banner derived from `CARGO_PKG_VERSION`; startup summary label `Circular Contigs:`.
+- Reproducibility: sanitized `benchmarks/` artifact set with SHA-256 bindings; release asset + build provenance; pinned CI (Rust 1.89.0 primary + `stable` compatibility channel, `--locked`).
+- **No scientific algorithm changes** relative to v0.2.0/M6B-3. M6B-1/2/3 changes were already present in v0.2.0:
+  - **M6B-1**: incoming-adjacency graph simplification speedup (bit-identical).
+  - **M6B-2**: exclusive k-mer unitig coverage accounting (`src/graph/build.rs`).
+  - **M6B-3**: Stage-4 outer relative dead-end pruning (`src/main.rs`).
 
-### 4. Cross-Species Robustness (跨物种与极端 GC 适应性)
+### 4. Scope of Species/GC/Coverage Testing
 
-- **Low GC (*Staphylococcus aureus*, GC 32.8%)**: Successfully discriminates complex genomic islands (SCCmec / PVL phage repeats) with zero misassemblies.
-- **High GC (*Pseudomonas aeruginosa*, GC 66.6%)**: Resolves high-GC secondary structures without unitig fragmentation.
-- **Coverage Gradients (30x, 50x, 100x, 150x)**: Maintains stable N50 and 100% genome completeness across coverage depths from low-coverage clinical isolates to ultra-deep sequencing libraries.
+- Tested panels include isolates spanning various GC contents (e.g., *Staphylococcus aureus* ~32.8% GC and *Pseudomonas aeruginosa* ~66.6% GC), but this is **not** a claim of generalized performance across all low/high-GC organisms.
+- Coverage-gradient experiments (30×/50×/100×/150×) are specific to the historical small-benchmark study and do not establish universal 100% completeness. See [`benchmarks/`](benchmarks/README.md) for disclosed scope.
 
 ---
 
 ## 💻 Installation & Requirements (安装与构建)
 
-### Requirements
+### Requirements (tested)
 
-- **OS**: Linux (x86_64 or aarch64), macOS
-- **Compiler**: Rust 1.75+ and Cargo (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`)
+- **OS/Arch**: **Linux x86_64 — VERIFIED**. macOS and Linux aarch64 are **UNTESTED**.
+- **Compiler**: **Rust 1.89.0** is the primary pinned CI toolchain (`rustc 1.89.0`, Cargo 1.89.0). A `stable` compatibility channel is also checked in CI; other Rust versions are untested. CI runs with `--locked`.
 
 ### Build from Source
 
@@ -173,19 +186,23 @@ Protocol v1.1 gate outcomes: `G0 / G1 / G3 / G4 / G5 / G6 / G7 = PASS`; `G2` net
 git clone https://github.com/Caizhaohui/fastBact.git
 cd fastBact
 
-# 2. Build optimized release binary
-cargo build --release
+# 2. Build optimized release binary (locked dependencies)
+cargo build --locked --release
 
-# 3. Check binary installation
+# 3. Check binary version
 ./target/release/fastBact --version
-# Output: fastBact 0.1.0
+# Output: fastBact 0.2.1
 ```
 
-Optionally, install `fastBact` directly into your `$PATH`:
+Optionally install into `$PATH`:
 
 ```bash
-cargo install --path .
+cargo install --locked --path .
 ```
+
+### Prebuilt Release Asset
+
+Release assets reference `fastBact-v0.2.1-linux-x86_64.tar.gz` with `SHA256SUMS` and `BUILD_INFO.txt`. The executable is dynamically linked against the platform C library; verify with `ldd` on the target system.
 
 ---
 
@@ -193,32 +210,37 @@ cargo install --path .
 
 ### 1. Basic Assembly (基本组装)
 
-Assemble standard Illumina paired-end reads into the output directory `assembly_out/`:
-
 ```bash
 fastBact -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -o assembly_out
 ```
 
-### 2. Multi-threaded Assembly (多线程加速)
+Results: `assembly_out/contigs.fa` and `assembly_out/assembly_graph.gfa`. Startup and progress logs are emitted to stdout and stderr. Create the output directory first and capture both streams (with `set -o pipefail` so the pipeline preserves `fastBact`'s exit code):
 
-Allocate 16 CPU threads:
+```bash
+mkdir -p assembly_out
+set -o pipefail
+fastBact -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -o assembly_out \
+  2>&1 | tee assembly_out/fastbact.log
+```
+
+### 2. Multi-threaded Assembly (多线程加速)
 
 ```bash
 fastBact -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -o assembly_out -t 16
 ```
 
-### 3. High-Depth Auto-Subsampling (深度自适应降采样)
+### 3. Opt-in High-Depth Auto-Subsampling (可选深度降采样)
 
-For sequencing libraries exceeding 150x coverage, enable automatic depth subsampling to achieve optimal speed without sacrificing accuracy:
+Auto-subsampling is **off by default**. To opt in for high-depth libraries:
 
 ```bash
 fastBact -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -o assembly_out \
   --enable-auto-subsample --depth 100
 ```
 
-### 4. Explicit Genome Size Prior (显式指定基因组大小)
+`--no-subsample` overrides and retains 100% of reads. Specifying `--depth` or `--genome-size` without `--enable-auto-subsample` does not discard reads.
 
-If the expected genome size is known (e.g. 4.64 Mb for *E. coli*), provide it to calibrate graph memory and estimators:
+### 4. Explicit Genome Size Prior (显式指定基因组大小)
 
 ```bash
 fastBact -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -o assembly_out \
@@ -233,7 +255,7 @@ fastBact -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -o assembly_out -k 21,33,55
 
 ### 6. Opt-in Pre-Assembly Read Error Correction (可选预组装读段纠错)
 
-Enable lightweight internal `k=23` read error correction when post-ingest coverage is `>= 40x` (recommended for high-depth short-read datasets to improve contiguity while keeping `< 2 GiB` peak RSS):
+Default is `--read-correction off`. To enable `auto` (applies at `>= 40x` within the memory budget):
 
 ```bash
 fastBact -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -o assembly_out \
@@ -277,14 +299,16 @@ General:
 
 ## 📁 Output Files (输出文件规范)
 
-After execution, the specified output directory contains:
+After execution, the output directory contains:
 
 | File | Description |
 | :--- | :--- |
-| `contigs.fa` | Final curated bacterial contigs in standard FASTA format. |
-| `fastbact.log` | Complete assembly log including read trimming stats, estimated genome size, k-mer metrics, peak RSS, and execution timing. |
+| `contigs.fa` | Final curated bacterial contigs in FASTA format. |
+| `assembly_graph.gfa` | Assembly graph in GFA v1.0 format. |
 
-Contig FASTA headers adhere to standard bioinformatics conventions:
+The assembly log is printed to stdout and stderr (create the output directory first and capture both streams, e.g. `mkdir -p assembly_out && set -o pipefail && fastBact ... -o assembly_out 2>&1 | tee assembly_out/fastbact.log`); it includes read trimming statistics, estimated genome size, k-mer metrics, peak RSS, and timing.
+
+Contig FASTA headers follow standard conventions:
 ```fasta
 >contig_1 length=285140 coverage=42.3
 ATGCTA...
@@ -296,20 +320,27 @@ CGGCTA...
 
 ## 🧪 Testing & Quality Gates (自动化测试)
 
-fastBact enforces strict regression testing and scientific quality gates. Run all unit and integration tests via:
+Run the locked test suite (debug: 441 tests = 440 existing tests plus the M9A version-consistency integration test; release: 440 tests because one existing `#[cfg(debug_assertions)]` library test is compiled out in release, while the new integration test passes in both profiles):
 
 ```bash
-cargo test --tests
+cargo fmt --check
+cargo clippy --locked --all-targets
+cargo test --locked --offline --lib
+cargo test --locked --offline --tests
+cargo test --locked --offline --release --lib
+cargo test --locked --offline --release --tests
+cargo build --locked --offline --release --bin fastBact
 ```
 
-All **440 unit tests and integration test suites** verify:
-- Deterministic `k=23` read error correction, `off` parity, `-t 4 == -t 8` determinism, and low-copy allele retention
-- Invariant paired-end fragment span validation
-- Reverse-strand coordinate invariance during consensus pileup
-- Atomic graph commit and rollback
-- Circular and tandem repeat traversal guards
-- Low-GC and High-GC synthetic chromosome reconstruction
+The suites verify:
+- CLI `-k` schedule validation, version reporting, and startup-log consistency
+- Deterministic `k=23` read error correction, `off` parity, thread determinism, and low-copy allele retention
+- Pairwise fragment-span validation and reverse-strand coordinate invariance
+- Atomic graph commit/rollback and circular/tandem repeat guards
 - M6B-1/2/3 graph simplification, exclusive k-mer coverage accounting, and Stage-4 dead-end pruning
+- Synthetic low/high-GC and end-to-end assembly scenarios
+
+CI (`.github/workflows/ci.yml`) pins Rust `1.89.0` as the primary toolchain plus a `stable` compatibility channel, uses `--locked` on all Cargo commands, prints runner OS/arch and toolchain versions, and runs fmt, clippy, debug/release tests, and release build.
 
 ---
 
@@ -319,14 +350,14 @@ All **440 unit tests and integration test suites** verify:
 
 > The repeat-resolution loop/re-entrancy contract (`F9(b)` versus `T34`) remains formally unresolved (`F23_ALGORITHM_CONTRACT_BLOCKED`; `C0-02R NOT ACCEPTED`). The M5 repeat-resolution optimization line was closed NO-GO on 2026-12-10 with zero validated production admissions and real-data witness feasibility untested. The frozen conservative resolver is unchanged.
 
-- **`F23_ALGORITHM_CONTRACT_BLOCKED`**: standing release blocker (Path B frozen baseline release); unchanged by this release or M7 results.
-- **`C0-02R NOT ACCEPTED`**: unchanged.
-- **`M5_REPEAT_RESOLUTION_OPTIMIZATION = NO_GO_CLOSED`** (2026-12-10): M5 line terminal; no production integration; real-data recoverability unknown; real-data witness feasibility untested; `0` validated production admissions.
-- **`--read-correction off` frozen default policy**: `fastBact --read-correction off` is the release-gate primary arm; `auto` is optional/secondary and never silently substituted.
-- **`POOLED26` `SRR1501128` E1 single-strain cross-repeat event**: known single-strain structural event on POOLED26 under M6B-3 (`edaab15e`), transparently disclosed; `M6B-4-Causal` record is `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS` (2026-12-15), with E1 Attribution/Flank Phasing and E2 local-junction limits as authorized limitations. M7 uses 16 new untouched strains disjoint from `SRR1501128` and POOLED27.
-- **M7 sovereign waiver — `G2` raw paired layer**: `fastBact off` has `1` local biological plasmid insertion on `SRR1501122` (`contig_181`, 886 bp; 168/122 QNAME-deduplicated strict FR read pairs, shared by SPAdes and Shovill) vs SKESA `0`, with net algorithm veto `PASS` and `0` `fastBact`-unique misassemblies verified on raw QUAST & indexed BAMs by Codex `gpt-6.2-sol HIGH`.
-- **M7 sovereign waiver — `G8`**: 16-row Shovill `done_marker_job_token` auxiliary-table formatting defect in `M7_BLIND_JOBID_MAP.tsv` logged as an authorized limitation without Repair 2 (audited `M7_BLIND_*` artifacts remain immutable).
-- **Path B disposition**: frozen baseline released with explicit authorized limitations; no claim that F23/C0-02R are resolved, no claim of zero real-misassembly rate for all data, and no extrapolation beyond the M7 16-strain panel.
+- **`F23_ALGORITHM_CONTRACT_BLOCKED`** / **`C0-02R NOT ACCEPTED`**: standing release blockers for the repeat-resolution contract; unchanged by v0.2.1 or M7 results.
+- **`M5_REPEAT_RESOLUTION_OPTIMIZATION = NO_GO_CLOSED`** (2026-12-10): M5 line terminal; no production integration; real-data witness feasibility untested; `0` validated production admissions.
+- **`--read-correction off` frozen default policy**: primary release-gate arm; `auto` is optional/secondary and never silently substituted.
+- **`POOLED26` `SRR1501128` E1 single-strain cross-repeat event**: known single-strain structural event on `POOLED26` under M6B-3 (`edaab15e`), transparently disclosed; `M6B-4-Causal` record is `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS` (2026-12-15), with E1 Attribution/Flank Phasing and E2 local-junction limits as authorized limitations.
+- **M7 completed evaluation (no longer unopened blind)**: 16 strains / 80 groups completed and audited. `G2` raw paired layer failed (`fastBact off` local misassemblies `1` on `SRR1501122` `contig_181`, 886 bp biological plasmid insertion, 168/122 QNAME-deduplicated strict FR pairs, shared by SPAdes/Shovill) vs SKESA `0`; net algorithm veto `PASS` (`0` fastBact-unique misassemblies verified on raw QUAST & indexed BAMs). `G8` closed `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS` (16-row Shovill auxiliary-table formatting defect; audited artifacts immutable).
+- **`0` unique misassemblies on a panel is not a universal `0%` misassembly rate**: `PRCA-v2` contains disclosed structural regressions (`SRR1501128` E1, `SRR2812570`, `SRR1505904`) and a heterologous-reference GF drop (`ERR351267`). No extrapolation beyond the 27-isolate PRCA-v2 and 16-strain M7 panels is claimed.
+- **Known limitations / M10 research items (`FB-V020-04`, `FB-V020-05`)**: (1) repeat-resolution loop/re-entrancy contract and conservative-resolver structural residuals (F23/C0-02R/E1/M7 G2) remain unresolved research limitations for M10; (2) benchmark scope limitations (single panel family, heterologous reference `ERR351267`, historical `Unicycler n=13`, M7 G8 auxiliary table) are documented, not fixed by release engineering. See [`benchmarks/README.md`](benchmarks/README.md) and the disclosures under `benchmarks/audits/`.
+- **Path B disposition**: frozen baseline released with explicit authorized limitations; no claim that F23/C0-02R are resolved, no claim of zero real-misassembly rate for all data, and no extrapolation beyond the evaluated panels.
 
 ---
 
@@ -335,12 +366,13 @@ All **440 unit tests and integration test suites** verify:
 ### License
 
 This project is dual-licensed under:
-- **MIT License** ([LICENSE-MIT](LICENSE) or http://opensource.org/licenses/MIT)
-- **Apache License, Version 2.0** ([LICENSE-APACHE](http://www.apache.org/licenses/LICENSE-2.0))
+
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+
+The root [`LICENSE`](LICENSE) file contains the MIT license text (identical to [`LICENSE-MIT`](LICENSE-MIT)). `Cargo.toml` declares `license = "MIT OR Apache-2.0"`.
 
 ### Citation
-
-If you use `fastBact` in your research, please cite:
 
 ```bibtex
 @software{fastbact2026,

@@ -1,25 +1,28 @@
-# ACTIVE TASK: fastBact — M8 Local Integration (M6B-1/2/3 Release Candidate `768a6c2`)
+# ACTIVE TASK: fastBact — M9A `v0.2.1` Release Engineering, Documentation & Reproducibility Hardening
 
-**Status (2026-12-16):** `M8_LOCAL_INTEGRATE_PENDING_POST_INTEGRATION_GATE` — release candidate merged locally into `main`; standalone pure-docs release commit and Slurm `qfree` post-integration gate in progress.
-- **Source Merge:** `feature/m6b3-stage4-outer-rde` (`768a6c2dba4c56bd73ea29b8a635e56fd99eea9e`) merged (`--no-ff`) into `main` as `a69cd29eeeb63afacbfa3423bb965ce867db0145`.
-- **Authority:** `M7_FINAL_RELEASE_DECISION.md` (`RELEASE_AUTHORIZED_WITH_WAIVER_AND_DISCLOSURES`; M7-B closure `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS`).
-- **Core Improvements Merged from `768a6c2`:**
-  - `M6B-1`: incoming-adjacency graph simplification speedup (bit-identical output; `src/graph/simplify.rs`).
-  - `M6B-2`: exclusive k-mer unitig coverage accounting (`src/graph/build.rs`).
-  - `M6B-3`: Stage-4 outer relative dead-end pruning (`src/main.rs`).
-- **PRCA-v2:** 27 strains, `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS`; `ERR351267` unfiltered coverage `92.851%`; Unicycler limited to historical B4 (`n=13`); `10.7931` new vs `19.2533` cumulative CPU-hours.
-- **M7 Independent Touch-Once Blind Evaluation:** 16 strains / 80 groups; primary arm `fastBact --read-correction off`: median GF `98.1815%`, NGA50 `75,065 bp`, mismatches `0.020/100 kbp`, indels `0.010/100 kbp`, wall `375.5 s`, peak RSS median `1.186 GiB` / max `1.663 GiB`, `8.50x` lower RSS than SKESA and `4.3–4.4x` lower than Shovill/SPAdes; `G0/G1/G3/G4/G5/G6/G7 = PASS`.
-- **Standing Invariants & Disclosures:**
+**Status (2026-12-16):** `M9A_READY_FOR_USER_ACCEPTANCE` (local branch `feature/m9a-release-hardening`; base `587f4d675efc1bc66670f2c7c95195a4b58ebb07`; **no `git merge`, `git push`, or `git tag`**; remote CI gate `G5 = PENDING_REMOTE_CI_PUSH`).
+
+- **Scope Completed (M9A-00 through M9A-08):**
+  - `M9A-00`: baseline manifest + 18-finding tracker (`M9A_BASELINE_MANIFEST.tsv`, `M9A_FINDINGS_TRACKER.tsv`; 13 `FIXED`, 3 `VERIFIED_NO_DEFECT`, 2 `DOCUMENTED_LIMITATION`, 0 `DEFERRED_WITH_RATIONALE`, 0 `BLOCKED`).
+  - `M9A-01`: `Cargo.toml`/`Cargo.lock` package `fastBact` version `0.2.1` (package only; no `cargo update`); `src/cli.rs` `#[command(version)]`; `src/main.rs` startup `env!("CARGO_PKG_VERSION")`; log label `Circular Contigs:`; new `tests/test_m9a_version_consistency.rs` verifies `--version`, `-V`, startup banner.
+  - `M9A-02`: v0.2.0 CI fmt failure repaired by formatting only permitted files (`src/graph/build.rs`, `src/graph/simplify.rs`, `src/cli.rs`, `src/main.rs`, new test); frozen `src/resolve/exspander.rs` (`310e0c08...`) and `src/resolve/mapper.rs` (`f93e6c9b...`) 0-byte diff; `.github/workflows/ci.yml` pinned Rust `1.89.0` + `stable` compatibility channel, `--locked` all Cargo commands, runner OS/arch + `rustc -Vv`/`cargo -V` logging; remote `G5 = PENDING_REMOTE_CI_PUSH`. Slurm `qfree` job `3565049`: `cargo fmt --check` exit 0; `cargo clippy --locked --all-targets` exit 0 (pre-existing style warnings only, 0 errors); debug `--lib` 230 / `--tests` 441 passed; release `--lib` 229 / `--tests` 440 passed (one existing `#[cfg(debug_assertions)]` test excluded in release); 0 failed / 0 ignored / test+build 0 warnings; release build exit 0, 0 warnings. Candidate binary SHA-256 `7d48b8de17d8f7150ef8a30d361a12807310bceb1779a4076ebada6f5e9aa3c4`.
+  - `M9A-03`: `README.md` calibrated/retracted overclaims, corrected opt-in auto-subsampling, six-stage + Stage 2.5 architecture, `contigs.fa` + `assembly_graph.gfa` + shell-redirected log example, dynamic CI badge, Rust `1.89.0`, `Linux x86_64 VERIFIED` / others `UNTESTED`; `benchmarks/protocols/M9A_README_CLAIM_EVIDENCE_MATRIX.tsv` links all README metrics to public TSVs.
+  - `M9A-04`: standard `LICENSE-MIT` (identical to root `LICENSE`) and `LICENSE-APACHE` added; `Cargo.toml` `MIT OR Apache-2.0` and README consistent; `M9A_LICENSE_VERIFICATION.md` = `M9A_LICENSE_VERIFICATION_PASS`.
+  - `M9A-05`: sanitized public `benchmarks/` (`README.md`, `protocols/`, `manifests/`, `results/`, `audits/`, `scripts/`) with PRCA-v2 (27) / M7 (16/80) manifests, per-isolate 500/200 matrices, paired stats with POOLED27 shared-BioSample / ERR351267 heterologous / Unicycler n=13 notes, raw-vs-adjudicated structural table, F23 Path B + E1 + M7 G2/G8 disclosures, SHA-256 raw bindings; no cluster paths/usernames/internal AI logs/FASTQ/BAM/GFA; M7 marked completed; `0` unique misassemblies != `0%` universal rate; FB-V020-04/05 documented as known limitations / M10 research. Verification: `verify_checksums.py` `VERIFY_OK`, `summarize_public_results.py` `SUMMARY_CHECK_OK`.
+  - `M9A-06`: RC/release equivalence (`PASS — 2/2 strains x 3/3 binaries byte-identical contigs.fa + assembly_graph.gfa`) on Slurm `qcpu_18i` (8 CPUs / 16 GiB), `SRR498276` & `SRR1284629` with archived M7 RC (`edaab15e...`), archived v0.2.0 (`e80bc5a2...`) and new v0.2.1 candidate binary; `M9A_RC_RELEASE_EQUIVALENCE.tsv` records `contigs.fa` / `assembly_graph.gfa` SHA-256, exit codes, version outputs, resources.
+  - `M9A-07`: release assets packaged on `qfree`: `release_assets/fastBact-v0.2.1-linux-x86_64.tar.gz` (SHA-256 `f5d5fc86...`), `SHA256SUMS`, `BUILD_INFO.txt`; unpacked `file` (ELF 64-bit x86-64 dynamically linked), `ldd`, `--version`/`-V` (`fastBact 0.2.1`), `--help`, synthetic smoke test passed; `M9A_RELEASE_ASSET_MANIFEST.tsv`, `M9A_BUILD_PROVENANCE.md`.
+  - `M9A-08`: `ACTIVE_TASK.md` + `docs/development/ACTIVE_TASK.md` updated; `docs/development/HANDOFF.md` top status banner marks all historical records below as immutable archive.
+- **Standing Invariants & Disclosures (unchanged):**
   - `F23_ALGORITHM_CONTRACT_BLOCKED` (Path B frozen baseline release)
   - `C0-02R NOT ACCEPTED`
   - `M5_REPEAT_RESOLUTION_OPTIMIZATION = NO_GO_CLOSED` (2026-12-10; `0` validated production admissions; real-data witness feasibility untested)
   - `--read-correction off` frozen default policy (`auto` optional/secondary)
   - `POOLED26` `SRR1501128` E1 single-strain cross-repeat event (`M6B-4-Causal` `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS`)
-  - Sovereign waiver `M7 G2` raw paired layer: `1` local biological plasmid insertion on `SRR1501122` vs SKESA `0`, net algorithm veto `PASS` / `0` `fastBact`-unique misassemblies verified on raw QUAST & indexed BAMs by Codex Sol
-  - Sovereign waiver `M7 G8`: 16-row Shovill `done_marker_job_token` auxiliary-table formatting defect
-  - ZERO modifications under `src/`, `tests/`, `Cargo.toml`, or `Cargo.lock`; `git diff 768a6c2..HEAD -- src/` strictly empty
-  - `M5_DEVELOPMENT_PLAN.md` remains untracked
-  - Never push or create tags; audited `M7_BLIND_*` artifacts immutable
-- **Post-Integration Gate:** Slurm `qfree` (8 CPUs) `cargo test --offline` (440 passed / 0 failed / 0 warnings) and `cargo build --release --offline --bin fastBact`; receipt at `/hpcfs/fhome/caizhh/fastbact-benchmark-data/reports/m8_integration/M8_LOCAL_INTEGRATION_RECEIPT.md`.
+  - M7 completed evaluation (no longer "unopened blind"); M7 `G2` raw paired layer local `1` vs SKESA `0` waived/disclosed with net algorithm veto `PASS` (`0` unique); `G8` closed `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS` (16-row Shovill auxiliary-table formatting defect)
+  - `FB-V020-04` / `FB-V020-05` documented known limitations / M10 research
+  - ZERO scientific algorithm semantic changes; no test deleted/disabled; frozen resolver hashes unchanged; `M5_DEVELOPMENT_PLAN.md` untracked; `main`/tag `v0.2.0`/M7 raw data untouched
+  - Never push or create tags; audited `M7_BLIND_*`/PRCA-v2 raw artifacts immutable
+- **Slurm Accounting:** `M9A_SLURM_ACCOUNTING.tsv` total `2.6732` allocated CPU-hours <= 15.0; all compilation/tests/packaging on `qfree`, all equivalence runs on `qcpu_18i`; no heavy work on login nodes.
+- **Archive:** `/hpcfs/fhome/caizhh/fastbact-benchmark-data/reports/m9a/` (final package: `M9A_FINAL_ACCEPTANCE_PACKAGE.md`).
 - **Governing Policy:** `~/.config/ai-collaboration/POLICY.md` (Multi-AI Collaboration V4.0).
-- **Next Action:** Complete post-integration Slurm gate and write `M8_LOCAL_INTEGRATION_RECEIPT.md`; await separate authorization for push/tag.
+- **Next Action:** Await user acceptance of branch `feature/m9a-release-hardening`; separate authorization required for `git merge` to `main`, `git push`, tag `v0.2.1`, GitHub Release, and remote CI verification (`G5`).

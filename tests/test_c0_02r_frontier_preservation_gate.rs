@@ -14,8 +14,9 @@ use fastbact::resolve::mapper::{
     map_paired_reads, InsertSizeDist, PairLinkMatrix, ReadPairEvidence,
 };
 
-const MINIMAP2_BIN: &str =
-    "/hpcfs/fhome/caizhh/.local/lib/python3.9/site-packages/quast_libs/minimap2/minimap2";
+fn minimap2_bin() -> String {
+    std::env::var("MINIMAP2_BIN").unwrap_or_else(|_| "minimap2".to_string())
+}
 
 fn dna(seed: u64, len: usize) -> Vec<u8> {
     (0..len)
@@ -324,7 +325,7 @@ fn test_boundary_sweep_63_64_65_66_short_nodes() {
         let raw_sha = sha256_of_file(&raw_fa_path);
 
         // Level D: Reference coverage & Minimap2 alignment
-        let mm2_output_default = Command::new(MINIMAP2_BIN)
+        let mm2_output_default = Command::new(minimap2_bin())
             .args(&[
                 "-c",
                 "--cs=short",
@@ -336,7 +337,7 @@ fn test_boundary_sweep_63_64_65_66_short_nodes() {
         assert!(mm2_output_default.status.success());
         let paf_default = String::from_utf8_lossy(&mm2_output_default.stdout);
 
-        let mm2_output_raw = Command::new(MINIMAP2_BIN)
+        let mm2_output_raw = Command::new(minimap2_bin())
             .args(&[
                 "-c",
                 "--cs=short",
@@ -456,7 +457,7 @@ fn test_boundary_sweep_with_terminal_flank_node() {
         }
 
         // Minimap2 alignment
-        let mm2_output = Command::new(MINIMAP2_BIN)
+        let mm2_output = Command::new(minimap2_bin())
             .args(&[
                 "-c",
                 "--cs=short",
