@@ -5,6 +5,7 @@
 
 use crate::common::bitseq::{is_acgt_ascii, reverse_complement_ascii, ReadBank};
 use crate::common::sketch::splitmix64;
+use crate::ingest::estimator::extract_read_id_prefix;
 use anyhow::{Context, Result};
 use std::io::BufRead;
 use std::path::Path;
@@ -487,6 +488,18 @@ pub fn ingest_reads_ext<P: AsRef<Path>>(
 }
 
 /// Configurable read ingest with optional trimming, merging, detailed statistics tracking, and custom PRNG seed.
+///
+/// FB-V020-07 (M9B): every record pair is additionally validated for mate-ID
+/// consistency before trimming/merging. IDs are compared after normalization
+/// (trailing whitespace comment stripped, `/1` / `/2` mate suffix removed),
+/// which accepts identical IDs, the `/1`-`/2` suffix convention, Illumina
+/// CASAVA 1.8+ headers (`@INST:RUN:FC:LANE:TILE:X:Y 1:N:0:ACT` vs
+/// `2:N:0:ACT`), and SRA/ENA headers (`@SRR123.1 ...` or `.1/1` vs `.1/2`),
+/// for plain and gzip-compressed inputs alike. Reordered R2, wrong-sample
+/// FASTQs, unequal record counts, missing mates, and corrupt records fail
+/// fast with a non-zero error carrying the 1-based record index and the raw
+/// R1/R2 IDs. The validation runs before the subsampling skip so that even
+/// discarded pairs are checked.
 // Pre-existing A3 public API (8 parameters); M1A keeps the signature stable
 // for existing callers instead of refactoring the ingest entry points.
 #[allow(clippy::too_many_arguments)]
@@ -518,6 +531,20 @@ pub fn ingest_reads_ext_with_seed<P: AsRef<Path>>(
             (Some(Ok(rec1)), Some(Ok(rec2))) => {
                 pair_idx += 1;
                 stats.input_read_pairs += 1;
+
+                // FB-V020-07 (M9B): normalized mate-ID consistency check.
+                // Must run before the subsampling skip so every record pair
+                // is validated, not only the retained subset.
+                let id1 = extract_read_id_prefix(rec1.id());
+                let id2 = extract_read_id_prefix(rec2.id());
+                if id1 != id2 {
+                    anyhow::bail!(
+                        "Paired-end FASTQ mate ID mismatch at record #{}: R1 ID '{}' does not match R2 ID '{}' (R1 and R2 must originate from the same library in the same order)",
+                        pair_idx,
+                        String::from_utf8_lossy(rec1.id()),
+                        String::from_utf8_lossy(rec2.id())
+                    );
+                }
 
                 let s1 = rec1.seq();
                 let q1 = rec1.qual().unwrap_or(&[]);
@@ -612,17 +639,44 @@ pub fn ingest_reads_ext_with_seed<P: AsRef<Path>>(
                     }
                 }
             }
-            (Some(Err(e)), _) => anyhow::bail!("Corrupted record in R1 FASTQ: {}", e),
-            (_, Some(Err(e))) => anyhow::bail!("Corrupted record in R2 FASTQ: {}", e),
-            (Some(Ok(_)), None) | (None, Some(Ok(_))) => {
-                anyhow::bail!("Mismatched paired-end FASTQ mate counts between R1 and R2")
-            }
+            // FB-V020-07 (M9B): corrupt records report the 1-based record
+            // index and, when the mate record parsed, its raw ID for triage.
+            (Some(Err(e)), Some(Ok(rec2))) => anyhow::bail!(
+                "Corrupted record in R1 FASTQ at record #{}: {} (paired R2 record ID '{}')",
+                pair_idx + 1,
+                e,
+                String::from_utf8_lossy(rec2.id())
+            ),
+            (Some(Ok(rec1)), Some(Err(e))) => anyhow::bail!(
+                "Corrupted record in R2 FASTQ at record #{}: {} (paired R1 record ID '{}')",
+                pair_idx + 1,
+                e,
+                String::from_utf8_lossy(rec1.id())
+            ),
+            (Some(Err(e)), _) => anyhow::bail!(
+                "Corrupted record in R1 FASTQ at record #{}: {}",
+                pair_idx + 1,
+                e
+            ),
+            (_, Some(Err(e))) => anyhow::bail!(
+                "Corrupted record in R2 FASTQ at record #{}: {}",
+                pair_idx + 1,
+                e
+            ),
+            (Some(Ok(_)), None) | (None, Some(Ok(_))) => anyhow::bail!(
+                "Mismatched paired-end FASTQ mate counts between R1 and R2 (orphan record #{} after {} complete pair records; the missing mate ends the run)",
+                pair_idx + 1,
+                pair_idx
+            ),
             (None, None) => break,
         }
     }
 
     if r1_reader.next().is_some() || r2_reader.next().is_some() {
-        anyhow::bail!("Mismatched paired-end FASTQ mate counts between R1 and R2");
+        anyhow::bail!(
+            "Mismatched paired-end FASTQ mate counts between R1 and R2 (trailing unparsed records after {} complete pair records)",
+            pair_idx
+        );
     }
 
     if bank.total_reads() == 0 {

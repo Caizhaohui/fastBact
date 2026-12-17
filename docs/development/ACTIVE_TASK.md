@@ -2,6 +2,20 @@
 
 **Status (2026-12-16):** `M9A_READY_FOR_USER_ACCEPTANCE` (local branch `feature/m9a-release-hardening`; base `587f4d675efc1bc66670f2c7c95195a4b58ebb07`; **no `git merge`, `git push`, or `git tag`**; remote CI gate `G5 = PENDING_REMOTE_CI_PUSH`).
 
+---
+
+## M9B: v0.2.2 Input & Output Reliability Hardening (`feature/m9b-io-reliability`)
+
+**Status (2026-12-17):** implementation complete in the worktree; **pending Slurm `qfree` gates** (`cargo fmt --check`, `cargo clippy --locked --all-targets`, debug/release `--lib` + `--tests`, release build). No frozen-core file touched (`src/resolve/exspander.rs`, `src/resolve/mapper.rs`, `src/graph/build.rs`, `src/graph/simplify.rs`, `src/graph/local_multik.rs`); no heavy cargo work on login nodes.
+
+- **FB-V020-07 (Task 1)**: PE FASTQ mate-ID consistency validation in `src/ingest/trim_merge.rs`. `ingest_reads_ext_with_seed` now compares normalized mate IDs per record pair (whitespace comment stripped, `/1`-`/2` suffix removed, reusing `estimator::extract_read_id_prefix`) before the subsampling skip. Accepts identical IDs, `/1`-`/2` suffixes, CASAVA 1.8+ (`1:N:0:ACT` vs `2:N:0:ACT`), SRA/ENA comment and `.1/1`-`.1/2` styles, plain or gzipped inputs. Rejects reordered R2, wrong-sample FASTQs with matching counts, unequal counts / missing mates, and corrupt records with a non-zero error carrying the 1-based record index and raw R1/R2 IDs. Tests: `tests/test_m9b_mate_id_validation.rs` (12 cases).
+- **FB-V020-13 (Task 2)**: FASTA/GFA staged output integrity contract in `src/polish/output.rs`. `write_outputs` stages `contigs.fa` + `assembly_graph.gfa` in `.fastbact.tmp.<pid>.<nonce>` inside the target directory (tempfile `rand_bytes` nonce), flush + `sync_all()`, integrity-verify (FASTA `>`-header count == curated contig count, empty exactly when zero contigs; GFA non-empty and starts with `H\tVN:Z:1.0`), then commits via atomic per-file renames. Any failure removes the staging directory and exactly the files this run already committed — no partial `contigs.fa`, truncated GFA, or mixed state. Success-path FASTA bytes unchanged (M1C-05 SHA-256 isolation test still valid). Tests: `tests/test_m9b_output_contract.rs` (4 cases: normal, existing output dir, read-only target dir [root-bypass skip], GFA-fault injection).
+- **FB-V020-11 (Task 3)**: explicit peak-RSS enum in `src/main.rs`. `read_peak_rss_mb() -> RssMeasurement { MeasuredMb(f64), UnsupportedPlatform, ReadFailed(String) }` with testable `parse_vmhwm_kb` / `read_vmhwm_kb_from` helpers; the summary log now prints `NA (platform_unsupported)` / `NA (read_failed: <reason>)` via `format_peak_rss` — never a fabricated `0.0 MB`. Unit tests in `src/main.rs` (`mod m9b_peak_rss_tests`): valid VmHWM parsing, missing VmHWM line, invalid number, unreadable path, format semantics, no-zero-fabrication.
+- **Docs**: README M9B section, Output Files atomicity/`NA` semantics, Testing bullet list; this file.
+- **Next Action**: run Slurm `qfree` G1/G4 gates over the worktree, then independent review (`R8`/`R9`).
+
+---
+
 - **Scope Completed (M9A-00 through M9A-08):**
   - `M9A-00`: baseline manifest + 18-finding tracker (`M9A_BASELINE_MANIFEST.tsv`, `M9A_FINDINGS_TRACKER.tsv`; 13 `FIXED`, 3 `VERIFIED_NO_DEFECT`, 2 `DOCUMENTED_LIMITATION`, 0 `DEFERRED_WITH_RATIONALE`, 0 `BLOCKED`).
   - `M9A-01`: `Cargo.toml`/`Cargo.lock` package `fastBact` version `0.2.1` (package only; no `cargo update`); `src/cli.rs` `#[command(version)]`; `src/main.rs` startup `env!("CARGO_PKG_VERSION")`; log label `Circular Contigs:`; new `tests/test_m9a_version_consistency.rs` verifies `--version`, `-V`, startup banner.
