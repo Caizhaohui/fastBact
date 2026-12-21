@@ -5,7 +5,9 @@
 
 use crate::common::bitseq::{is_acgt_ascii, reverse_complement_ascii, ReadBank};
 use crate::common::sketch::splitmix64;
-use crate::ingest::estimator::extract_read_id_prefix;
+use crate::ingest::estimator::{
+    ensure_distinct_mate_files, extract_read_id_prefix, validate_mate_orientation,
+};
 use anyhow::{Context, Result};
 use std::io::BufRead;
 use std::path::Path;
@@ -513,6 +515,9 @@ pub fn ingest_reads_ext_with_seed<P: AsRef<Path>>(
     enable_merge: bool,
     seed: u64,
 ) -> Result<(ReadBank, IngestStats)> {
+    // M9C-02 Layer 1: reject the same physical file passed as both -1 and -2.
+    ensure_distinct_mate_files(&r1_path, &r2_path)?;
+
     let mut r1_reader = open_fastx(&r1_path)?;
     let mut r2_reader = open_fastx(&r2_path)?;
 
@@ -543,6 +548,17 @@ pub fn ingest_reads_ext_with_seed<P: AsRef<Path>>(
                         pair_idx,
                         String::from_utf8_lossy(rec1.id()),
                         String::from_utf8_lossy(rec2.id())
+                    );
+                }
+                if let Err(reason) =
+                    validate_mate_orientation(rec1.id(), rec2.id())
+                {
+                    anyhow::bail!(
+                        "Paired-end FASTQ mate orientation mismatch at record #{}: R1 ID '{}' / R2 ID '{}' rejected: {}",
+                        pair_idx,
+                        String::from_utf8_lossy(rec1.id()),
+                        String::from_utf8_lossy(rec2.id()),
+                        reason
                     );
                 }
 

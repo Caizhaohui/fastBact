@@ -6,6 +6,8 @@ data/
 benchmark-results/
 benchmark/
 scripts/
+# M9C-06: the public offline benchmark recompute script ships with the repo.
+!benchmarks/scripts/
 shovill/
 shovill-master/
 logs/
