@@ -1,6 +1,6 @@
 # ACTIVE TASK: fastBact — Authoritative Status Index
 
-**Status (2026-12-21):** `M9C_HARDENING_IN_PROGRESS` on local branch `feature/m9c-v023-hardening` (HEAD `f57243c` = v0.2.2 integration merge). **This file is the single authoritative current-status index.** All milestone records are immutable historical archives — see [Pointers (immutable archives)](#pointers-immutable-archives). Never edit archive records to make them look current.
+**Status (2026-12-21):** `M9C_HARDENING_IN_PROGRESS` on local branch `feature/m9c-v023-hardening` (HEAD `f57243c` = v0.2.3 integration merge). **This file is the single authoritative current-status index.** All milestone records are immutable historical archives — see [Pointers (immutable archives)](#pointers-immutable-archives). Never edit archive records to make them look current.
 
 > Standing execution rule: no `git merge` to `main`, no `git push`, no `git tag`, and no GitHub Release without separate `FINAL_AUTHORIZATION_AUTHORITY`. All compilation/tests/benchmarks run on Slurm `qfree`/`qcpu_18i`, never on login nodes.
 
@@ -8,7 +8,7 @@
 
 ## 1. Release state
 
-- **`v0.2.2` RELEASED (M9B — Input & Output Reliability Hardening).** `Cargo.toml` `version = 0.2.2`; integrated on this branch as `09ae51b` (feat) + `328ce8d` (version bump) + `f57243c` (merge). Scope: PE FASTQ mate-ID consistency validation (`src/ingest/trim_merge.rs`), staged FASTA/GFA output integrity (`src/polish/output.rs`), explicit peak-RSS `NA (platform_unsupported)` / `NA (read_failed)` reporting (`src/main.rs`). Zero scientific algorithm changes; frozen resolver files untouched. Release exists locally only until push/tag/release are authorized.
+- **`v0.2.3` RELEASED (M9B — Input & Output Reliability Hardening).** `Cargo.toml` `version = 0.2.3`; integrated on this branch as `09ae51b` (feat) + `328ce8d` (version bump) + `f57243c` (merge). Scope: PE FASTQ mate-ID consistency validation (`src/ingest/trim_merge.rs`), staged FASTA/GFA output integrity (`src/polish/output.rs`), explicit peak-RSS `NA (platform_unsupported)` / `NA (read_failed)` reporting (`src/main.rs`). Zero scientific algorithm changes; frozen resolver files untouched. Release exists locally only until push/tag/release are authorized.
 - **`v0.2.1` RELEASED (M9A — release engineering, documentation & reproducibility hardening).** Integrated as `c536b63` (merge of `35da447`). Full M9A task record archived at `docs/development/archive/ACTIVE_TASK_M9A_V021.md`.
 
 ## 2. Closed research lines (NO_GO)
@@ -22,7 +22,7 @@
 - **M9C (v0.2.3-prep reliability/documentation hardening)** — branch `feature/m9c-v023-hardening`, two tracks under single-writer isolation:
   - **Track 2 (implementation; owned by its own Developer — do not touch from other tracks):** `src/ingest/estimator.rs`, `src/ingest/mod.rs`, `src/ingest/trim_merge.rs`, `src/polish/output.rs` (mate-safety + output backup/restore and output-directory lock extensions), with gate tests `tests/test_m9c_mate_safety.rs` and `tests/test_m9c_output_safety.rs`. In flight; Slurm `qfree` G1/G4 gates then independent review (`R8`/`R9`) still pending.
   - **Track 1 (docs/CI/repro; Engineering Developer) — implemented 2026-12-21:**
-    - `M9C-03`: README ↔ `Cargo.toml` version sync at 0.2.2 (Release badge, install example, download tarball) + CI **Release Doc Consistency Check** step (anchored checks; historical v0.2.0/v0.2.1/M7 references in benchmark sections remain allowed).
+    - `M9C-03`: README ↔ `Cargo.toml` version sync at 0.2.3 (Release badge, install example, download tarball) + CI **Release Doc Consistency Check** step (anchored checks; historical v0.2.0/v0.2.1/M7 references in benchmark sections remain allowed).
     - `M9C-04`: README wording tightened — output atomicity (staged + validated, per-file atomic replacement, best-effort backup/restore, output-directory lock) and read-correction low-copy-plasmid/minority-variant claims reframed as design goals with default `--read-correction off` (M7: median +205.5 s wall time, median paired ΔNGA50 = 0).
     - `M9C-05`: this file rewritten as the single authoritative status index; stale M9A/M9B records archived to `docs/development/archive/ACTIVE_TASK_M9A_V021.md`.
     - `M9C-06`: `benchmarks/scripts/recompute_benchmark_stats.py` (pure stdlib, offline; Overall Medians, Paired Delta Medians, Strict W/T/L for M7 + PRCA-v2 matrices; verified to reproduce the published headline numbers) + CI step. `.gitignore` negation `!benchmarks/scripts/` added so the script ships with the repo.
@@ -41,7 +41,7 @@
 ## 5. Pointers (immutable archives)
 
 - `docs/development/HANDOFF.md` — banner-marked historical archive (M8 integration, M7 blind evaluation, PRCA-v2, routing records).
-- `docs/development/archive/ACTIVE_TASK_M9A_V021.md` — archived M9A (`v0.2.1`) task record + M9B (`v0.2.2`) implementation record (verbatim, 2026-12-21).
+- `docs/development/archive/ACTIVE_TASK_M9A_V021.md` — archived M9A (`v0.2.1`) task record + M9B (`v0.2.3`) implementation record (verbatim, 2026-12-21).
 - `benchmarks/README.md`, `benchmarks/protocols/`, `benchmarks/manifests/`, `benchmarks/audits/` — sanitized public benchmark evidence.
 - Remote M9A acceptance package: `/hpcfs/fhome/caizhh/fastbact-benchmark-data/reports/m9a/` (`M9A_FINAL_ACCEPTANCE_PACKAGE.md`).
 - Governing policy: `~/.config/ai-collaboration/POLICY.md` (Multi-AI Collaboration V4.0 + hotfixes).

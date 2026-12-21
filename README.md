@@ -198,7 +198,7 @@ cargo build --locked --release
 
 # 3. Check binary version
 ./target/release/fastBact --version
-# Output: fastBact 0.2.2
+# Output: fastBact 0.2.3
 ```
 
 Optionally install into `$PATH`:
