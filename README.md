@@ -3,7 +3,7 @@
 [![CI](https://github.com/Caizhaohui/fastBact/actions/workflows/ci.yml/badge.svg)](https://github.com/Caizhaohui/fastBact/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/language-Rust%202021-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-blue.svg)](#-license--citation-开源协议与引用)
-[![Release](https://img.shields.io/badge/release-v0.2.1-green.svg)](https://github.com/Caizhaohui/fastBact/releases)
+[![Release](https://img.shields.io/badge/release-v0.2.2-green.svg)](https://github.com/Caizhaohui/fastBact/releases)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86__64%20VERIFIED-lightgrey.svg)](#-installation--requirements-安装与构建)
 
 > **Memory-efficient bacterial short-read *de novo* genome assembler in pure Rust**  
@@ -62,7 +62,7 @@ High-throughput short-read sequencing (Illumina PE150) remains widely used for b
    - In-memory consensus pileup polishing of final unitigs.
 7. **Opt-in Read Error Correction (`--read-correction`, default `off`)**:
    - Default is `off` (frozen release-gate primary arm). `auto`/`on` are optional secondary modes; `auto` applies only when post-ingest coverage is `>= 40x` within the memory budget.
-   - Deterministic 3-pass `k=23` Bloom-prefiltered trusted k-mer corrector running in Stage 2.5; preserves read count, order, length, R1/R2 mate correspondence, low-copy plasmids, and minority alleles.
+   - Deterministic 3-pass `k=23` Bloom-prefiltered trusted k-mer corrector running in Stage 2.5; preservation of read count, order, length, and R1/R2 mate correspondence is enforced by the corrector's design, while preservation of low-copy plasmids and minority variants (minority alleles) is a **design goal**, not a measured guarantee. The default remains `--read-correction off`: in the completed M7 16-strain panel, enabling `auto` cost a median **+205.5 s** wall time with a median paired ΔNGA50 of **0 bp** (no contiguity benefit on that panel).
 
 ---
 
@@ -198,7 +198,7 @@ cargo build --locked --release
 
 # 3. Check binary version
 ./target/release/fastBact --version
-# Output: fastBact 0.2.1
+# Output: fastBact 0.2.2
 ```
 
 Optionally install into `$PATH`:
@@ -209,7 +209,7 @@ cargo install --locked --path .
 
 ### Prebuilt Release Asset
 
-Release assets reference `fastBact-v0.2.1-linux-x86_64.tar.gz` with `SHA256SUMS` and `BUILD_INFO.txt`. The executable is dynamically linked against the platform C library; verify with `ldd` on the target system.
+Release assets reference `fastBact-v0.2.2-linux-x86_64.tar.gz` with `SHA256SUMS` and `BUILD_INFO.txt`. The executable is dynamically linked against the platform C library; verify with `ldd` on the target system.
 
 ---
 
@@ -315,7 +315,7 @@ After execution, the output directory contains:
 
 The assembly log is printed to stdout and stderr (create the output directory first and capture both streams, e.g. `mkdir -p assembly_out && set -o pipefail && fastBact ... -o assembly_out 2>&1 | tee assembly_out/fastbact.log`); it includes read trimming statistics, estimated genome size, k-mer metrics, peak RSS, and timing.
 
-Both files are produced atomically: they are staged inside a hidden `.fastbact.tmp.<pid>.<nonce>` directory, fsynced, integrity-checked, and only then renamed into the output directory. A failed or interrupted run cleans up after itself — no partial `contigs.fa`, truncated `assembly_graph.gfa`, or leftover `.fastbact.tmp.*` staging directories remain.
+Outputs are staged and validated before per-file atomic replacement. Pre-existing outputs are backed up for best-effort restoration on recoverable commit failures, and an output-directory lock guards against concurrent writes. A failed or interrupted run cleans up after itself — no partial `contigs.fa`, truncated `assembly_graph.gfa`, or leftover `.fastbact.tmp.*` staging directories remain.
 
 The peak RSS in the summary log reports a real measurement when available; when the platform does not provide `VmHWM` accounting or the read fails, the log shows `NA (platform_unsupported)` or `NA (read_failed: <reason>)` rather than a fabricated number.
 

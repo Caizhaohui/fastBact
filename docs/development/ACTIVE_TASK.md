@@ -1,42 +1,10 @@
-# ACTIVE TASK: fastBact — M9A `v0.2.1` Release Engineering, Documentation & Reproducibility Hardening
+# ACTIVE TASK (pointer stub) — moved to repository root, 2026-12-21 (M9C-05)
 
-**Status (2026-12-16):** `M9A_READY_FOR_USER_ACCEPTANCE` (local branch `feature/m9a-release-hardening`; base `587f4d675efc1bc66670f2c7c95195a4b58ebb07`; **no `git merge`, `git push`, or `git tag`**; remote CI gate `G5 = PENDING_REMOTE_CI_PUSH`).
+The **single authoritative current-status index** is the repository-root [`ACTIVE_TASK.md`](../../ACTIVE_TASK.md).
 
----
+This file is no longer a status record. Historical content that previously lived here:
 
-## M9B: v0.2.2 Input & Output Reliability Hardening (`feature/m9b-io-reliability`)
+- **M9A (`v0.2.1`) task record** — archived verbatim at [`archive/ACTIVE_TASK_M9A_V021.md`](archive/ACTIVE_TASK_M9A_V021.md).
+- **M9B (`v0.2.2`) implementation record** — preserved as Appendix A of [`archive/ACTIVE_TASK_M9A_V021.md`](archive/ACTIVE_TASK_M9A_V021.md).
 
-**Status (2026-12-17):** implementation complete in the worktree; **pending Slurm `qfree` gates** (`cargo fmt --check`, `cargo clippy --locked --all-targets`, debug/release `--lib` + `--tests`, release build). No frozen-core file touched (`src/resolve/exspander.rs`, `src/resolve/mapper.rs`, `src/graph/build.rs`, `src/graph/simplify.rs`, `src/graph/local_multik.rs`); no heavy cargo work on login nodes.
-
-- **FB-V020-07 (Task 1)**: PE FASTQ mate-ID consistency validation in `src/ingest/trim_merge.rs`. `ingest_reads_ext_with_seed` now compares normalized mate IDs per record pair (whitespace comment stripped, `/1`-`/2` suffix removed, reusing `estimator::extract_read_id_prefix`) before the subsampling skip. Accepts identical IDs, `/1`-`/2` suffixes, CASAVA 1.8+ (`1:N:0:ACT` vs `2:N:0:ACT`), SRA/ENA comment and `.1/1`-`.1/2` styles, plain or gzipped inputs. Rejects reordered R2, wrong-sample FASTQs with matching counts, unequal counts / missing mates, and corrupt records with a non-zero error carrying the 1-based record index and raw R1/R2 IDs. Tests: `tests/test_m9b_mate_id_validation.rs` (12 cases).
-- **FB-V020-13 (Task 2)**: FASTA/GFA staged output integrity contract in `src/polish/output.rs`. `write_outputs` stages `contigs.fa` + `assembly_graph.gfa` in `.fastbact.tmp.<pid>.<nonce>` inside the target directory (tempfile `rand_bytes` nonce), flush + `sync_all()`, integrity-verify (FASTA `>`-header count == curated contig count, empty exactly when zero contigs; GFA non-empty and starts with `H\tVN:Z:1.0`), then commits via atomic per-file renames. Any failure removes the staging directory and exactly the files this run already committed — no partial `contigs.fa`, truncated GFA, or mixed state. Success-path FASTA bytes unchanged (M1C-05 SHA-256 isolation test still valid). Tests: `tests/test_m9b_output_contract.rs` (4 cases: normal, existing output dir, read-only target dir [root-bypass skip], GFA-fault injection).
-- **FB-V020-11 (Task 3)**: explicit peak-RSS enum in `src/main.rs`. `read_peak_rss_mb() -> RssMeasurement { MeasuredMb(f64), UnsupportedPlatform, ReadFailed(String) }` with testable `parse_vmhwm_kb` / `read_vmhwm_kb_from` helpers; the summary log now prints `NA (platform_unsupported)` / `NA (read_failed: <reason>)` via `format_peak_rss` — never a fabricated `0.0 MB`. Unit tests in `src/main.rs` (`mod m9b_peak_rss_tests`): valid VmHWM parsing, missing VmHWM line, invalid number, unreadable path, format semantics, no-zero-fabrication.
-- **Docs**: README M9B section, Output Files atomicity/`NA` semantics, Testing bullet list; this file.
-- **Next Action**: run Slurm `qfree` G1/G4 gates over the worktree, then independent review (`R8`/`R9`).
-
----
-
-- **Scope Completed (M9A-00 through M9A-08):**
-  - `M9A-00`: baseline manifest + 18-finding tracker (`M9A_BASELINE_MANIFEST.tsv`, `M9A_FINDINGS_TRACKER.tsv`; 13 `FIXED`, 3 `VERIFIED_NO_DEFECT`, 2 `DOCUMENTED_LIMITATION`, 0 `DEFERRED_WITH_RATIONALE`, 0 `BLOCKED`).
-  - `M9A-01`: `Cargo.toml`/`Cargo.lock` package `fastBact` version `0.2.1` (package only; no `cargo update`); `src/cli.rs` `#[command(version)]`; `src/main.rs` startup `env!("CARGO_PKG_VERSION")`; log label `Circular Contigs:`; new `tests/test_m9a_version_consistency.rs` verifies `--version`, `-V`, startup banner.
-  - `M9A-02`: v0.2.0 CI fmt failure repaired by formatting only permitted files (`src/graph/build.rs`, `src/graph/simplify.rs`, `src/cli.rs`, `src/main.rs`, new test); frozen `src/resolve/exspander.rs` (`310e0c08...`) and `src/resolve/mapper.rs` (`f93e6c9b...`) 0-byte diff; `.github/workflows/ci.yml` pinned Rust `1.89.0` + `stable` compatibility channel, `--locked` all Cargo commands, runner OS/arch + `rustc -Vv`/`cargo -V` logging; remote `G5 = PENDING_REMOTE_CI_PUSH`. Slurm `qfree` job `3565049`: `cargo fmt --check` exit 0; `cargo clippy --locked --all-targets` exit 0 (pre-existing style warnings only, 0 errors); debug `--lib` 230 / `--tests` 441 passed; release `--lib` 229 / `--tests` 440 passed (one existing `#[cfg(debug_assertions)]` test excluded in release); 0 failed / 0 ignored / test+build 0 warnings; release build exit 0, 0 warnings. Candidate binary SHA-256 `7d48b8de17d8f7150ef8a30d361a12807310bceb1779a4076ebada6f5e9aa3c4`.
-  - `M9A-03`: `README.md` calibrated/retracted overclaims, corrected opt-in auto-subsampling, six-stage + Stage 2.5 architecture, `contigs.fa` + `assembly_graph.gfa` + shell-redirected log example, dynamic CI badge, Rust `1.89.0`, `Linux x86_64 VERIFIED` / others `UNTESTED`; `benchmarks/protocols/M9A_README_CLAIM_EVIDENCE_MATRIX.tsv` links all README metrics to public TSVs.
-  - `M9A-04`: standard `LICENSE-MIT` (identical to root `LICENSE`) and `LICENSE-APACHE` added; `Cargo.toml` `MIT OR Apache-2.0` and README consistent; `M9A_LICENSE_VERIFICATION.md` = `M9A_LICENSE_VERIFICATION_PASS`.
-  - `M9A-05`: sanitized public `benchmarks/` (`README.md`, `protocols/`, `manifests/`, `results/`, `audits/`, `scripts/`) with PRCA-v2 (27) / M7 (16/80) manifests, per-isolate 500/200 matrices, paired stats with POOLED27 shared-BioSample / ERR351267 heterologous / Unicycler n=13 notes, raw-vs-adjudicated structural table, F23 Path B + E1 + M7 G2/G8 disclosures, SHA-256 raw bindings; no cluster paths/usernames/internal AI logs/FASTQ/BAM/GFA; M7 marked completed; `0` unique misassemblies != `0%` universal rate; FB-V020-04/05 documented as known limitations / M10 research. Verification: `verify_checksums.py` `VERIFY_OK`, `summarize_public_results.py` `SUMMARY_CHECK_OK`.
-  - `M9A-06`: RC/release equivalence (`PASS — 2/2 strains x 3/3 binaries byte-identical contigs.fa + assembly_graph.gfa`) on Slurm `qcpu_18i` (8 CPUs / 16 GiB), `SRR498276` & `SRR1284629` with archived M7 RC (`edaab15e...`), archived v0.2.0 (`e80bc5a2...`) and new v0.2.1 candidate binary; `M9A_RC_RELEASE_EQUIVALENCE.tsv` records `contigs.fa` / `assembly_graph.gfa` SHA-256, exit codes, version outputs, resources.
-  - `M9A-07`: release assets packaged on `qfree`: `release_assets/fastBact-v0.2.1-linux-x86_64.tar.gz` (SHA-256 `f5d5fc86...`), `SHA256SUMS`, `BUILD_INFO.txt`; unpacked `file` (ELF 64-bit x86-64 dynamically linked), `ldd`, `--version`/`-V` (`fastBact 0.2.1`), `--help`, synthetic smoke test passed; `M9A_RELEASE_ASSET_MANIFEST.tsv`, `M9A_BUILD_PROVENANCE.md`.
-  - `M9A-08`: `ACTIVE_TASK.md` + `docs/development/ACTIVE_TASK.md` updated; `docs/development/HANDOFF.md` top status banner marks all historical records below as immutable archive.
-- **Standing Invariants & Disclosures (unchanged):**
-  - `F23_ALGORITHM_CONTRACT_BLOCKED` (Path B frozen baseline release)
-  - `C0-02R NOT ACCEPTED`
-  - `M5_REPEAT_RESOLUTION_OPTIMIZATION = NO_GO_CLOSED` (2026-12-10; `0` validated production admissions; real-data witness feasibility untested)
-  - `--read-correction off` frozen default policy (`auto` optional/secondary)
-  - `POOLED26` `SRR1501128` E1 single-strain cross-repeat event (`M6B-4-Causal` `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS`)
-  - M7 completed evaluation (no longer "unopened blind"); M7 `G2` raw paired layer local `1` vs SKESA `0` waived/disclosed with net algorithm veto `PASS` (`0` unique); `G8` closed `ACCEPTED_WITH_AUTHORIZED_LIMITATIONS` (16-row Shovill auxiliary-table formatting defect)
-  - `FB-V020-04` / `FB-V020-05` documented known limitations / M10 research
-  - ZERO scientific algorithm semantic changes; no test deleted/disabled; frozen resolver hashes unchanged; `M5_DEVELOPMENT_PLAN.md` untracked; `main`/tag `v0.2.0`/M7 raw data untouched
-  - Never push or create tags; audited `M7_BLIND_*`/PRCA-v2 raw artifacts immutable
-- **Slurm Accounting:** `M9A_SLURM_ACCOUNTING.tsv` total `2.6732` allocated CPU-hours <= 15.0; all compilation/tests/packaging on `qfree`, all equivalence runs on `qcpu_18i`; no heavy work on login nodes.
-- **Archive:** `/hpcfs/fhome/caizhh/fastbact-benchmark-data/reports/m9a/` (final package: `M9A_FINAL_ACCEPTANCE_PACKAGE.md`).
-- **Governing Policy:** `~/.config/ai-collaboration/POLICY.md` (Multi-AI Collaboration V4.0).
-- **Next Action:** Await user acceptance of branch `feature/m9a-release-hardening`; separate authorization required for `git merge` to `main`, `git push`, tag `v0.2.1`, GitHub Release, and remote CI verification (`G5`).
+Both archived records are immutable; do not edit them or treat them as current status. `docs/development/HANDOFF.md` remains a banner-marked historical archive.

@@ -2,6 +2,11 @@
 # M9A-02 (FB-V020-02, FB-V020-17): pinned primary Rust toolchain 1.89.0 plus a
 # `stable` compatibility channel, `--locked` on every Cargo command, runner
 # OS/arch and toolchain version logging.
+# M9C-03: Release Doc Consistency Check step (README Release badge, install
+# example, and download filename must match the Cargo.toml package version;
+# historical v0.2.0/M7 references in benchmark sections remain allowed).
+# M9C-06: offline recompute of benchmark headline statistics
+# (benchmarks/scripts/recompute_benchmark_stats.py, pure Python stdlib).
 #
 # Runs the exact locally-verified gate set on every push and pull request:
 # a repo-wide format check, clippy across all targets, the full test
@@ -43,6 +48,27 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # M9C-03: the top README Release badge, the install-version example, and
+      # the prebuilt download filename must track the Cargo.toml package
+      # version. Checks are anchored to those three locations, so historical
+      # v0.2.0/v0.2.1 release-history entries and M7 frozen-binary references
+      # in benchmark sections remain allowed.
+      - name: Release Doc Consistency Check
+        run: |
+          set -euo pipefail
+          version="$(awk '/^\[/{in_pkg=($0=="[package]")} in_pkg && /^version *= /{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
+          echo "Cargo.toml package version: ${version}"
+          echo "${version}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
+          grep -Fq '[![Release](https://img.shields.io/badge/release-v'"${version}"'-green.svg)]' README.md
+          grep -Fq '# Output: fastBact '"${version}" README.md
+          grep -Fq 'fastBact-v'"${version}"'-linux-x86_64.tar.gz' README.md
+          echo "RELEASE_DOC_CONSISTENCY_OK: README badge, install example, and download filename match Cargo.toml ${version}"
+
+      # M9C-06: recompute Overall Medians, Paired Delta Medians, and Strict
+      # W/T/L from the published comparative matrices (offline, stdlib only).
+      - name: Recompute benchmark statistics
+        run: python3 benchmarks/scripts/recompute_benchmark_stats.py
 
       - name: Install Rust toolchain (${{ matrix.toolchain }}, rustfmt + clippy)
         uses: dtolnay/rust-toolchain@master

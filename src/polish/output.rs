@@ -11,9 +11,9 @@
 use crate::graph::cdbg::{CdbgGraph, DirUnitigId, UnitigNode};
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
-use std::fs::{create_dir_all, File};
+use std::fs::{create_dir_all, File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Minimum rotated-sequence identity for circular contig deduplication
 /// (M1B-03, `FB-AUD-001.1`): distinct co-occurring plasmids of similar
@@ -352,8 +352,59 @@ fn write_gfa<W: Write>(
 /// GFA v1.0 header bytes every emitted `assembly_graph.gfa` must start with.
 const GFA_HEADER: &[u8] = b"H\tVN:Z:1.0";
 
+/// Name of the exclusive output-directory lock file (M9C-01 / P1-01).
+const OUTPUT_DIR_LOCK_FILE: &str = ".fastbact.output.lock";
+
+/// RAII guard for the exclusive output-directory lock.
+///
+/// The lock file is created with `OpenOptions::create_new(true)`, which is
+/// atomic on POSIX filesystems, and is removed when the guard is dropped.
+struct OutputDirLock {
+    path: PathBuf,
+}
+
+impl OutputDirLock {
+    fn acquire(outdir: &Path) -> Result<Self> {
+        let path = outdir.join(OUTPUT_DIR_LOCK_FILE);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                let _ = writeln!(file, "pid={}", std::process::id());
+                Ok(Self { path })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!(
+                "Output directory {:?} is locked by another fastBact writer (lock file {:?} already exists); refusing concurrent write",
+                outdir,
+                path
+            ),
+            Err(e) => Err(e).with_context(|| {
+                format!("Failed to create output directory lock file {:?}", path)
+            }),
+        }
+    }
+}
+
+impl Drop for OutputDirLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Returns true when `path` names a pre-existing output file that must be
+/// preserved via backup before this run commits new outputs.
+///
+/// Directories are deliberately excluded: a directory at `contigs.fa` or
+/// `assembly_graph.gfa` is not a prior output file and must make the commit
+/// rename fail without ever being moved or deleted.
+fn is_backupable_output(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => !meta.file_type().is_dir(),
+        Err(_) => false,
+    }
+}
+
 /// Writes final contigs to `<outdir>/contigs.fa` and `<outdir>/assembly_graph.gfa`
-/// under the M9B staged-output integrity contract (FB-V020-13).
+/// under the M9B staged-output integrity contract (FB-V020-13) plus M9C output
+/// safety (exclusive lock and backup/restore of pre-existing outputs, P1-01).
 ///
 /// Both artifacts are first written into an isolated staging directory
 /// `.fastbact.tmp.<pid>.<nonce>` created inside the target output directory
@@ -364,24 +415,49 @@ const GFA_HEADER: &[u8] = b"H\tVN:Z:1.0";
 /// and start with the GFA v1.0 header) before either file is renamed into the
 /// target directory.
 ///
-/// On any failure the staging directory and every file this run already
-/// renamed into the target directory are removed, so a failed run can never
-/// leave a partial `contigs.fa`, a truncated `assembly_graph.gfa`, or a
-/// mixed FASTA/GFA state behind. Files from previous runs that this run has
-/// not (yet) renamed over are never touched.
+/// An exclusive lock file `.fastbact.output.lock` prevents two writers from
+/// targeting the same output directory concurrently. Any pre-existing
+/// `contigs.fa` / `assembly_graph.gfa` regular files are atomically moved to
+/// temporary backup names inside the output directory before the new files
+/// are committed. If any commit step fails, pre-existing outputs are restored
+/// in place; only when no prior output existed is a newly committed partial
+/// file removed. On success the backups and staging tree are deleted.
 pub fn write_outputs<P: AsRef<Path>>(
     graph: &CdbgGraph,
     contigs: &[AssembledContig],
     outdir: P,
 ) -> Result<()> {
-    let outdir = outdir.as_ref();
+    write_outputs_inner(graph, contigs, outdir.as_ref(), false)
+}
+
+/// Deterministic fault-injection seam for output commit rollback tests.
+///
+/// Never use in production code: `write_outputs` always passes `false`.
+#[doc(hidden)]
+pub fn write_outputs_with_fault_injection<P: AsRef<Path>>(
+    graph: &CdbgGraph,
+    contigs: &[AssembledContig],
+    outdir: P,
+    fail_second_rename: bool,
+) -> Result<()> {
+    write_outputs_inner(graph, contigs, outdir.as_ref(), fail_second_rename)
+}
+
+fn write_outputs_inner(
+    graph: &CdbgGraph,
+    contigs: &[AssembledContig],
+    outdir: &Path,
+    fail_second_rename: bool,
+) -> Result<()> {
     create_dir_all(outdir)
         .with_context(|| format!("Failed to create output directory {:?}", outdir))?;
 
     // 1. Isolated staging directory inside the target directory. The pid
     //    plus an 8-byte random nonce keeps concurrent runs collision-free;
     //    the `TempDir` guard deletes the directory on drop as a final
-    //    safety net.
+    //    safety net. Created before the lock so permission failures keep the
+    //    established "staging" diagnostic and any lock-conflict loser cleans
+    //    its staging directory on drop.
     let staging = tempfile::Builder::new()
         .prefix(&format!(".fastbact.tmp.{}.", std::process::id()))
         .rand_bytes(8)
@@ -394,37 +470,131 @@ pub fn write_outputs<P: AsRef<Path>>(
         })?;
     let staging_path = staging.path().to_path_buf();
 
-    // 2. Stage both artifacts completely, fsync, and verify before anything
+    // 2. Exclusive output-directory lock (create_new(true) + RAII Drop).
+    let _lock = OutputDirLock::acquire(outdir)?;
+
+    // 3. Stage both artifacts completely, fsync, and verify before anything
     //    becomes visible in the target directory.
     write_staged_outputs(graph, contigs, &staging_path)?;
 
-    // 3. Commit with atomic per-file renames. The rollback removes exactly
-    //    what this run already committed plus the staging tree; files from
-    //    previous runs that were not overwritten are left untouched.
+    // 4. Commit with atomic per-file renames while preserving any prior user
+    //    outputs on failure.
+    commit_staged_outputs(outdir, &staging_path, fail_second_rename)
+}
+
+/// Commits staged `contigs.fa` / `assembly_graph.gfa` into `outdir`.
+///
+/// Pre-existing output files are first atomically renamed into a temporary
+/// backup directory inside `outdir`. On any failure this function restores
+/// those backups in place; a newly committed file is removed only when there
+/// was no prior output at that path. The caller's staging `TempDir` removes
+/// the staging tree on drop.
+fn commit_staged_outputs(
+    outdir: &Path,
+    staging_path: &Path,
+    fail_second_rename: bool,
+) -> Result<()> {
     let fa_target = outdir.join("contigs.fa");
     let gfa_target = outdir.join("assembly_graph.gfa");
-    let rollback = |committed_fa: bool, committed_gfa: bool| {
-        if committed_fa {
-            let _ = std::fs::remove_file(&fa_target);
-        }
-        if committed_gfa {
-            let _ = std::fs::remove_file(&gfa_target);
-        }
-        let _ = std::fs::remove_dir_all(&staging_path);
+    let fa_staged = staging_path.join("contigs.fa");
+    let gfa_staged = staging_path.join("assembly_graph.gfa");
+
+    let prior_fa = is_backupable_output(&fa_target);
+    let prior_gfa = is_backupable_output(&gfa_target);
+
+    // Temporary backup directory for pre-existing outputs. TempDir's Drop
+    // removes the directory and any backups left after a successful commit.
+    let backup_dir = if prior_fa || prior_gfa {
+        Some(
+            tempfile::Builder::new()
+                .prefix(&format!(".fastbact.bak.{}.", std::process::id()))
+                .rand_bytes(8)
+                .tempdir_in(outdir)
+                .with_context(|| {
+                    format!(
+                        "Failed to create backup directory .fastbact.bak.<pid>.<nonce> in {:?}",
+                        outdir
+                    )
+                })?,
+        )
+    } else {
+        None
     };
 
-    if let Err(e) = std::fs::rename(staging_path.join("contigs.fa"), &fa_target)
-        .with_context(|| format!("Failed to commit contigs.fa into {:?}", outdir))
-    {
-        rollback(false, false);
-        return Err(e);
-    }
+    let mut backup_fa: Option<PathBuf> = None;
+    let mut backup_gfa: Option<PathBuf> = None;
+    let mut committed_fa = false;
+    let mut committed_gfa = false;
 
-    if let Err(e) = std::fs::rename(staging_path.join("assembly_graph.gfa"), &gfa_target)
-        .with_context(|| format!("Failed to commit assembly_graph.gfa into {:?}", outdir))
-    {
-        rollback(true, false);
-        return Err(e);
+    let commit_result: Result<()> = (|| {
+        if let Some(dir) = &backup_dir {
+            if prior_fa {
+                let dst = dir.path().join("contigs.fa");
+                std::fs::rename(&fa_target, &dst).with_context(|| {
+                    format!(
+                        "Failed to move pre-existing contigs.fa to backup in {:?}",
+                        outdir
+                    )
+                })?;
+                backup_fa = Some(dst);
+            }
+            if prior_gfa {
+                let dst = dir.path().join("assembly_graph.gfa");
+                std::fs::rename(&gfa_target, &dst).with_context(|| {
+                    format!(
+                        "Failed to move pre-existing assembly_graph.gfa to backup in {:?}",
+                        outdir
+                    )
+                })?;
+                backup_gfa = Some(dst);
+            }
+        }
+
+        std::fs::rename(&fa_staged, &fa_target)
+            .with_context(|| format!("Failed to commit contigs.fa into {:?}", outdir))?;
+        committed_fa = true;
+
+        if fail_second_rename {
+            bail!(
+                "Injected fault: simulated failure committing assembly_graph.gfa into {:?}",
+                outdir
+            );
+        }
+
+        std::fs::rename(&gfa_staged, &gfa_target)
+            .with_context(|| format!("Failed to commit assembly_graph.gfa into {:?}", outdir))?;
+        committed_gfa = true;
+
+        Ok(())
+    })();
+
+    if let Err(err) = commit_result {
+        // Restore pre-existing outputs first. A backup rename over the newly
+        // committed file atomically replaces it; if the direct replace fails,
+        // remove only our own newly committed file and retry the restore.
+        if let Some(backup) = &backup_fa {
+            if std::fs::rename(backup, &fa_target).is_err() {
+                if committed_fa {
+                    let _ = std::fs::remove_file(&fa_target);
+                }
+                let _ = std::fs::rename(backup, &fa_target);
+            }
+        } else if committed_fa {
+            let _ = std::fs::remove_file(&fa_target);
+        }
+
+        if let Some(backup) = &backup_gfa {
+            if std::fs::rename(backup, &gfa_target).is_err() {
+                if committed_gfa {
+                    let _ = std::fs::remove_file(&gfa_target);
+                }
+                let _ = std::fs::rename(backup, &gfa_target);
+            }
+        } else if committed_gfa {
+            let _ = std::fs::remove_file(&gfa_target);
+        }
+
+        return Err(err);
     }
 
     Ok(())

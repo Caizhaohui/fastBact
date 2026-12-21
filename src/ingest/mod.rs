@@ -12,8 +12,9 @@ pub use corrector::{
     ShardedKmerTable,
 };
 pub use estimator::{
-    compute_dynamic_kmers, count_fastx_exact, estimate_genome, extract_read_id_prefix,
-    EstimatorConfidence, ExactCountStats, GenomeEstimate,
+    compute_dynamic_kmers, count_fastx_exact, ensure_distinct_mate_files, estimate_genome,
+    extract_mate_marker, extract_read_id_prefix, validate_mate_orientation, EstimatorConfidence,
+    ExactCountStats, GenomeEstimate, MateMarker,
 };
 pub use trim_merge::{
     ingest_reads, merge_read_pair, trim_adapter, trim_adapter_pe, trim_quality, MergeResult,

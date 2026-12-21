@@ -6,7 +6,7 @@
 use crate::common::bitseq::ReadBank;
 use crate::common::kmer::RollingNtHash;
 use crate::common::sketch::{splitmix64, CountMinSketch, HyperLogLog};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use std::path::Path;
 
 /// Confidence state of genome size and depth estimation.
@@ -119,6 +119,130 @@ pub fn extract_read_id_prefix(id: &[u8]) -> &[u8] {
     } else {
         non_ws
     }
+}
+
+/// Explicit mate-orientation marker carried by a FASTQ record identifier.
+///
+/// M9C-02 (P1-02) Layer 3: distinguishes explicit `/1` / `/2` suffixes and
+/// Illumina CASAVA 1.8+ `1:` / `2:` comment markers from unmarked identifiers
+/// such as `@read001` or `@SRR.1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MateMarker {
+    /// No explicit mate-orientation marker.
+    Unmarked,
+    /// Explicit R1 marker (`/1` suffix or `1:` CASAVA comment).
+    Read1,
+    /// Explicit R2 marker (`/2` suffix or `2:` CASAVA comment).
+    Read2,
+    /// Both marker forms were present but disagree with each other.
+    Conflicting,
+}
+
+/// Extracts an explicit mate-orientation marker from a FASTQ header ID.
+///
+/// Recognized forms (M9C-02 Layer 3):
+/// - header-token suffix `/1` or `/2` (e.g. `@read001/1`);
+/// - first whitespace-delimited comment token starting with CASAVA 1.8+
+///   `1:` or `2:` (e.g. `@INST:RUN:FC:LANE:TILE:X:Y 1:N:0:ACT`).
+///
+/// Bare numeric comments without a colon (e.g. SRA `@SRR.1 1 length=80`) are
+/// intentionally not mate-orientation markers and stay [`MateMarker::Unmarked`].
+#[inline]
+pub fn extract_mate_marker(id: &[u8]) -> MateMarker {
+    let (token, comment) = match id.iter().position(|&b| b.is_ascii_whitespace()) {
+        Some(pos) => (&id[..pos], &id[pos..]),
+        None => (id, &[][..]),
+    };
+
+    let slash = if token.ends_with(b"/1") {
+        Some(MateMarker::Read1)
+    } else if token.ends_with(b"/2") {
+        Some(MateMarker::Read2)
+    } else {
+        None
+    };
+
+    let casava = comment
+        .split(|&b| b.is_ascii_whitespace())
+        .find(|part| !part.is_empty())
+        .and_then(|part| {
+            if part.len() >= 2 && part[1] == b':' {
+                match part[0] {
+                    b'1' => Some(MateMarker::Read1),
+                    b'2' => Some(MateMarker::Read2),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        });
+
+    match (slash, casava) {
+        (Some(a), Some(b)) if a != b => MateMarker::Conflicting,
+        (Some(a), _) => a,
+        (_, Some(b)) => b,
+        (None, None) => MateMarker::Unmarked,
+    }
+}
+
+/// Returns an error when R1/R2 carry explicit mate markers that do not
+/// satisfy the R1=`1`, R2=`2` contract (M9C-02 Layer 3).
+pub fn validate_mate_orientation(id1: &[u8], id2: &[u8]) -> Result<(), String> {
+    let m1 = extract_mate_marker(id1);
+    let m2 = extract_mate_marker(id2);
+    if m1 == MateMarker::Unmarked && m2 == MateMarker::Unmarked {
+        return Ok(());
+    }
+    if m1 == MateMarker::Read1 && m2 == MateMarker::Read2 {
+        return Ok(());
+    }
+    Err(format!(
+        "explicit mate markers require R1=1 and R2=2 (got R1={:?}, R2={:?})",
+        m1, m2
+    ))
+}
+
+/// Rejects passing one physical file as both `-1` and `-2` (M9C-02 Layer 1).
+///
+/// Identity is checked both by canonical path (catches relative paths and
+/// symlinks) and, on Unix, by `(dev, ino)` metadata (catches hard links and
+/// any remaining path aliases). Non-existent paths are left for the normal
+/// open path to report with its established error message.
+pub fn ensure_distinct_mate_files<P: AsRef<Path>, Q: AsRef<Path>>(
+    r1_path: P,
+    r2_path: Q,
+) -> Result<()> {
+    let r1 = r1_path.as_ref();
+    let r2 = r2_path.as_ref();
+
+    if let (Ok(c1), Ok(c2)) = (std::fs::canonicalize(r1), std::fs::canonicalize(r2)) {
+        if c1 == c2 {
+            bail!(
+                "R1 and R2 refer to the same file: {:?} and {:?} both resolve to {:?}",
+                r1,
+                r2,
+                c1
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(m1), Ok(m2)) = (std::fs::metadata(r1), std::fs::metadata(r2)) {
+            if m1.dev() == m2.dev() && m1.ino() == m2.ino() {
+                bail!(
+                    "R1 and R2 refer to the same file: {:?} and {:?} share device {} inode {}",
+                    r1,
+                    r2,
+                    m1.dev(),
+                    m1.ino()
+                );
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Dynamically computes the odd multi-k schedule based on median read length and pairing.
@@ -292,6 +416,9 @@ fn pooled_median_len(forward: &[u32], reverse: &[u32]) -> usize {
 /// Validates pairing synchronization, checks header prefixes, computes base totals,
 /// and calculates exact length statistics in O(1) memory.
 pub fn count_fastx_exact<P: AsRef<Path>>(r1_path: P, r2_path: P) -> Result<ExactCountStats> {
+    // M9C-02 Layer 1: reject the same physical file passed as both -1 and -2.
+    ensure_distinct_mate_files(&r1_path, &r2_path)?;
+
     let mut r1_reader = crate::ingest::trim_merge::open_fastx(&r1_path)?;
     let mut r2_reader = crate::ingest::trim_merge::open_fastx(&r2_path)?;
 
@@ -321,6 +448,15 @@ pub fn count_fastx_exact<P: AsRef<Path>>(r1_path: P, r2_path: P) -> Result<Exact
                         pair_count,
                         String::from_utf8_lossy(rec1.id()),
                         String::from_utf8_lossy(rec2.id())
+                    );
+                }
+                if let Err(reason) = validate_mate_orientation(rec1.id(), rec2.id()) {
+                    anyhow::bail!(
+                        "FASTQ paired-end mate orientation error at pair #{}: R1 ID '{:?}' / R2 ID '{:?}' rejected: {}",
+                        pair_count,
+                        String::from_utf8_lossy(rec1.id()),
+                        String::from_utf8_lossy(rec2.id()),
+                        reason
                     );
                 }
 
