@@ -209,7 +209,7 @@ cargo install --locked --path .
 
 ### Prebuilt Release Asset
 
-Release assets reference `fastBact-v0.2.2-linux-x86_64.tar.gz` with `SHA256SUMS` and `BUILD_INFO.txt`. The executable is dynamically linked against the platform C library; verify with `ldd` on the target system.
+Release assets reference `fastBact-v0.2.3-linux-x86_64.tar.gz` with `SHA256SUMS` and `BUILD_INFO.txt`. The executable is dynamically linked against the platform C library; verify with `ldd` on the target system.
 
 ---
 
