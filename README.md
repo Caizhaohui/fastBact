@@ -3,7 +3,7 @@
 [![CI](https://github.com/Caizhaohui/fastBact/actions/workflows/ci.yml/badge.svg)](https://github.com/Caizhaohui/fastBact/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/language-Rust%202021-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-blue.svg)](#-license--citation-开源协议与引用)
-[![Release](https://img.shields.io/badge/release-v0.2.2-green.svg)](https://github.com/Caizhaohui/fastBact/releases)
+[![Release](https://img.shields.io/badge/release-v0.2.3-green.svg)](https://github.com/Caizhaohui/fastBact/releases)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86__64%20VERIFIED-lightgrey.svg)](#-installation--requirements-安装与构建)
 
 > **Memory-efficient bacterial short-read *de novo* genome assembler in pure Rust**  
