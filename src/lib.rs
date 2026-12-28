@@ -8,6 +8,7 @@ pub mod graph;
 pub mod ingest;
 pub mod polish;
 pub mod resolve;
+pub mod skesa_v2;
 
 pub use cli::parse_and_validate_kmers;
 pub use graph::ResolverLifecycleState;

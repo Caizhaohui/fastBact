@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use fastbact::cli::Cli;
+use fastbact::cli::{Cli, EngineArg};
 use fastbact::graph::build::build_cdbg_ext;
 use fastbact::graph::local_multik::{upgrade_multik_ext, upgrade_multik_legacy};
 use fastbact::ingest::corrector::{maybe_correct_read_bank, CorrectionConfig, CorrectionMode};
@@ -142,6 +142,16 @@ fn main() -> Result<()> {
     info!("R2: {:?}", args.r2);
     info!("Outdir: {:?}", args.outdir);
     info!("Threads: {}", args.threads);
+
+    // Phase S1 clean-room V2 dispatch happens BEFORE legacy k-mer schedule
+    // validation, legacy assembly initialization and global Rayon init.
+    if args.engine == EngineArg::SkesaV2 {
+        anyhow::ensure!(
+            args.kmers.trim().eq_ignore_ascii_case("auto"),
+            "--engine skesa-v2 requires --kmers auto (explicit numeric k-mer schedules are rejected)"
+        );
+        return fastbact::skesa_v2::run(&args);
+    }
 
     // M1A-02 (FB-AUD-019.1): validate the -k/--kmers schedule strictly and
     // fail fast BEFORE Stage 1. "auto" or odd, strictly increasing k-mers
