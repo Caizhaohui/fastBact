@@ -2158,12 +2158,37 @@ struct TransitionPorts {
     palindromic: bool,
 }
 
-fn decode_transition_ports(
+/// Typed classification of transition-port decode failures.
+///
+/// `MissingVertex` marks a port key absent from the exact vertex table
+/// (skippable in the `min_bloom_count > 2` noise-filter passes); `Invariant`
+/// marks a graph invariant breach (slot out of range / vertex depth < 2) and
+/// must always propagate as a hard error.
+#[derive(Debug, PartialEq, Eq)]
+enum TransitionPortError {
+    MissingVertex(&'static str),
+    Invariant(&'static str),
+}
+
+impl TransitionPortError {
+    /// Exact legacy error string, preserved verbatim for the `anyhow`
+    /// delegation path in [`decode_transition_ports`].
+    fn message(&self) -> &'static str {
+        match self {
+            TransitionPortError::MissingVertex(msg) => msg,
+            TransitionPortError::Invariant(msg) => msg,
+        }
+    }
+}
+
+/// Typed variant of [`decode_transition_ports`]: distinguishes a missing
+/// endpoint vertex (skippable noise) from an invariant breach (hard error).
+fn decode_transition_ports_typed(
     tkey: &PackedKey,
     k: usize,
     vtable: &ExactCountTable,
     slot_to_vid: &[u32],
-) -> Result<TransitionPorts> {
+) -> std::result::Result<TransitionPorts, TransitionPortError> {
     let prefix = tkey.shift_right2_copy();
     let suffix = tkey.masked_copy(k);
     let comp_b = 3 - tkey.low_base();
@@ -2186,24 +2211,34 @@ fn decode_transition_ports(
     };
     let slot_p = vtable
         .find(&canon_p)
-        .ok_or_else(|| anyhow::anyhow!("internal graph inconsistency: missing prefix vertex"))?;
+        .ok_or(TransitionPortError::MissingVertex(
+            "internal graph inconsistency: missing prefix vertex",
+        ))?;
     let vid_p = *slot_to_vid
         .get(slot_p)
-        .ok_or_else(|| anyhow::anyhow!("internal graph inconsistency: prefix slot out of range"))?;
-    ensure!(
-        vid_p != u32::MAX,
-        "internal graph inconsistency: prefix vertex has depth < 2"
-    );
+        .ok_or(TransitionPortError::Invariant(
+            "internal graph inconsistency: prefix slot out of range",
+        ))?;
+    if vid_p == u32::MAX {
+        return Err(TransitionPortError::Invariant(
+            "internal graph inconsistency: prefix vertex has depth < 2",
+        ));
+    }
     let slot_s = vtable
         .find(&canon_s)
-        .ok_or_else(|| anyhow::anyhow!("internal graph inconsistency: missing suffix vertex"))?;
+        .ok_or(TransitionPortError::MissingVertex(
+            "internal graph inconsistency: missing suffix vertex",
+        ))?;
     let vid_s = *slot_to_vid
         .get(slot_s)
-        .ok_or_else(|| anyhow::anyhow!("internal graph inconsistency: suffix slot out of range"))?;
-    ensure!(
-        vid_s != u32::MAX,
-        "internal graph inconsistency: suffix vertex has depth < 2"
-    );
+        .ok_or(TransitionPortError::Invariant(
+            "internal graph inconsistency: suffix slot out of range",
+        ))?;
+    if vid_s == u32::MAX {
+        return Err(TransitionPortError::Invariant(
+            "internal graph inconsistency: suffix vertex has depth < 2",
+        ));
+    }
     let mut rc_t = rc_p;
     rc_t.set_base_at_bitpos(2 * k, comp_b);
     rc_t.mask_to_bits(k + 1);
@@ -2213,6 +2248,16 @@ fn decode_transition_ports(
         state_s: vid_s * 2 + orient_s,
         palindromic,
     })
+}
+
+fn decode_transition_ports(
+    tkey: &PackedKey,
+    k: usize,
+    vtable: &ExactCountTable,
+    slot_to_vid: &[u32],
+) -> Result<TransitionPorts> {
+    decode_transition_ports_typed(tkey, k, vtable, slot_to_vid)
+        .map_err(|e| anyhow::anyhow!("{}", e.message()))
 }
 
 struct OrientedEdge {
@@ -3417,9 +3462,10 @@ fn process_k(
         }
         let tkey = ttable.key_at(slot);
         let ports = if min_bloom_count > 2 {
-            match decode_transition_ports(&tkey, k, &vtable, &slot_to_vid) {
+            match decode_transition_ports_typed(&tkey, k, &vtable, &slot_to_vid) {
                 Ok(p) => p,
-                Err(_) => continue,
+                Err(TransitionPortError::MissingVertex(_)) => continue,
+                Err(TransitionPortError::Invariant(msg)) => return Err(anyhow::anyhow!("{}", msg)),
             }
         } else {
             decode_transition_ports(&tkey, k, &vtable, &slot_to_vid)?
@@ -3453,13 +3499,14 @@ fn process_k(
         }
         let tkey = ttable.key_at(slot);
         let ports = if min_bloom_count > 2 {
-            match decode_transition_ports(&tkey, k, &vtable, &slot_to_vid) {
+            match decode_transition_ports_typed(&tkey, k, &vtable, &slot_to_vid) {
                 Ok(p) => p,
-                Err(_) => {
+                Err(TransitionPortError::MissingVertex(_)) => {
                     removed_abs += 1;
                     bit_set(&mut removed, slot);
                     continue;
                 }
+                Err(TransitionPortError::Invariant(msg)) => return Err(anyhow::anyhow!("{}", msg)),
             }
         } else {
             decode_transition_ports(&tkey, k, &vtable, &slot_to_vid)?
@@ -5495,6 +5542,180 @@ mod t2_stage1_tests {
         drop(tt2);
         drop(tt);
         assert_eq!(budget.used(), 0, "every reservation must be released");
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests: typed transition-port decode (`MissingVertex` vs `Invariant`)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod transition_port_tests {
+    use super::*;
+
+    /// Deterministic non-palindromic (k+1)-mer: bases `TCTCTC` packed into
+    /// word 0 (12 bits, all higher limbs zero).
+    fn transition_test_key() -> PackedKey {
+        PackedKey {
+            w: [0b11_01_11_01_11_01, 0, 0, 0, 0],
+        }
+    }
+
+    /// Canonical (min(key, revcomp)) prefix and suffix k-mers, derived with
+    /// the exact same bit arithmetic as [`decode_transition_ports_typed`].
+    fn canonical_ports(k: usize) -> (PackedKey, PackedKey) {
+        let tkey = transition_test_key();
+        let prefix = tkey.shift_right2_copy();
+        let suffix = tkey.masked_copy(k);
+        let comp_b = 3 - tkey.low_base();
+        let rc_p = revcomp_key(&prefix, k);
+        let rc_s = {
+            let mut r = rc_p.shift_right2_copy();
+            r.set_base_at_bitpos(2 * (k - 1), comp_b);
+            r.mask_to_bits(k);
+            r
+        };
+        let canon_p = if rc_p < prefix { rc_p } else { prefix };
+        let canon_s = if rc_s < suffix { rc_s } else { suffix };
+        (canon_p, canon_s)
+    }
+
+    /// S1 closure regression: `decode_transition_ports_typed` must classify a
+    /// missing endpoint vertex (the `SRR1515967` failure mode) as skippable
+    /// `MissingVertex`, while slot-range breaches and depth < 2 vertices stay
+    /// hard `Invariant` errors that propagate and are never swallowed.
+    #[test]
+    fn test_decode_transition_ports_typed_missing_vertex_vs_invariant() -> Result<()> {
+        let k = 5usize;
+        let salt = 0x5555_6666_7777_8888u64;
+        let budget = test_budget();
+        let tkey = transition_test_key();
+        let (canon_p, canon_s) = canonical_ports(k);
+        assert_ne!(
+            canon_p, canon_s,
+            "test key must yield distinct port vertices"
+        );
+
+        // (a) Missing prefix vertex: empty vtable, empty `slot_to_vid`.
+        {
+            let vtable =
+                ExactCountTable::try_new_bounded_with_budget(1024, 1024, salt, true, &budget)?;
+            let err = match decode_transition_ports_typed(&tkey, k, &vtable, &[]) {
+                Ok(_) => panic!("empty vtable must miss the prefix vertex"),
+                Err(e) => e,
+            };
+            assert_eq!(
+                err,
+                TransitionPortError::MissingVertex(
+                    "internal graph inconsistency: missing prefix vertex"
+                )
+            );
+            assert_eq!(
+                err.message(),
+                "internal graph inconsistency: missing prefix vertex"
+            );
+        }
+
+        // (b) Missing suffix vertex: prefix vertex present and mapped to a
+        //     valid id, suffix key absent from the vtable.
+        {
+            let mut vtable =
+                ExactCountTable::try_new_bounded_with_budget(1024, 1024, salt, true, &budget)?;
+            vtable.insert_known_raw(&canon_p, 2)?;
+            let slot_to_vid = vec![0u32; vtable.capacity()];
+            let err = match decode_transition_ports_typed(&tkey, k, &vtable, &slot_to_vid) {
+                Ok(_) => panic!("vtable without the suffix vertex must miss it"),
+                Err(e) => e,
+            };
+            assert_eq!(
+                err,
+                TransitionPortError::MissingVertex(
+                    "internal graph inconsistency: missing suffix vertex"
+                )
+            );
+            assert_eq!(
+                err.message(),
+                "internal graph inconsistency: missing suffix vertex"
+            );
+        }
+
+        // (c) Slot out of range: both vertices present, `slot_to_vid`
+        //     truncated -> hard `Invariant`, never a skippable classification.
+        {
+            let mut vtable =
+                ExactCountTable::try_new_bounded_with_budget(1024, 1024, salt, true, &budget)?;
+            vtable.insert_known_raw(&canon_p, 2)?;
+            vtable.insert_known_raw(&canon_s, 2)?;
+            let err = match decode_transition_ports_typed(&tkey, k, &vtable, &[]) {
+                Ok(_) => panic!("truncated slot_to_vid must breach the range invariant"),
+                Err(e) => e,
+            };
+            assert_eq!(
+                err,
+                TransitionPortError::Invariant(
+                    "internal graph inconsistency: prefix slot out of range"
+                )
+            );
+            assert_eq!(
+                err.message(),
+                "internal graph inconsistency: prefix slot out of range"
+            );
+        }
+
+        // (d) depth < 2: both vertices present, every slot mapped to
+        //     `u32::MAX` -> hard `Invariant`, never a skippable classification.
+        {
+            let mut vtable =
+                ExactCountTable::try_new_bounded_with_budget(1024, 1024, salt, true, &budget)?;
+            vtable.insert_known_raw(&canon_p, 2)?;
+            vtable.insert_known_raw(&canon_s, 2)?;
+            let slot_to_vid = vec![u32::MAX; vtable.capacity()];
+            let err = match decode_transition_ports_typed(&tkey, k, &vtable, &slot_to_vid) {
+                Ok(_) => panic!("u32::MAX vertex id must breach the depth invariant"),
+                Err(e) => e,
+            };
+            assert_eq!(
+                err,
+                TransitionPortError::Invariant(
+                    "internal graph inconsistency: prefix vertex has depth < 2"
+                )
+            );
+            assert_eq!(
+                err.message(),
+                "internal graph inconsistency: prefix vertex has depth < 2"
+            );
+        }
+
+        // (e) Symmetric suffix depth < 2: prefix mapped to a valid id, suffix
+        //     slot left at `u32::MAX`.
+        {
+            let mut vtable =
+                ExactCountTable::try_new_bounded_with_budget(1024, 1024, salt, true, &budget)?;
+            vtable.insert_known_raw(&canon_p, 2)?;
+            vtable.insert_known_raw(&canon_s, 2)?;
+            let slot_p = vtable.find(&canon_p).expect("prefix vertex slot");
+            let mut slot_to_vid = vec![u32::MAX; vtable.capacity()];
+            slot_to_vid[slot_p] = 0;
+            let err = match decode_transition_ports_typed(&tkey, k, &vtable, &slot_to_vid) {
+                Ok(_) => panic!("suffix u32::MAX vertex id must breach the depth invariant"),
+                Err(e) => e,
+            };
+            assert_eq!(
+                err,
+                TransitionPortError::Invariant(
+                    "internal graph inconsistency: suffix vertex has depth < 2"
+                )
+            );
+            assert_eq!(
+                err.message(),
+                "internal graph inconsistency: suffix vertex has depth < 2"
+            );
+        }
+
+        // RAII hygiene: every test table was dropped at the end of its block,
+        // so the shared test budget must be back to zero.
+        assert_eq!(budget.used(), 0, "all reservations must be released");
         Ok(())
     }
 }
