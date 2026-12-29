@@ -21,7 +21,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::File;
-use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::Arc;
 use std::time::Instant;
 use tracing::info;
 
@@ -475,6 +476,27 @@ fn atomic_inc_counter(counters: &[AtomicU8], idx: usize) {
     }
 }
 
+/// `T2_SPEC` §1.3: dynamic high-occupancy Bloom admission gate. When the
+/// Pass-1 two-bit counter occupancy exceeds this fraction, false-positive
+/// pressure is high enough that the Pass-2 admission floor rises so the
+/// candidate set (and RSS) shrinks. The 9-strain S3 historical maximum is
+/// `bloom_occ = 0.127149 <= 0.15` (gate never fires there); heavily loaded
+/// runs such as `SRR1515967` (`0.244574`) flip the gate to `min_count = 3`.
+pub const HIGH_BLOOM_OCC_THRESHOLD: f64 = 0.15;
+
+/// Pure threshold function (`T2_SPEC` §1.3): a Bloom occupancy strictly
+/// above [`HIGH_BLOOM_OCC_THRESHOLD`] requires all three addressed 2-bit
+/// counters to be `>= 3` (`min_count = 3`); otherwise the legacy `>= 2`
+/// floor applies.
+#[inline]
+pub fn choose_min_bloom_count(bloom_occ: f64) -> u8 {
+    if bloom_occ > HIGH_BLOOM_OCC_THRESHOLD {
+        3
+    } else {
+        2
+    }
+}
+
 /// Parallel-updated variant of [`CountingBloom2Bit`]. The saturating 2-bit
 /// counter increments commute, so the final counters are bit-identical to the
 /// sequential insertion order; only the per-thread update schedule varies.
@@ -526,10 +548,21 @@ impl AtomicCountingBloom2Bit {
         atomic_inc_counter(&self.counters, c);
     }
 
+    /// Admission predicate with a dynamic floor (`T2_SPEC` §1.3): all three
+    /// addressed counters must be `>= min_count`.
+    #[inline]
+    fn passes_min(&self, key: &PackedKey, len_bases: usize, kind: u8, min_count: u8) -> bool {
+        let [a, b, c] = bloom_positions(self.counter_mask, key, len_bases, kind);
+        self.get_counter(a) >= min_count
+            && self.get_counter(b) >= min_count
+            && self.get_counter(c) >= min_count
+    }
+
+    /// Legacy admission predicate: all three addressed counters are >= 2
+    /// (delegates to [`Self::passes_min`] with `min_count = 2`).
     #[inline]
     fn passes(&self, key: &PackedKey, len_bases: usize, kind: u8) -> bool {
-        let [a, b, c] = bloom_positions(self.counter_mask, key, len_bases, kind);
-        self.get_counter(a) >= 2 && self.get_counter(b) >= 2 && self.get_counter(c) >= 2
+        self.passes_min(key, len_bases, kind, 2)
     }
 
     fn nonzero_count_parallel(&self) -> usize {
@@ -567,6 +600,121 @@ fn hash_packed_key(key: &PackedKey, salt: u64) -> u64 {
     h
 }
 
+/// Pass-2 exact-table byte budget (`T2_SPEC` §1.1): `1_800 MiB` (~1.758 GiB)
+/// leaves a `<= 3.5 GiB` peak RSS envelope together with the `1.0 GiB` Bloom
+/// filter and scratch buffers. Every Pass-2 shard table reserves
+/// `capacity * 44` bytes (40 B key + 4 B count per slot) from the per-round
+/// [`ExactTableBudget`]; a bounded `grow_double()` swaps the reservation for
+/// the doubled one, so the outstanding account always tracks the transient
+/// rehash footprint plus the net extra resident bytes.
+const PASS2_EXACT_BUDGET_BYTES: usize = 1_800 * 1024 * 1024;
+
+/// Merge-phase exact-table budget (`T2_SPEC` §1.1): the `1.0 GiB` Bloom
+/// filter is dropped before the canonical shard merges, so the per-round
+/// budget ceiling widens from [`PASS2_EXACT_BUDGET_BYTES`] to `2_600 MiB`
+/// for the merge buffers plus the merged tables.
+const MERGE_EXACT_BUDGET_BYTES: usize = 2_600 * 1024 * 1024;
+
+/// Per-`k`-round exact-table byte budget (`T2_SPEC` §1.1). Pass 2 shard
+/// tables and the canonical merge share one `Arc<ExactTableBudget>`: `used`
+/// tracks the total outstanding reservation bytes and `cap` is widened from
+/// [`PASS2_EXACT_BUDGET_BYTES`] to [`MERGE_EXACT_BUDGET_BYTES`] right after
+/// the Bloom filter is dropped and before `build_exact_from_shards` runs.
+/// Because every byte is acquired through an RAII [`BudgetReservation`], the
+/// mathematical invariant is `used() == 0` once all tables and reservations
+/// of the round are dropped — constructor failures, early returns and panics
+/// included, with zero double-credit windows.
+struct ExactTableBudget {
+    used: AtomicUsize,
+    cap: AtomicUsize,
+}
+
+impl ExactTableBudget {
+    fn new(cap: usize) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            cap: AtomicUsize::new(cap),
+        }
+    }
+
+    #[inline]
+    fn used(&self) -> usize {
+        self.used.load(AtomicOrdering::Acquire)
+    }
+
+    /// Widens the ceiling. Called from the single-threaded phase transition
+    /// in `process_k` (after `drop(bloom)`, before the shard merges start);
+    /// widening is monotonic and never invalidates outstanding reservations.
+    fn set_cap(&self, cap: usize) {
+        debug_assert!(cap >= self.cap.load(AtomicOrdering::Acquire));
+        self.cap.store(cap, AtomicOrdering::Release);
+    }
+
+    /// Credits `bytes` back. Called from [`BudgetReservation::drop`] only,
+    /// exactly once per acquired reservation.
+    fn release(&self, bytes: usize) {
+        let prev = self.used.fetch_sub(bytes, AtomicOrdering::AcqRel);
+        debug_assert!(prev >= bytes, "exact-table budget release underflow");
+    }
+}
+
+/// RAII byte reservation against an [`ExactTableBudget`] (`T2_SPEC` §1.1):
+/// acquisition is an atomic check-and-debit that fails cleanly with
+/// `ResourceLimit` when the budget is exhausted, and `Drop` credits the
+/// bytes back exactly once. Ownership is moved (never copied) on transfer —
+/// e.g. `ExactCountTable::grow_double()` swaps `self.reservation` over to
+/// the new guard, which drops the old guard and releases the old-capacity
+/// bytes at precisely that point.
+struct BudgetReservation {
+    budget: Arc<ExactTableBudget>,
+    bytes: usize,
+}
+
+impl BudgetReservation {
+    /// Atomically debits `bytes` from `budget`'s remaining allowance. The
+    /// CAS loop guarantees that even concurrent multi-shard acquisitions can
+    /// never silently exceed the budget (no over-commit, no rollback
+    /// window). On success the returned guard holds the debit until it is
+    /// dropped; on failure the budget is left completely untouched.
+    fn try_acquire(budget: &Arc<ExactTableBudget>, bytes: usize) -> Result<Self> {
+        let mut cur = budget.used.load(AtomicOrdering::Acquire);
+        loop {
+            let cap = budget.cap.load(AtomicOrdering::Acquire);
+            let next = cur
+                .checked_add(bytes)
+                .filter(|&total| total <= cap)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "ResourceLimit: exact-table byte budget exhausted: {} of {} bytes reserved, {} bytes requested",
+                        cur,
+                        cap,
+                        bytes
+                    )
+                })?;
+            match budget.used.compare_exchange_weak(
+                cur,
+                next,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(Self {
+                        budget: Arc::clone(budget),
+                        bytes,
+                    })
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
+}
+
 struct ExactCountTable {
     keys: Vec<PackedKey>,
     counts: Vec<u32>,
@@ -578,33 +726,160 @@ struct ExactCountTable {
     /// exact strand split costs zero additional RAM. Vertex tables stay
     /// unpacked (`strand_packed == false`, raw u32 total counts).
     strand_packed: bool,
+    /// Bounded-growth ceiling. `grow_double()` may double the capacity up to
+    /// this power-of-two cap. Callers that construct with
+    /// `max_cap == initial_cap` pin a strict fixed-capacity table, preserving
+    /// the legacy fixed-cap behavior bit-for-bit.
+    max_cap: usize,
+    /// Number of bounded `grow_double()` rehashes performed on this table
+    /// (telemetry: `[SKESA_V2_SEED_K] rehash_count`).
+    rehash_count: u32,
+    /// `T2_SPEC` §1.1: RAII byte reservation against the per-round
+    /// [`ExactTableBudget`], exactly covering `keys.len() * 44` bytes.
+    /// Dropping the table drops the guard, which credits the bytes back;
+    /// `grow_double()` swaps the guard over to the doubled reservation so a
+    /// live table always holds exactly one reservation.
+    reservation: Option<BudgetReservation>,
 }
 
 impl ExactCountTable {
-    fn try_new(capacity_pow2: usize, salt: u64, strand_packed: bool) -> Result<Self> {
+    /// `T2_SPEC` §1.1: bounded-growth constructor used by the Pass 2
+    /// per-shard tables and by the canonical merged table. The table starts
+    /// at `initial_cap` and may double via `grow_double()` up to `max_cap`
+    /// (power of two); `max_cap == initial_cap` pins a strict fixed-capacity
+    /// table whose 85% admission ceiling is final. The RAII
+    /// [`BudgetReservation`] for `initial_cap * 44` bytes is acquired BEFORE
+    /// the arrays are reserved: budget exhaustion fails immediately, and a
+    /// physical allocation failure drops the live guard automatically,
+    /// crediting the bytes back before the error propagates (RAII rollback,
+    /// zero double-release).
+    fn try_new_bounded_with_budget(
+        initial_cap: usize,
+        max_cap: usize,
+        salt: u64,
+        strand_packed: bool,
+        budget: &Arc<ExactTableBudget>,
+    ) -> Result<Self> {
         ensure!(
-            capacity_pow2 >= 2 && capacity_pow2.is_power_of_two(),
+            initial_cap >= 2 && initial_cap.is_power_of_two(),
             "exact table capacity {} must be a power of two >= 2",
-            capacity_pow2
+            initial_cap
         );
+        ensure!(
+            max_cap >= initial_cap && max_cap.is_power_of_two(),
+            "bounded exact table max_cap {} must be a power of two >= initial cap {}",
+            max_cap,
+            initial_cap
+        );
+        // Acquire the reservation FIRST: if this fails (budget exhausted) no
+        // memory was touched; if the array allocation below fails, the guard
+        // is still a plain local binding and `Drop` releases the debit on
+        // the early error return.
+        let reservation = BudgetReservation::try_acquire(budget, initial_cap.saturating_mul(44))?;
         let mut keys: Vec<PackedKey> = Vec::new();
-        keys.try_reserve_exact(capacity_pow2).map_err(|e| {
+        keys.try_reserve_exact(initial_cap).map_err(|e| {
             anyhow::anyhow!("ResourceLimit: exact key table allocation failed: {e}")
         })?;
-        keys.resize(capacity_pow2, PackedKey::zero());
+        keys.resize(initial_cap, PackedKey::zero());
         let mut counts: Vec<u32> = Vec::new();
-        counts.try_reserve_exact(capacity_pow2).map_err(|e| {
+        counts.try_reserve_exact(initial_cap).map_err(|e| {
             anyhow::anyhow!("ResourceLimit: exact count table allocation failed: {e}")
         })?;
-        counts.resize(capacity_pow2, 0);
+        counts.resize(initial_cap, 0);
         Ok(Self {
             keys,
             counts,
-            mask: capacity_pow2 - 1,
+            mask: initial_cap - 1,
             len: 0,
             salt,
             strand_packed,
+            max_cap,
+            rehash_count: 0,
+            reservation: Some(reservation),
         })
+    }
+
+    /// `T2_SPEC` §1.1: bounded doubling rehash. Acquires the doubled RAII
+    /// reservation (`new_cap * 44` bytes) from the table's own budget BEFORE
+    /// allocating, rehashes every occupied entry into the doubled table
+    /// preserving the raw `u32` word verbatim (`(rev << 16) | fwd` for
+    /// packed strand tables), swaps the arrays in, drops the old arrays
+    /// immediately, and finally swaps `self.reservation` over to the new
+    /// guard — that assignment drops the old guard exactly once, crediting
+    /// `old_cap * 44` bytes at precisely that point (no double-release). The
+    /// CALLER must re-probe its pending key with the NEW `self.mask`
+    /// afterwards (never reuse the old slot index).
+    fn grow_double(&mut self) -> Result<()> {
+        let old_cap = self.keys.len();
+        let new_cap = old_cap
+            .checked_mul(2)
+            .context("ResourceLimit: exact table capacity overflow")?;
+        ensure!(
+            new_cap <= self.max_cap && new_cap.is_power_of_two(),
+            "ResourceLimit: exact table cannot grow beyond bounded max_cap {}",
+            self.max_cap
+        );
+        let budget = Arc::clone(
+            &self
+                .reservation
+                .as_ref()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "internal error: bounded exact table grow without a budget reservation"
+                    )
+                })?
+                .budget,
+        );
+        // Acquire the doubled reservation BEFORE allocating; on budget
+        // exhaustion the table (and its live reservation) is untouched.
+        let new_res = BudgetReservation::try_acquire(&budget, new_cap.saturating_mul(44))?;
+        // Allocate the doubled arrays with the budget already accounted;
+        // if the physical allocation fails, `new_res` drops automatically
+        // here and credits the bytes back before the error propagates.
+        let mut new_keys: Vec<PackedKey> = Vec::new();
+        let mut new_counts: Vec<u32> = Vec::new();
+        let allocated = (|| -> Result<()> {
+            new_keys.try_reserve_exact(new_cap).map_err(|e| {
+                anyhow::anyhow!("ResourceLimit: exact key table allocation failed: {e}")
+            })?;
+            new_keys.resize(new_cap, PackedKey::zero());
+            new_counts.try_reserve_exact(new_cap).map_err(|e| {
+                anyhow::anyhow!("ResourceLimit: exact count table allocation failed: {e}")
+            })?;
+            new_counts.resize(new_cap, 0);
+            Ok(())
+        })();
+        if let Err(e) = allocated {
+            return Err(e);
+        }
+        // Rehash occupied entries verbatim: the raw u32 word (packed
+        // `(rev << 16) | fwd` for transition tables) is copied unchanged.
+        let new_mask = new_cap - 1;
+        for slot in 0..old_cap {
+            let raw = self.counts[slot];
+            if raw != 0 {
+                let key = self.keys[slot];
+                let mut idx = (hash_packed_key(&key, self.salt) as usize) & new_mask;
+                while new_counts[idx] != 0 {
+                    idx = (idx + 1) & new_mask;
+                }
+                new_keys[idx] = key;
+                new_counts[idx] = raw;
+            }
+        }
+        // Swap the doubled arrays in and drop the old ones immediately so
+        // the transient (old + new) footprint ends right here.
+        let old_keys = std::mem::replace(&mut self.keys, new_keys);
+        let old_counts = std::mem::replace(&mut self.counts, new_counts);
+        self.mask = new_mask;
+        self.rehash_count = self.rehash_count.wrapping_add(1);
+        drop(old_keys);
+        drop(old_counts);
+        // Swap the reservation guards: the assignment drops the OLD guard
+        // exactly once, crediting `old_cap * 44` bytes; the new guard stays
+        // live with the table until its own `Drop`.
+        self.reservation = Some(new_res);
+        Ok(())
     }
 
     #[inline]
@@ -662,6 +937,15 @@ impl ExactCountTable {
             let c = self.counts[idx];
             if c == 0 {
                 if (self.len + 1) * 100 > self.keys.len() * 85 {
+                    // P0_HIGHK_FIX_SPEC §1: bounded grow instead of a hard
+                    // bail when the table still has doubling headroom.
+                    if self.max_cap > self.keys.len() {
+                        self.grow_double()?;
+                        // Re-probe the pending key with the NEW mask (the
+                        // old slot index is meaningless after the rehash).
+                        idx = (hash_packed_key(key, self.salt) as usize) & self.mask;
+                        continue;
+                    }
                     bail!(
                         "ResourceLimit: exact high-k table occupancy {}/{} exceeds 85% admission ceiling",
                         self.len + 1,
@@ -695,6 +979,15 @@ impl ExactCountTable {
             let c = self.counts[idx];
             if c == 0 {
                 if (self.len + 1) * 100 > self.keys.len() * 85 {
+                    // P0_HIGHK_FIX_SPEC §1: bounded grow instead of a hard
+                    // bail when the table still has doubling headroom.
+                    if self.max_cap > self.keys.len() {
+                        self.grow_double()?;
+                        // Re-probe the pending key with the NEW mask (the
+                        // old slot index is meaningless after the rehash).
+                        idx = (hash_packed_key(key, self.salt) as usize) & self.mask;
+                        continue;
+                    }
                     bail!(
                         "ResourceLimit: exact high-k table occupancy {}/{} exceeds 85% admission ceiling",
                         self.len + 1,
@@ -786,18 +1079,69 @@ fn shard_index(key: &PackedKey, shard_bits: u32) -> usize {
     (x >> (64 - shard_bits)) as usize
 }
 
+/// Byte footprint of one drained `(PackedKey, u32)` merge entry (48 B).
+const MERGE_ENTRY_BYTES: usize = std::mem::size_of::<(PackedKey, u32)>();
+
+/// `[RT-ON-1]` settlement arithmetic for one packed `(rev << 16) | fwd`
+/// strand word (`T2_SPEC` §1.2): merge `ambig_n` strand-ambiguous votes by
+/// filling the forward u16 half up to saturation first and spilling the
+/// remainder into the reverse half. Order-independent and 100% RC-symmetric:
+/// the resulting `count_at` equals `min(sat16(F) + sat16(R) + ambig_n,
+/// 131_070)` no matter when the ambiguous votes arrived.
+#[inline]
+fn settle_raw_ambig(raw: u32, ambig_n: u32) -> u32 {
+    let (mut fwd, mut rev) = ((raw & 0xFFFF) as u32, (raw >> 16) as u32);
+    let take_fwd = ambig_n.min((u16::MAX as u32) - fwd);
+    fwd += take_fwd;
+    let rem = ambig_n - take_fwd;
+    let take_rev = rem.min((u16::MAX as u32) - rev);
+    rev += take_rev;
+    fwd | (rev << 16)
+}
+
+/// Deterministic canonical shard merge (`T2_SPEC` §1.1/§1.2). Drains every
+/// shard into one entry list (dropping each shard immediately after its
+/// drain, which releases its RAII reservation), unifies the optional
+/// strand-ambiguous vote counts into the same entry list, sizes the merged
+/// capacity from the complete union, sorts the union ONCE in canonical key
+/// order, and rebuilds the merged table via `insert_known_raw` in that
+/// order. `budget` is the per-`k`-round [`ExactTableBudget`] shared with
+/// Pass 2; its ceiling must already have been widened to
+/// [`MERGE_EXACT_BUDGET_BYTES`] (the Bloom filter is dropped before this
+/// runs). The merge buffer holds its own [`BudgetReservation`] until the
+/// merged table is built, and the merged table carries its own reservation
+/// afterwards.
 fn build_exact_from_shards(
     shards: Vec<ExactCountTable>,
     total_cap: usize,
     salt: u64,
+    ambig_counts: Option<&FxHashMap<PackedKey, u32>>,
+    budget: &Arc<ExactTableBudget>,
 ) -> Result<ExactCountTable> {
     // Preserve the strand-packing mode of the input shards so packed
     // `(fwd << 16) | rev` transition counts stay packed after the merge.
     let strand_packed = shards.first().map(|t| t.strand_packed).unwrap_or(false);
-    let total_entries: usize = shards.iter().map(|t| t.len()).sum();
+    debug_assert!(
+        ambig_counts.is_none() || strand_packed,
+        "ambiguous vote settlement applies to strand-packed transition tables only"
+    );
+    // Upper bound of the merged union BEFORE draining: shard ownership is
+    // disjoint so every shard entry is unique, and at most all ambiguous
+    // keys are pure (absent from the shards). Reserving this bound up front
+    // guarantees the entries buffer never grows implicitly (no unbilled
+    // reallocation) and fails cleanly on insufficiency.
+    let shard_entries: usize = shards.iter().map(|t| t.len()).sum();
+    let ambig_bound = ambig_counts.map(|m| m.len()).unwrap_or(0);
+    let union_bound = shard_entries.saturating_add(ambig_bound);
+    // RAII merge-buffer reservation (`T2_SPEC` §1.1): acquired BEFORE the
+    // physical allocation and held until the merged table is built; a failed
+    // `try_reserve_exact` drops the live guard automatically on the early
+    // return, crediting the bytes back.
+    let entries_res =
+        BudgetReservation::try_acquire(budget, union_bound.saturating_mul(MERGE_ENTRY_BYTES))?;
     let mut entries: Vec<(PackedKey, u32)> = Vec::new();
     entries
-        .try_reserve_exact(total_entries)
+        .try_reserve_exact(union_bound)
         .map_err(|e| anyhow::anyhow!("ResourceLimit: exact merge allocation failed: {e}"))?;
     for table in shards.into_iter() {
         for slot in 0..table.capacity() {
@@ -806,13 +1150,71 @@ fn build_exact_from_shards(
                 entries.push((table.keys[slot], c));
             }
         }
+        // Drop each shard immediately after draining: the shard's RAII
+        // reservation is released right here, before the merged table is
+        // allocated.
+        drop(table);
     }
-    // Deterministic canonical merge order independent of shard count/schedule.
+    // `T2_SPEC` §1.2: unify the strand-ambiguous votes into the drained
+    // entries BEFORE sizing the merged capacity. One O(n) pass resolves the
+    // (tiny) ambiguous key set against the entries; keys found are settled
+    // in place, keys absent are pure-ambiguous and appended with their
+    // settled word. Keys with a zero ambiguous count are no-ops.
+    if let Some(ambig) = ambig_counts {
+        let mut hit_idx: FxHashMap<PackedKey, usize> = FxHashMap::default();
+        for (i, e) in entries.iter().enumerate() {
+            if ambig.contains_key(&e.0) {
+                hit_idx.insert(e.0, i);
+            }
+        }
+        for (key, ambig_n) in ambig.iter() {
+            if *ambig_n == 0 {
+                continue;
+            }
+            match hit_idx.get(key) {
+                Some(&i) => entries[i].1 = settle_raw_ambig(entries[i].1, *ambig_n),
+                None => entries.push((*key, settle_raw_ambig(0, *ambig_n))),
+            }
+        }
+    }
+    // `T2_SPEC` §1.2: the complete union — including pure-ambiguous keys! —
+    // sizes the merged capacity. Canonical `merged_cap`, a pure function of
+    // `(total_cap, total_entries)` and therefore independent of the shard
+    // count (4t vs 8t) and scheduling: start at `total_cap` and take exactly
+    // one doubling step iff the union would exceed the 85% admission ceiling
+    // of the base capacity. Because every shard holds at most 85% of its own
+    // (bounded, at most doubled) capacity, the merged table after one
+    // doubling step always admits every entry.
+    let total_entries = entries.len();
+    let mut merged_cap = total_cap;
+    if total_entries * 100 > total_cap * 85 {
+        merged_cap = total_cap * 2;
+    }
+    // Deterministic canonical merge order independent of shard count and
+    // schedule: ONE sort over the complete union (shard entries + pure
+    // ambiguous keys). This is the `[RT-P0-1]` Blocker-B collision zero-drift
+    // fix: colliding keys always enter the merged table in sorted-key order,
+    // so slot assignment can no longer swap between runs or drift from the
+    // sorted `insert_known_raw` baseline.
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut table = ExactCountTable::try_new(total_cap, salt, strand_packed)?;
+    // The merged table (44 B/slot) is budget-reserved via the shared
+    // `ExactTableBudget` before allocation and built at strict fixed
+    // `merged_cap` capacity (`max_cap == merged_cap`: the 85% admission
+    // ceiling is final), returning `ResourceLimit` cleanly when
+    // insufficient.
+    let mut table = ExactCountTable::try_new_bounded_with_budget(
+        merged_cap,
+        merged_cap,
+        salt,
+        strand_packed,
+        budget,
+    )?;
     for (key, raw) in entries.into_iter() {
         table.insert_known_raw(&key, raw)?;
     }
+    // `T2_SPEC` §1.1: release the merge-buffer reservation now that the
+    // merged table is built.
+    drop(entries_res);
     Ok(table)
 }
 
@@ -1184,11 +1586,13 @@ fn stream_pair_key_batches_bloom(
 /// Pass 2: parallel per-pair key scan routed by shard hash, then one
 /// thread-private exact counting table per shard (disjoint key ownership).
 /// Final exact counts are merged in canonical key order for bit-reproducibility.
-/// Returns the pair count plus the merged, canonically sorted set of
-/// strand-ambiguous transition keys (same-priority forward/RC mixes collapsed
-/// by [`collect_pair_keys_with_strand`]) so `process_k` can map them to
-/// exclusion slots for `prune_strand_biased_branches` without storing any
-/// per-slot payload inside `ExactCountTable`.
+/// Returns the pair count plus the per-shard-merged strand-ambiguous
+/// transition vote counts as a `PackedKey -> u32` map (`[RT-ON-1]`,
+/// `T2_SPEC` §1.2): same-priority forward/RC mixes collapsed by
+/// [`collect_pair_keys_with_strand`] carry [`STRAND_AMBIG_BIT`] and are
+/// counted per key here instead of feeding a biased forward/reverse vote
+/// into the shard table, so [`build_exact_from_shards`] can settle them
+/// order-independently and RC-symmetrically inside the unified sorted merge.
 fn stream_pair_key_batches_exact(
     pe_file: &mut File,
     sr_file: &mut File,
@@ -1197,7 +1601,8 @@ fn stream_pair_key_batches_exact(
     shard_bits: u32,
     vtables: &mut [ExactCountTable],
     ttables: &mut [ExactCountTable],
-) -> Result<(u64, Vec<PackedKey>)> {
+    min_bloom_count: u8,
+) -> Result<(u64, FxHashMap<PackedKey, u32>)> {
     let shards = vtables.len();
     let mut reader = PairBatchReader::open(pe_file, sr_file)?;
     let pair_count = reader.pair_count;
@@ -1206,10 +1611,11 @@ fn stream_pair_key_batches_exact(
     let mut chunk_outputs: Vec<ChunkShardKeys> = (0..PAR_CHUNK_SLOTS)
         .map(|_| ChunkShardKeys::new(shards))
         .collect();
-    // Per-shard strand-ambiguous transition keys (tiny: 0..a few keys per
-    // bacterial genome). Shard ownership is disjoint, so the parallel fill is
-    // race-free without any locking.
-    let mut ambig_shards: Vec<Vec<PackedKey>> = (0..shards).map(|_| Vec::new()).collect();
+    // Per-shard strand-ambiguous transition vote counts (tiny: 0..a few keys
+    // per bacterial genome). Shard ownership is disjoint, so the parallel
+    // fill is race-free without any locking.
+    let mut ambig_count_shards: Vec<FxHashMap<PackedKey, u32>> =
+        (0..shards).map(|_| FxHashMap::default()).collect();
     loop {
         let n = reader.fill_batch(&mut records)?;
         if n == 0 {
@@ -1250,26 +1656,33 @@ fn stream_pair_key_batches_exact(
             vtables
                 .par_iter_mut()
                 .zip(ttables.par_iter_mut())
-                .zip(ambig_shards.par_iter_mut())
+                .zip(ambig_count_shards.par_iter_mut())
                 .enumerate()
                 .try_for_each(|(s, ((vt, tt), ambig))| -> Result<()> {
                     for out in outs_ref.iter() {
                         for &key in out.verts[s].iter() {
-                            if bloom.passes(&key, k, KEY_KIND_VERTEX) {
+                            if bloom.passes_min(&key, k, KEY_KIND_VERTEX, min_bloom_count) {
                                 vt.increment(&key)?;
                             }
                         }
                         for &(key, tag) in out.trans[s].iter() {
-                            if bloom.passes(&key, k + 1, KEY_KIND_TRANSITION) {
-                                // Exact R1 > R2 > SR per-pair priority (applied
-                                // in `collect_pair_keys_with_strand`) decides
-                                // the physical strand bit carried in `tag`; the
-                                // ambiguity bit never alters the vote, so
-                                // `count_at` still receives exactly one vote
-                                // per pair with zero strand-split drift.
-                                tt.increment_strand(&key, (tag & 1) != 0)?;
+                            if bloom.passes_min(&key, k + 1, KEY_KIND_TRANSITION, min_bloom_count) {
                                 if (tag & STRAND_AMBIG_BIT) != 0 {
-                                    ambig.push(key);
+                                    // `[RT-ON-1]` (P0_HIGHK_FIX_SPEC §2): an
+                                    // ambiguous observation must NOT feed a
+                                    // biased forward/reverse vote into the
+                                    // table; it is deferred into the per-key
+                                    // ambiguous count and settled once,
+                                    // canonically, after the shard merge.
+                                    let cnt = ambig.entry(key).or_insert(0u32);
+                                    *cnt = cnt.saturating_add(1);
+                                } else {
+                                    // Exact R1 > R2 > SR per-pair priority
+                                    // (applied in
+                                    // `collect_pair_keys_with_strand`)
+                                    // decides the physical strand bit
+                                    // carried in `tag`.
+                                    tt.increment_strand(&key, (tag & 1) != 0)?;
                                 }
                             }
                         }
@@ -1279,18 +1692,19 @@ fn stream_pair_key_batches_exact(
         }
     }
     reader.finish()?;
-    // Deterministic canonical merge of the per-shard ambiguous keys: shard
-    // ownership is already disjoint, but sorting the union keeps the returned
-    // order independent of the shard count as well.
-    let mut ambig_keys: Vec<PackedKey> = Vec::new();
-    for mut keys in ambig_shards {
-        keys.sort_unstable();
-        keys.dedup();
-        ambig_keys.append(&mut keys);
+    // Canonical merge of the per-shard ambiguous vote counts: shard ownership
+    // is already disjoint (each key lives in exactly one shard), but summing
+    // keeps the merged counts canonical under any future re-sharding. The
+    // map is unified into the merged exact table by
+    // [`build_exact_from_shards`] (`T2_SPEC` §1.2).
+    let mut ambig_counts: FxHashMap<PackedKey, u32> = FxHashMap::default();
+    for map in ambig_count_shards {
+        for (key, n) in map {
+            let cnt = ambig_counts.entry(key).or_insert(0u32);
+            *cnt = cnt.saturating_add(n);
+        }
     }
-    ambig_keys.sort_unstable();
-    ambig_keys.dedup();
-    Ok((pair_count, ambig_keys))
+    Ok((pair_count, ambig_counts))
 }
 
 // ---------------------------------------------------------------------------
@@ -1533,6 +1947,12 @@ pub struct SeedKTelemetry {
     pub bubbles_rej_depth: usize,
     pub bubbles_rej_ratio: usize,
     pub bubbles_rej_edit: usize,
+    /// Final merged transition-table capacity (`P0_HIGHK_FIX_SPEC` §1
+    /// telemetry; after canonical `merged_cap` doubling).
+    pub table_cap_final: usize,
+    /// Total bounded `grow_double()` rehashes across all vertex + transition
+    /// Pass 2 shards.
+    pub rehash_count: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -2849,6 +3269,10 @@ fn process_k(
 
     // ---------------- Pass 2: exact counting against frozen Bloom ----------------
     let t_pass2 = Instant::now();
+    // `T2_SPEC` §1.3: dynamic high-occupancy Bloom admission gate — the
+    // floor rises to 3 when the Pass-1 occupancy is strictly above
+    // [`HIGH_BLOOM_OCC_THRESHOLD`], shrinking the candidate set (and RSS).
+    let min_bloom_count = choose_min_bloom_count(bloom_occ);
     let vcap = deterministic_exact_capacity(cfg.max_exact_slots_per_kind)?;
     let tcap = vcap;
     let shard_bits = choose_shard_bits();
@@ -2860,13 +3284,38 @@ fn process_k(
         local_cap,
         shard_count
     );
+    // Per-round exact-table budget (`T2_SPEC` §1.1): the Pass 2 shard tables
+    // and the canonical merge share one RAII-accounted budget, guaranteeing
+    // `used() == 0` once every table and reservation of this `k` round is
+    // dropped.
+    let exact_budget = Arc::new(ExactTableBudget::new(PASS2_EXACT_BUDGET_BYTES));
+    // Per-shard tables use bounded growth (`T2_SPEC` §1.1): each shard may
+    // double its capacity once (`local_cap -> local_cap * 2`) under the
+    // per-round budget instead of failing the whole run at the 85% admission
+    // ceiling.
     let mut vtables: Vec<ExactCountTable> = (0..shard_count)
-        .map(|_| ExactCountTable::try_new(local_cap, 0x1111_2222_3333_4444, false))
+        .map(|_| {
+            ExactCountTable::try_new_bounded_with_budget(
+                local_cap,
+                local_cap * 2,
+                0x1111_2222_3333_4444,
+                false,
+                &exact_budget,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     let mut ttables: Vec<ExactCountTable> = (0..shard_count)
-        .map(|_| ExactCountTable::try_new(local_cap, 0x5555_6666_7777_8888, true))
+        .map(|_| {
+            ExactCountTable::try_new_bounded_with_budget(
+                local_cap,
+                local_cap * 2,
+                0x5555_6666_7777_8888,
+                true,
+                &exact_budget,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
-    let (_, ambig_keys) = stream_pair_key_batches_exact(
+    let (_, ambig_counts) = stream_pair_key_batches_exact(
         pe_file,
         sr_file,
         k,
@@ -2874,15 +3323,43 @@ fn process_k(
         shard_bits,
         &mut vtables,
         &mut ttables,
+        min_bloom_count,
     )?;
-    // Drop the Bloom filter before merging sharded exact entries.
+    // Capture the bounded-growth rehash telemetry before the shards are
+    // drained and dropped by `build_exact_from_shards` (vertex + transition
+    // shards, both key kinds).
+    let rehash_count_total: u64 = vtables
+        .iter()
+        .chain(ttables.iter())
+        .map(|t| t.rehash_count as u64)
+        .sum();
+    // Drop the Bloom filter before merging sharded exact entries; with the
+    // `1.0 GiB` filter gone, widen the shared budget to the merge-phase
+    // allowance (`T2_SPEC` §1.1).
     drop(bloom);
-    let vtable = build_exact_from_shards(vtables, vcap, 0x1111_2222_3333_4444)?;
-    let ttable = build_exact_from_shards(ttables, tcap, 0x5555_6666_7777_8888)?;
+    exact_budget.set_cap(MERGE_EXACT_BUDGET_BYTES);
+    let vtable =
+        build_exact_from_shards(vtables, vcap, 0x1111_2222_3333_4444, None, &exact_budget)?;
+    // `[RT-ON-1]` (`T2_SPEC` §1.2): the deferred strand-ambiguous votes are
+    // unified into the transition merge itself — in-place settlement for
+    // keys with non-ambiguous observations, canonical sorted insertion for
+    // pure-ambiguous keys — so the merged table is order-independent,
+    // RC-symmetric (`count_at == min(sat16(F) + sat16(R) + A, 131_070)`) and
+    // bit-identical to the sorted baseline.
+    let ttable = build_exact_from_shards(
+        ttables,
+        tcap,
+        0x5555_6666_7777_8888,
+        Some(&ambig_counts),
+        &exact_budget,
+    )?;
+    let table_cap_final = ttable.capacity();
     // GPT-6.3 RC-symmetry closure item 1: map the merged strand-ambiguous
-    // transition keys to their canonical slots. Keeping the ambiguity set out
-    // of `ExactCountTable` leaves every slot at 0 extra bytes while still
-    // letting strand dominance decisions skip RC-symmetric mixed-signal ports.
+    // transition keys to their canonical slots. Keeping the ambiguity KEY
+    // set out of the Pass-2 shard tables (only settled counts enter the
+    // merged table) leaves every slot at 0 extra bytes while still letting
+    // strand dominance decisions skip RC-symmetric mixed-signal ports.
+    let ambig_keys: Vec<PackedKey> = ambig_counts.keys().copied().collect();
     let ambig_slots: FxHashSet<usize> = ambig_keys
         .iter()
         .filter_map(|key| ttable.find(key))
@@ -2904,10 +3381,11 @@ fn process_k(
     }
 
     // ---------------- Histogram and immutable-count noise calibration ----------------
+    let edge_floor = min_bloom_count as u32;
     let mut hist = [0u64; 4096];
     for slot in 0..ttable.capacity() {
         let c = ttable.count_at(slot);
-        if c >= 2 {
+        if c >= edge_floor {
             let bin = (c as usize).min(4095);
             hist[bin] = hist[bin].saturating_add(1);
         }
@@ -2934,11 +3412,18 @@ fn process_k(
     let mut top1: Vec<u32> = vec![0u32; num_states];
     for slot in 0..ttable.capacity() {
         let s = ttable.count_at(slot);
-        if s < 2 {
+        if s < edge_floor {
             continue;
         }
         let tkey = ttable.key_at(slot);
-        let ports = decode_transition_ports(&tkey, k, &vtable, &slot_to_vid)?;
+        let ports = if min_bloom_count > 2 {
+            match decode_transition_ports(&tkey, k, &vtable, &slot_to_vid) {
+                Ok(p) => p,
+                Err(_) => continue,
+            }
+        } else {
+            decode_transition_ports(&tkey, k, &vtable, &slot_to_vid)?
+        };
         let sp = ports.state_p as usize;
         if s > top1[sp] {
             top1[sp] = s;
@@ -2961,8 +3446,24 @@ fn process_k(
         if s < 2 {
             continue;
         }
+        if s < edge_floor {
+            removed_abs += 1;
+            bit_set(&mut removed, slot);
+            continue;
+        }
         let tkey = ttable.key_at(slot);
-        let ports = decode_transition_ports(&tkey, k, &vtable, &slot_to_vid)?;
+        let ports = if min_bloom_count > 2 {
+            match decode_transition_ports(&tkey, k, &vtable, &slot_to_vid) {
+                Ok(p) => p,
+                Err(_) => {
+                    removed_abs += 1;
+                    bit_set(&mut removed, slot);
+                    continue;
+                }
+            }
+        } else {
+            decode_transition_ports(&tkey, k, &vtable, &slot_to_vid)?
+        };
         let s_alt = top1[ports.state_p as usize].max(top1[flip_state(ports.state_s) as usize]);
         let abs_pred = s < noise.min_edge_sup;
         let sub_pred = is_subordinate_edge(s, s_alt);
@@ -3437,14 +3938,17 @@ fn process_k(
         bubbles_rej_depth,
         bubbles_rej_ratio,
         bubbles_rej_edit,
+        table_cap_final,
+        rehash_count: rehash_count_total,
     };
     let vmhwm = vmhwm_mib();
     let graph_ms = t_graph.elapsed().as_millis() as u64;
     let total_ms = t_total.elapsed().as_millis() as u64;
     info!(
-        "[SKESA_V2_SEED_K] k={} bloom_occ={:.6} candidates={} retained_v={} retained_e={} c_mode={} valley={} min_edge_sup={} removed_abs={} removed_sub={} removed_strand_bias={} removed_tips={} c1={} seeds_ge1k={} circles={} islands_500_999={} vmhwm_mib={:.1} bloom_nonzero={} exact_singletons_removed={} fallback={} calib_ok={} calib_vertices={} pass1_ms={} pass2_ms={} graph_ms={} total_ms={} collapsed_bubbles={} bubbles_rej_depth={} bubbles_rej_ratio={} bubbles_rej_edit={}",
+        "[SKESA_V2_SEED_K] k={} bloom_occ={:.6} min_bloom_count={} candidates={} retained_v={} retained_e={} c_mode={} valley={} min_edge_sup={} removed_abs={} removed_sub={} removed_strand_bias={} removed_tips={} c1={} seeds_ge1k={} circles={} islands_500_999={} vmhwm_mib={:.1} bloom_nonzero={} exact_singletons_removed={} fallback={} calib_ok={} calib_vertices={} pass1_ms={} pass2_ms={} graph_ms={} total_ms={} collapsed_bubbles={} bubbles_rej_depth={} bubbles_rej_ratio={} bubbles_rej_edit={} table_cap_final={} rehash_count={}",
         k,
         telemetry.bloom_occ,
+        min_bloom_count,
         telemetry.candidates,
         telemetry.retained_v,
         telemetry.retained_e,
@@ -3473,6 +3977,8 @@ fn process_k(
         telemetry.bubbles_rej_depth,
         telemetry.bubbles_rej_ratio,
         telemetry.bubbles_rej_edit,
+        telemetry.table_cap_final,
+        telemetry.rehash_count,
     );
 
     // Explicitly release per-k graph structures before returning.
@@ -4101,6 +4607,15 @@ pub fn extract_seeds_from_spills_with_median(
 // Unit tests: packed strand counters and deterministic shard merge
 // ---------------------------------------------------------------------------
 
+/// Generous per-test exact-table budget: the small tables used in the unit
+/// tests below never exhaust the merge-phase allowance, while every
+/// reservation stays fully accounted so the tests can assert the `T2_SPEC`
+/// §1.1 RAII invariant `budget.used() == 0` after dropping their tables.
+#[cfg(test)]
+fn test_budget() -> Arc<ExactTableBudget> {
+    Arc::new(ExactTableBudget::new(MERGE_EXACT_BUDGET_BYTES))
+}
+
 #[cfg(test)]
 mod packed_strand_tests {
     use super::*;
@@ -4122,7 +4637,8 @@ mod packed_strand_tests {
         };
 
         // (a) Reverse-only initialization: `(0, 1)` with `count_at == 1`.
-        let mut tt = ExactCountTable::try_new(1024, salt, true)?;
+        let budget = test_budget();
+        let mut tt = ExactCountTable::try_new_bounded_with_budget(1024, 1024, salt, true, &budget)?;
         tt.increment_strand(&key_fwd, true)?;
         let slot = tt.find(&key_fwd).expect("reverse-initialized slot");
         assert_eq!(tt.strand_counts_at(slot), (0, 1));
@@ -4159,16 +4675,18 @@ mod packed_strand_tests {
         // (d) Deterministic shard merge preserves `strand_packed == true` and
         //     the verbatim packed raw counts, including a fully saturated slot
         //     inserted via `insert_known_raw`.
-        let mut shard_a = ExactCountTable::try_new(1024, salt, true)?;
+        let mut shard_a =
+            ExactCountTable::try_new_bounded_with_budget(1024, 1024, salt, true, &budget)?;
         shard_a.increment_strand(&key_fwd, false)?;
         shard_a.increment_strand(&key_fwd, false)?;
         shard_a.increment_strand(&key_fwd, true)?;
         shard_a.increment_strand(&key_fwd, true)?;
         shard_a.increment_strand(&key_fwd, true)?;
-        let mut shard_b = ExactCountTable::try_new(1024, salt, true)?;
+        let mut shard_b =
+            ExactCountTable::try_new_bounded_with_budget(1024, 1024, salt, true, &budget)?;
         shard_b.insert_known_raw(&key_sat, ((u16::MAX as u32) << 16) | (u16::MAX as u32))?;
 
-        let merged = build_exact_from_shards(vec![shard_a, shard_b], 1024, salt)?;
+        let merged = build_exact_from_shards(vec![shard_a, shard_b], 1024, salt, None, &budget)?;
         assert!(merged.strand_packed, "merge must preserve strand packing");
         let merged_fwd = merged.find(&key_fwd).expect("fwd key merged");
         assert_eq!(merged.strand_counts_at(merged_fwd), (2, 3));
@@ -4176,6 +4694,807 @@ mod packed_strand_tests {
         let merged_sat = merged.find(&key_sat).expect("saturated key merged");
         assert_eq!(merged.strand_counts_at(merged_sat), (u16::MAX, u16::MAX));
         assert_eq!(merged.count_at(merged_sat), 131_070);
+
+        // RAII hygiene: dropping every surviving table must return the
+        // shared test budget to zero (`shard_a`/`shard_b` were moved into
+        // the merge and released inside `build_exact_from_shards`).
+        drop(merged);
+        drop(tt);
+        assert_eq!(budget.used(), 0, "all reservations must be released");
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T2 unit tests (`T2_SPEC` §2): RAII per-round exact-table budget, unified
+// sorted-merge collision zero drift, dynamic high-occupancy Bloom gate
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod t2_stage1_tests {
+    use super::*;
+
+    /// Deterministic distinct-key factory: key `i` packs a bijective mix of
+    /// `i` into word 0 (odd multiplier) plus a fixed nonzero suffix, so keys
+    /// never collide as values and never hash-start on the zero key.
+    fn distinct_key(i: u64) -> PackedKey {
+        PackedKey {
+            w: [
+                i.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+                0x1234_5678_9ABC_DEF0 ^ i,
+                0x0F1E_2D3C_4B5A_6978,
+                0,
+                0,
+            ],
+        }
+    }
+
+    /// Brute-force search for two keys whose `hash_packed_key` start slots
+    /// collide at `cap` under `salt`. `Ord` on `PackedKey` compares limbs
+    /// from `w[4]` down to `w[0]`; with every limb but `w[0]` fixed, the
+    /// smaller `w[0]` decides which key sorts first, so the returned pair is
+    /// always `(k_small, k_large)` with `k_small < k_large`.
+    fn colliding_pair(salt: u64, cap: usize) -> (PackedKey, PackedKey) {
+        let mask = cap - 1;
+        let mut first_w0 = vec![0u64; cap];
+        let mut occupied = vec![false; cap];
+        for i in 1..=1_000_000u64 {
+            let w0 = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let key = PackedKey {
+                w: [w0, 0x0F1E_2D3C_4B5A_6978, 0xA5A5_5A5A_A5A5_5A5A, 0, 0],
+            };
+            let slot = (hash_packed_key(&key, salt) as usize) & mask;
+            if occupied[slot] {
+                let other = PackedKey {
+                    w: [
+                        first_w0[slot],
+                        0x0F1E_2D3C_4B5A_6978,
+                        0xA5A5_5A5A_A5A5_5A5A,
+                        0,
+                        0,
+                    ],
+                };
+                let (k_small, k_large) = if other < key {
+                    (other, key)
+                } else {
+                    (key, other)
+                };
+                return (k_small, k_large);
+            }
+            occupied[slot] = true;
+            first_w0[slot] = w0;
+        }
+        panic!("no colliding key pair found for salt {salt:#x} at cap {cap}");
+    }
+
+    /// `T2_SPEC` §2.1: the per-`k`-round RAII budget must return to
+    /// `used() == 0` after every round's tables and standalone reservations
+    /// are dropped — across two sequential rounds, one bounded
+    /// `grow_double()` per round, and a mid-round merge-buffer reservation —
+    /// an over-budget initial acquisition must fail with `ResourceLimit`
+    /// without leaving any partial debit, and a budget-exhausted grow must
+    /// leave exactly the surviving table's reservation until it is dropped.
+    #[test]
+    fn test_exact_table_raii_budget_cross_k_zero_leak() -> Result<()> {
+        // One 1024-slot table costs `1024 * 44 = 45_056` bytes; growing to
+        // 2048 slots transiently holds both arrays (`45_056 + 90_112`), so a
+        // `160 KiB` ceiling comfortably admits a full round.
+        const TABLE1: usize = 1024 * 44;
+        const TABLE2: usize = 2048 * 44;
+        assert_eq!(TABLE1, 45_056);
+        assert_eq!(TABLE2, 90_112);
+        let budget = Arc::new(ExactTableBudget::new(160 * 1024));
+
+        for round in 0..2u32 {
+            let salt = if round == 0 {
+                0x0BAD_C0DE_D00D_F00Du64
+            } else {
+                0x5EED_5EED_5EED_5EEDu64
+            };
+            let strand_packed = round == 1;
+            let mut table = ExactCountTable::try_new_bounded_with_budget(
+                1024,
+                2048,
+                salt,
+                strand_packed,
+                &budget,
+            )?;
+            assert_eq!(budget.used(), TABLE1, "round {round}: initial reservation");
+
+            // 870 distinct keys stay inside the initial capacity; the 871st
+            // triggers exactly one bounded 1024 -> 2048 grow.
+            for i in 0..870u64 {
+                table.increment(&distinct_key(i))?;
+            }
+            assert_eq!(table.capacity(), 1024);
+            assert_eq!(budget.used(), TABLE1, "round {round}: no grow yet");
+            table.increment(&distinct_key(870))?;
+            assert_eq!(table.capacity(), 2048, "round {round}: one bounded grow");
+            assert_eq!(table.len(), 871);
+            // The grow swapped the old guard for the new one exactly once:
+            // the outstanding account is exactly the doubled table.
+            assert_eq!(
+                budget.used(),
+                TABLE2,
+                "round {round}: doubled reservation only (old guard dropped exactly once)"
+            );
+            let slot871 = table
+                .find(&distinct_key(870))
+                .expect("pending key must be findable after the grow");
+            assert_eq!(table.count_at(slot871), 1);
+
+            // A standalone merge-buffer reservation on the same budget.
+            let entries_res = BudgetReservation::try_acquire(&budget, TABLE1)?;
+            assert_eq!(
+                budget.used(),
+                TABLE2 + TABLE1,
+                "round {round}: merge buffer held"
+            );
+            drop(entries_res);
+            assert_eq!(
+                budget.used(),
+                TABLE2,
+                "round {round}: merge buffer released"
+            );
+
+            drop(table);
+            assert_eq!(
+                budget.used(),
+                0,
+                "round {round}: table drop must release every byte"
+            );
+        }
+
+        // Over-budget initial acquisition fails cleanly with `ResourceLimit`
+        // and leaves zero partial debit (RAII rollback on the failed path).
+        let tiny = Arc::new(ExactTableBudget::new(TABLE1 - 1));
+        let err = ExactCountTable::try_new_bounded_with_budget(
+            1024,
+            2048,
+            0x0BAD_C0DE_D00D_F00Du64,
+            false,
+            &tiny,
+        )
+        .err()
+        .expect("initial acquisition beyond the budget must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("ResourceLimit"), "unexpected error: {msg}");
+        assert_eq!(tiny.used(), 0, "failed acquisition must not debit");
+
+        // Budget-exhausted grow: the pending increment fails with
+        // `ResourceLimit`, the table (holding exactly its own reservation)
+        // survives, and dropping it returns the budget to zero.
+        let exact = Arc::new(ExactTableBudget::new(TABLE1));
+        let mut table = ExactCountTable::try_new_bounded_with_budget(
+            1024,
+            2048,
+            0x0BAD_C0DE_D00D_F00Du64,
+            false,
+            &exact,
+        )?;
+        for i in 0..870u64 {
+            table.increment(&distinct_key(100_000 + i))?;
+        }
+        let err = table
+            .increment(&distinct_key(200_000))
+            .err()
+            .expect("grow beyond the budget must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("ResourceLimit"), "unexpected error: {msg}");
+        assert_eq!(table.capacity(), 1024, "failed grow must not resize");
+        assert_eq!(
+            table.len(),
+            870,
+            "failed grow must not insert the pending key"
+        );
+        assert_eq!(
+            exact.used(),
+            TABLE1,
+            "failed grow must leave exactly the table reservation"
+        );
+        drop(table);
+        assert_eq!(
+            exact.used(),
+            0,
+            "failed-grow table must still release cleanly"
+        );
+        Ok(())
+    }
+
+    /// `T2_SPEC` §2.2: a colliding (smaller pure-ambiguous, larger normal)
+    /// key pair must produce a merged layout that is 100% slot-by-slot equal
+    /// to the sorted `insert_known_raw` baseline — the unified single-sort
+    /// merge eliminates the `[RT-P0-1]` Blocker-B collision slot swap — and
+    /// a single pure-ambiguous key must push an 870/1024 union over the 85%
+    /// ceiling into the canonical 871/1024 -> 2048 doubling.
+    #[test]
+    fn test_non_overflow_collision_zero_drift_with_pure_ambig() -> Result<()> {
+        let budget = test_budget();
+        let salt = 0xC01D_C01D_C01D_C01Du64;
+        let cap = 1024usize;
+        let (k_small, k_large) = colliding_pair(salt, cap);
+        // Precondition: the pair genuinely starts at the same slot and the
+        // smaller key sorts first.
+        assert_eq!(
+            (hash_packed_key(&k_small, salt) as usize) & (cap - 1),
+            (hash_packed_key(&k_large, salt) as usize) & (cap - 1),
+            "search must produce a same-start-slot collision pair"
+        );
+        assert!(k_small < k_large);
+
+        // Baseline: insert both keys in canonical sorted order via
+        // `insert_known_raw` — the smaller key is pure-ambiguous, so its
+        // settled word is `settle_raw_ambig(0, A)`; the larger key carries a
+        // normal `(rev << 16) | fwd` strand word.
+        let ambig_a = 7u32;
+        let large_raw = 3u32 | (2u32 << 16);
+        let mut baseline =
+            ExactCountTable::try_new_bounded_with_budget(cap, cap, salt, true, &budget)?;
+        baseline.insert_known_raw(&k_small, settle_raw_ambig(0, ambig_a))?;
+        baseline.insert_known_raw(&k_large, large_raw)?;
+        assert_eq!(baseline.len(), 2);
+        let s_small = baseline.find(&k_small).expect("small key in baseline");
+        let s_large = baseline.find(&k_large).expect("large key in baseline");
+        assert_eq!(baseline.counts[s_small], settle_raw_ambig(0, ambig_a));
+        assert_eq!(baseline.counts[s_large], large_raw);
+        // The colliding keys occupy the shared start slot and its probe
+        // successor — exactly the drift-sensitive configuration.
+        assert_eq!(
+            s_small,
+            (hash_packed_key(&k_small, salt) as usize) & (cap - 1)
+        );
+        assert_ne!(s_large, s_small);
+
+        // Merged path: the larger key enters a shard as a normal strand key
+        // (so the drain order puts it first), the smaller key is
+        // pure-ambiguous and arrives only via `ambig_counts` — the exact
+        // configuration that used to swap the collision slots.
+        let mut shard =
+            ExactCountTable::try_new_bounded_with_budget(cap, cap, salt, true, &budget)?;
+        shard.increment_strand(&k_large, false)?;
+        shard.increment_strand(&k_large, false)?;
+        shard.increment_strand(&k_large, false)?;
+        shard.increment_strand(&k_large, true)?;
+        shard.increment_strand(&k_large, true)?;
+        assert_eq!(
+            shard.strand_counts_at(shard.find(&k_large).expect("large key in shard")),
+            (3, 2)
+        );
+        let mut ambig_counts: FxHashMap<PackedKey, u32> = FxHashMap::default();
+        ambig_counts.insert(k_small, ambig_a);
+        let merged = build_exact_from_shards(vec![shard], cap, salt, Some(&ambig_counts), &budget)?;
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged.capacity(),
+            cap,
+            "2-entry union must not double merged_cap"
+        );
+        assert_eq!(
+            merged.keys, baseline.keys,
+            "slot layout must be slot-by-slot identical to the sorted baseline"
+        );
+        assert_eq!(
+            merged.counts, baseline.counts,
+            "counts must be slot-by-slot identical to the sorted baseline"
+        );
+
+        // Pure-ambig ceiling crossing: 870 normal keys + 1 pure-ambiguous key
+        // form an 871-entry union > 85% of 1024, so the canonical merged_cap
+        // must double to 2048 and admit every key.
+        let mut shards: Vec<ExactCountTable> = (0..2usize)
+            .map(|_| ExactCountTable::try_new_bounded_with_budget(512, 1024, salt, true, &budget))
+            .collect::<Result<Vec<_>>>()?;
+        for i in 0..870u64 {
+            shards[(i % 2) as usize].increment_strand(&distinct_key(50_000 + i), (i % 3) == 0)?;
+        }
+        let k_pure = distinct_key(999_999);
+        let mut ambig2: FxHashMap<PackedKey, u32> = FxHashMap::default();
+        ambig2.insert(k_pure, 5u32);
+        let merged2 = build_exact_from_shards(shards, cap, salt, Some(&ambig2), &budget)?;
+        assert_eq!(merged2.len(), 871);
+        assert_eq!(
+            merged2.capacity(),
+            2048,
+            "871-entry union must double the canonical merged_cap"
+        );
+        let s_pure = merged2
+            .find(&k_pure)
+            .expect("pure-ambiguous key must be merged in");
+        assert_eq!(merged2.strand_counts_at(s_pure), (5, 0));
+        assert_eq!(merged2.count_at(s_pure), 5);
+
+        // Slot-by-slot equality with the fully sorted baseline table at the
+        // doubled capacity.
+        let mut baseline2 =
+            ExactCountTable::try_new_bounded_with_budget(2048, 2048, salt, true, &budget)?;
+        let mut union: Vec<(PackedKey, u32)> = Vec::with_capacity(871);
+        for i in 0..870u64 {
+            let raw = if (i % 3) == 0 { 1u32 << 16 } else { 1u32 };
+            union.push((distinct_key(50_000 + i), raw));
+        }
+        union.push((k_pure, settle_raw_ambig(0, 5)));
+        union.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (key, raw) in union {
+            baseline2.insert_known_raw(&key, raw)?;
+        }
+        assert_eq!(
+            merged2.keys, baseline2.keys,
+            "doubled merge layout must equal the sorted baseline"
+        );
+        assert_eq!(merged2.counts, baseline2.counts);
+
+        // RAII hygiene across the whole test.
+        drop(merged2);
+        drop(baseline2);
+        drop(merged);
+        drop(baseline);
+        assert_eq!(budget.used(), 0, "every reservation must be released");
+        Ok(())
+    }
+
+    /// `T2_SPEC` §2.3: the dynamic high-occupancy Bloom gate — threshold
+    /// comparisons are strict (`0.150000` stays on the legacy floor), and
+    /// `passes_min` accepts exactly the counters at or above its floor while
+    /// `passes()` delegates to `min_count = 2`.
+    #[test]
+    fn test_bloom_passes_min_threshold_and_high_occ_gate() -> Result<()> {
+        assert_eq!(choose_min_bloom_count(0.149_999), 2);
+        assert_eq!(choose_min_bloom_count(HIGH_BLOOM_OCC_THRESHOLD), 2);
+        assert_eq!(choose_min_bloom_count(0.150_001), 3);
+        assert_eq!(
+            choose_min_bloom_count(0.127_149),
+            2,
+            "9-strain S3 historical maximum must stay on the legacy floor"
+        );
+        assert_eq!(
+            choose_min_bloom_count(0.244_574),
+            3,
+            "SRR1515967-like occupancy must tighten the gate"
+        );
+
+        let bloom = AtomicCountingBloom2Bit::try_with_bytes(4096)?;
+        let key = PackedKey {
+            w: [0x0123_4567_89AB_CDEF, 0x1111_1111_1111_1111, 2, 3, 4],
+        };
+        // Zero observations: both floors reject.
+        assert!(!bloom.passes_min(&key, 31, KEY_KIND_VERTEX, 2));
+        assert!(!bloom.passes_min(&key, 31, KEY_KIND_VERTEX, 3));
+        // Two increments: every addressed counter sits at 2 -> the legacy
+        // floor passes, the tightened floor rejects.
+        bloom.increment_parallel(&key, 31, KEY_KIND_VERTEX);
+        bloom.increment_parallel(&key, 31, KEY_KIND_VERTEX);
+        assert!(bloom.passes_min(&key, 31, KEY_KIND_VERTEX, 2));
+        assert!(
+            bloom.passes(&key, 31, KEY_KIND_VERTEX),
+            "passes() must delegate to min_count = 2"
+        );
+        assert!(!bloom.passes_min(&key, 31, KEY_KIND_VERTEX, 3));
+        // Third increment: every addressed counter saturates at 3 -> both
+        // floors pass.
+        bloom.increment_parallel(&key, 31, KEY_KIND_VERTEX);
+        assert!(bloom.passes_min(&key, 31, KEY_KIND_VERTEX, 2));
+        assert!(bloom.passes_min(&key, 31, KEY_KIND_VERTEX, 3));
+        Ok(())
+    }
+
+    /// Vote kinds used to replay a per-shard observation stream exactly the
+    /// way `stream_pair_key_batches_exact` + the `build_exact_from_shards`
+    /// unified settlement process one shard: `Fwd` / `Rev` observations go
+    /// through `increment_strand`, `Ambig` observations are deferred into
+    /// the ambiguous count and settled inside the canonical merge.
+    #[derive(Clone, Copy)]
+    enum VotePlan {
+        Fwd,
+        Rev,
+        Ambig,
+    }
+
+    fn run_ambig_plan(
+        votes: &[VotePlan],
+        salt: u64,
+        key: &PackedKey,
+        budget: &Arc<ExactTableBudget>,
+    ) -> Result<ExactCountTable> {
+        let mut shard =
+            ExactCountTable::try_new_bounded_with_budget(1024, 2048, salt, true, budget)?;
+        let mut ambig: FxHashMap<PackedKey, u32> = FxHashMap::default();
+        for v in votes {
+            match *v {
+                VotePlan::Fwd => shard.increment_strand(key, false)?,
+                VotePlan::Rev => shard.increment_strand(key, true)?,
+                VotePlan::Ambig => {
+                    // `[RT-ON-1]`: ambiguous observations never feed a biased
+                    // forward/reverse vote into the shard table; they are
+                    // deferred to the unified merge settlement.
+                    let cnt = ambig.entry(*key).or_insert(0u32);
+                    *cnt = cnt.saturating_add(1);
+                }
+            }
+        }
+        build_exact_from_shards(vec![shard], 1024, salt, Some(&ambig), budget)
+    }
+
+    /// `[RT-ON-1]` (`T2_SPEC` §1.2): ambiguous vote settlement must satisfy
+    /// `count_at == min(sat16(F) + sat16(R) + A, 131_070)` for ambiguous
+    /// votes arriving first / middle / last / at multiple points, for
+    /// forward-saturated, reverse-saturated, dual-saturated and
+    /// ambiguous-only keys, and must be 100% RC-symmetric under a global
+    /// strand swap.
+    #[test]
+    fn test_rt_on_1_ambig_saturation_order_independent_rc_symmetric() -> Result<()> {
+        const SAT: u32 = u16::MAX as u32;
+        const TOTAL_SAT: u32 = 131_070;
+        let salt = 0x4242_4242_4242_4242u64;
+        let budget = test_budget();
+        let key = PackedKey {
+            w: [0xDEAD_BEEF_CAFE_F00D, 0x0123_4567_89AB_CDEF, 5, 6, 7],
+        };
+
+        // Ambiguous votes first / middle / last / sprinkled at multiple
+        // points between forward and reverse observations.
+        let plans = |f: u32, r: u32, a: u32| -> Vec<Vec<VotePlan>> {
+            let mut first = Vec::new();
+            for _ in 0..a {
+                first.push(VotePlan::Ambig);
+            }
+            for _ in 0..f {
+                first.push(VotePlan::Fwd);
+            }
+            for _ in 0..r {
+                first.push(VotePlan::Rev);
+            }
+            let mut middle = Vec::new();
+            let f_lo = f / 2;
+            for _ in 0..f_lo {
+                middle.push(VotePlan::Fwd);
+            }
+            for _ in 0..a {
+                middle.push(VotePlan::Ambig);
+            }
+            for _ in 0..(f - f_lo) {
+                middle.push(VotePlan::Fwd);
+            }
+            for _ in 0..r {
+                middle.push(VotePlan::Rev);
+            }
+            let mut last = Vec::new();
+            for _ in 0..f {
+                last.push(VotePlan::Fwd);
+            }
+            for _ in 0..r {
+                last.push(VotePlan::Rev);
+            }
+            for _ in 0..a {
+                last.push(VotePlan::Ambig);
+            }
+            let mut sprinkled = Vec::with_capacity((f + r + a) as usize);
+            let (mut fi, mut ri, mut ai) = (0u32, 0u32, 0u32);
+            while fi < f || ri < r || ai < a {
+                if fi < f {
+                    sprinkled.push(VotePlan::Fwd);
+                    fi += 1;
+                }
+                if ai < a {
+                    sprinkled.push(VotePlan::Ambig);
+                    ai += 1;
+                }
+                if ri < r {
+                    sprinkled.push(VotePlan::Rev);
+                    ri += 1;
+                }
+            }
+            vec![first, middle, last, sprinkled]
+        };
+
+        // Settled-half expectation: fill the forward half up to saturation,
+        // then spill the remainder into the reverse half (verbatim
+        // `T2_SPEC` §1.2 arithmetic, identical to `settle_raw_ambig`).
+        let expected = |f: u32, r: u32, a: u32| -> (u16, u16) {
+            let fwd0 = f.min(SAT);
+            let rev0 = r.min(SAT);
+            let take_fwd = a.min(SAT - fwd0);
+            let fwd = (fwd0 + take_fwd) as u16;
+            let rem = a - take_fwd;
+            let rev = (rev0 + rem.min(SAT - rev0)) as u16;
+            (fwd, rev)
+        };
+
+        let cases: Vec<(u32, u32, u32)> = vec![
+            (700, 300, 0),           // no ambiguity: raw word unchanged
+            (700, 300, 5),           // ambiguous votes fit in the forward half
+            (65_535, 0, 5),          // forward-saturated: spill to reverse
+            (65_535, 65_535, 10),    // dual-saturated: count pinned at 131_070
+            (100, 200, 65_400),      // large ambiguous block, no spill needed
+            (60_000, 5_000, 10_000), // forward fills to 65_535, spill follows
+            (0, 0, 5),               // ambiguous-only key (merge-insert path)
+            (0, 0, 70_000),          // ambiguous-only key beyond u16::MAX
+        ];
+
+        for &(f, r, a) in cases.iter() {
+            let (exp_fwd, exp_rev) = expected(f, r, a);
+            let exp_total = (f.min(SAT) + r.min(SAT) + a).min(TOTAL_SAT);
+            for (pi, plan) in plans(f, r, a).into_iter().enumerate() {
+                let tt = run_ambig_plan(&plan, salt, &key, &budget)?;
+                let slot = tt
+                    .find(&key)
+                    .unwrap_or_else(|| panic!("case ({f},{r},{a}) plan {pi}: key must be present"));
+                assert_eq!(
+                    tt.strand_counts_at(slot),
+                    (exp_fwd, exp_rev),
+                    "case ({f},{r},{a}) plan {pi}: settled strand halves must be order-independent"
+                );
+                assert_eq!(
+                    tt.count_at(slot),
+                    exp_total,
+                    "case ({f},{r},{a}) plan {pi}: count_at must equal \
+                     min(sat16(F) + sat16(R) + A, 131_070)"
+                );
+            }
+        }
+
+        // RC symmetry: swapping the strand of every observation must leave
+        // `count_at` unchanged in every case.
+        for &(f, r, a) in cases.iter() {
+            let plan_fwd = plans(f, r, a).remove(0);
+            let plan_rc = plans(r, f, a).remove(0);
+            let tt_fwd = run_ambig_plan(&plan_fwd, salt, &key, &budget)?;
+            let tt_rc = run_ambig_plan(&plan_rc, salt, &key, &budget)?;
+            let slot_fwd = tt_fwd.find(&key).expect("forward key present");
+            let slot_rc = tt_rc.find(&key).expect("rc-swapped key present");
+            assert_eq!(
+                tt_fwd.count_at(slot_fwd),
+                tt_rc.count_at(slot_rc),
+                "case ({f},{r},{a}): count_at must be RC-symmetric"
+            );
+            let (exp_fwd_rc, exp_rev_rc) = expected(r, f, a);
+            assert_eq!(
+                tt_rc.strand_counts_at(slot_rc),
+                (exp_fwd_rc, exp_rev_rc),
+                "case ({f},{r},{a}): rc-swapped halves must equal the swapped expectation"
+            );
+        }
+
+        assert_eq!(
+            budget.used(),
+            0,
+            "every merged table must release its reservation"
+        );
+        Ok(())
+    }
+
+    /// `T2_SPEC` §1.1 regression: bounded `grow_double()` behavior (870/871
+    /// triggers 1024 -> 2048; 1740/1741 rejects at `max_cap` with
+    /// `ResourceLimit`), duplicate-key stability, packed raw-word fidelity
+    /// across rehash, non-overflow baseline layout stability, canonical
+    /// `merged_cap` doubling and 4-shard vs 8-shard skewed merge
+    /// bit-identicality.
+    #[test]
+    fn test_exact_table_bounded_grow_and_determinism() -> Result<()> {
+        let salt = 0x0BAD_C0DE_D00D_F00Du64;
+        let budget = test_budget();
+
+        // ---- (a) 870 distinct keys fit at cap 1024 without growth and
+        //         without any extra budget debit ----
+        let mut tt =
+            ExactCountTable::try_new_bounded_with_budget(1024, 2048, salt, false, &budget)?;
+        for i in 0..870u64 {
+            tt.increment(&distinct_key(i))?;
+        }
+        assert_eq!(tt.len, 870);
+        assert_eq!(tt.capacity(), 1024);
+        assert_eq!(tt.rehash_count, 0);
+        assert_eq!(
+            budget.used(),
+            1024 * 44,
+            "filling without hitting the ceiling must not change the reservation"
+        );
+
+        // ---- (b) the 871st distinct key triggers exactly one bounded
+        //         1024 -> 2048 grow and the pending key is re-probed with
+        //         the new mask ----
+        let k871 = distinct_key(870);
+        tt.increment(&k871)?;
+        assert_eq!(tt.capacity(), 2048, "870/871 must trigger one bounded grow");
+        assert_eq!(tt.rehash_count, 1);
+        assert_eq!(tt.len, 871);
+        let slot871 = tt
+            .find(&k871)
+            .expect("pending key must be findable after the grow (new-mask re-probe)");
+        assert_eq!(tt.count_at(slot871), 1);
+        assert_eq!(
+            budget.used(),
+            2048 * 44,
+            "net outstanding reservation after one grow must be new_cap * 44 \
+             (reserve new_cap * 44, old guard dropped exactly once)"
+        );
+
+        // ---- (c) duplicate keys after growth: exact u32 count bump, no
+        //         growth, no duplicate entries ----
+        let k0 = distinct_key(0);
+        tt.increment(&k0)?;
+        let slot0 = tt.find(&k0).expect("key 0 must survive the rehash");
+        assert_eq!(tt.count_at(slot0), 2);
+        assert_eq!(tt.len, 871);
+        assert_eq!(tt.rehash_count, 1, "duplicate increments must not grow");
+
+        // ---- (d) every pre-grow key keeps its exact count after the
+        //         rehash (raw-word verbatim rehash invariant) ----
+        for i in 0..871u64 {
+            let key = distinct_key(i);
+            let slot = tt
+                .find(&key)
+                .unwrap_or_else(|| panic!("key {i} lost across the bounded rehash"));
+            let expected = if i == 0 { 2 } else { 1 };
+            assert_eq!(tt.count_at(slot), expected);
+        }
+
+        // ---- (e) 1740 fits (after growth); the 1741st key is rejected at
+        //         max_cap with ResourceLimit and nothing changes ----
+        let mut tt2 =
+            ExactCountTable::try_new_bounded_with_budget(1024, 2048, salt, false, &budget)?;
+        for i in 0..1740u64 {
+            tt2.increment(&distinct_key(i))?;
+        }
+        assert_eq!(tt2.capacity(), 2048);
+        assert_eq!(tt2.rehash_count, 1);
+        assert_eq!(tt2.len, 1740);
+        let err = tt2
+            .increment(&distinct_key(1740))
+            .err()
+            .expect("1741st key must be rejected at max_cap 2048");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("ResourceLimit"), "unexpected error: {msg}");
+        assert_eq!(tt2.len, 1740, "rejected insert must not count");
+        assert_eq!(tt2.capacity(), 2048, "rejected insert must not grow");
+        assert_eq!(tt2.rehash_count, 1);
+
+        // ---- (f) packed raw u32 word fidelity across growth ----
+        let salt_p = 0x5151_5151_5151_5151u64;
+        let mut tp =
+            ExactCountTable::try_new_bounded_with_budget(1024, 2048, salt_p, true, &budget)?;
+        let key_p = PackedKey {
+            w: [0xA5A5_5A5A_C3C3_3C3C, 7, 8, 9, 10],
+        };
+        for _ in 0..700 {
+            tp.increment_strand(&key_p, false)?;
+        }
+        for _ in 0..300 {
+            tp.increment_strand(&key_p, true)?;
+        }
+        let slot_p = tp.find(&key_p).expect("packed key present");
+        assert_eq!(tp.strand_counts_at(slot_p), (700, 300));
+        // Force the bounded grow with distinct filler keys.
+        for i in 0..870u64 {
+            tp.increment(&distinct_key(10_000 + i))?;
+        }
+        assert_eq!(tp.capacity(), 2048);
+        assert_eq!(tp.rehash_count, 1);
+        let slot_p2 = tp.find(&key_p).expect("packed key survives the rehash");
+        assert_eq!(
+            tp.strand_counts_at(slot_p2),
+            (700, 300),
+            "packed (fwd << 16) | rev word must be rehashed verbatim"
+        );
+        assert_eq!(tp.count_at(slot_p2), 1000);
+
+        // ---- (g) non-overflow baseline layout unchanged: a bounded table
+        //         that never hits the ceiling is bit-identical to the strict
+        //         fixed-capacity table ----
+        let mut fixed =
+            ExactCountTable::try_new_bounded_with_budget(1024, 1024, salt, false, &budget)?;
+        let mut bounded =
+            ExactCountTable::try_new_bounded_with_budget(1024, 2048, salt, false, &budget)?;
+        for i in 0..800u64 {
+            let key = distinct_key(20_000 + i);
+            fixed.increment(&key)?;
+            bounded.increment(&key)?;
+        }
+        assert_eq!(fixed.keys, bounded.keys, "identical slot layout");
+        assert_eq!(fixed.counts, bounded.counts, "identical counts layout");
+        assert_eq!(fixed.len, bounded.len);
+
+        // ---- (h) 4-shard vs 8-shard skewed merge bit-identicality: the
+        //         same 500-key set in two deliberately different skewed
+        //         per-shard distributions merges bit-identically ----
+        let key_set: Vec<PackedKey> = (0..500u64).map(distinct_key).collect();
+        let mut shards4: Vec<ExactCountTable> = (0..4usize)
+            .map(|_| ExactCountTable::try_new_bounded_with_budget(256, 512, salt, false, &budget))
+            .collect::<Result<Vec<_>>>()?;
+        let dist4 = [200usize, 150, 100, 50];
+        {
+            let mut idx = 0usize;
+            for (s, &n) in dist4.iter().enumerate() {
+                for _ in 0..n {
+                    shards4[s].increment(&key_set[idx])?;
+                    idx += 1;
+                }
+            }
+            assert_eq!(idx, 500);
+        }
+        let mut shards8: Vec<ExactCountTable> = (0..8usize)
+            .map(|_| ExactCountTable::try_new_bounded_with_budget(128, 256, salt, false, &budget))
+            .collect::<Result<Vec<_>>>()?;
+        let dist8 = [85usize, 80, 75, 70, 65, 60, 50, 15];
+        {
+            let mut idx = 0usize;
+            for (s, &n) in dist8.iter().enumerate() {
+                for _ in 0..n {
+                    shards8[s].increment(&key_set[idx])?;
+                    idx += 1;
+                }
+            }
+            assert_eq!(idx, 500);
+        }
+        let merged4 = build_exact_from_shards(shards4, 1024, salt, None, &budget)?;
+        let merged8 = build_exact_from_shards(shards8, 1024, salt, None, &budget)?;
+        assert_eq!(
+            merged4.capacity(),
+            1024,
+            "500 entries <= 85% of 1024: merged_cap must not double"
+        );
+        assert_eq!(
+            merged4.keys, merged8.keys,
+            "4-shard vs 8-shard skewed merge layouts must be bit-identical"
+        );
+        assert_eq!(merged4.counts, merged8.counts);
+
+        // ---- (i) canonical merged_cap doubling: 900 entries > 85% of
+        //         total_cap 1024 must double merged_cap to 2048 for both
+        //         shardings with bit-identical layouts ----
+        let key_set2: Vec<PackedKey> = (0..900u64).map(distinct_key).collect();
+        let mut shards4b: Vec<ExactCountTable> = (0..4usize)
+            .map(|_| ExactCountTable::try_new_bounded_with_budget(256, 512, salt, false, &budget))
+            .collect::<Result<Vec<_>>>()?;
+        let dist4b = [300usize, 250, 200, 150];
+        {
+            let mut idx = 0usize;
+            for (s, &n) in dist4b.iter().enumerate() {
+                for _ in 0..n {
+                    shards4b[s].increment(&key_set2[idx])?;
+                    idx += 1;
+                }
+            }
+            assert_eq!(idx, 900);
+        }
+        let mut shards8b: Vec<ExactCountTable> = (0..8usize)
+            .map(|_| ExactCountTable::try_new_bounded_with_budget(128, 256, salt, false, &budget))
+            .collect::<Result<Vec<_>>>()?;
+        let dist8b = [120usize, 120, 120, 120, 115, 105, 100, 100];
+        {
+            let mut idx = 0usize;
+            for (s, &n) in dist8b.iter().enumerate() {
+                for _ in 0..n {
+                    shards8b[s].increment(&key_set2[idx])?;
+                    idx += 1;
+                }
+            }
+            assert_eq!(idx, 900);
+        }
+        let merged4b = build_exact_from_shards(shards4b, 1024, salt, None, &budget)?;
+        let merged8b = build_exact_from_shards(shards8b, 1024, salt, None, &budget)?;
+        assert_eq!(
+            merged4b.capacity(),
+            2048,
+            "900 > 85% of 1024 must double the canonical merged_cap"
+        );
+        assert_eq!(merged4b.len, 900);
+        assert_eq!(
+            merged4b.keys, merged8b.keys,
+            "doubled merged layouts must be bit-identical across shardings"
+        );
+        assert_eq!(merged4b.counts, merged8b.counts);
+
+        // RAII hygiene across the whole test.
+        drop(merged4b);
+        drop(merged8b);
+        drop(merged4);
+        drop(merged8);
+        drop(bounded);
+        drop(fixed);
+        drop(tp);
+        drop(tt2);
+        drop(tt);
+        assert_eq!(budget.used(), 0, "every reservation must be released");
         Ok(())
     }
 }

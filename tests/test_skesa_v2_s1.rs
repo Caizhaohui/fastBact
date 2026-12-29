@@ -11,7 +11,7 @@ use fastbact::common::bitseq::{reverse_complement_ascii, ReadBank};
 use fastbact::common::kmer::KmerInt;
 use fastbact::common::sketch::splitmix64;
 use fastbact::ingest::trim_merge::{
-    ingest_reads_ext_with_seed_and_qual, ReadBankLowQMask, MIN_HQ_BASE_FRAC,
+    ingest_reads_ext_with_seed_and_qual, open_fastx, ReadBankLowQMask, MIN_HQ_BASE_FRAC,
 };
 use fastbact::skesa_v2::kmer_correct::{
     estimate_solid_min_from_hist, stage1_correct_with_qual, KmerTable, Stage1Config, Stage1Stats,
@@ -3156,4 +3156,83 @@ fn s1_seed_extract_five_obs_boundary_and_mixed_orient_immunity() {
         "RC input must collapse the same mixed-orientation hairpin ambiguously"
     );
     assert_identical_outcomes(&out_c, &out_c_rc);
+}
+
+// ---------------------------------------------------------------------------
+// P0 multi-member gzip FASTX transparency (open_fastx)
+// ---------------------------------------------------------------------------
+
+/// `open_fastx` must transparently decompress a multi-member gzip stream —
+/// two INDEPENDENT gzip members concatenated into one `.fastq.gz` file (the
+/// layout produced by `gzip a.fastq b.fastq > combined.fastq.gz` or by
+/// streaming concatenation) — and surface every record of both members, in
+/// order, with byte-exact ids and sequences. The `MultiGzDecoder` behind the
+/// content-based gzip sniffer must carry the decode across the first
+/// member's trailer instead of stopping there.
+#[test]
+fn test_multimember_gzip_open_fastx_reads_all_records() {
+    let dir = test_dir("multimember_gzip");
+    let path = dir.join("multi.fastq.gz");
+
+    let mk_member = |records: &[(&str, &str)]| -> String {
+        let mut s = String::new();
+        for (id, seq) in records {
+            s.push_str(&format!("@{id}\n{seq}\n+\n{}\n", "I".repeat(seq.len())));
+        }
+        s
+    };
+    let member1 = mk_member(&[
+        ("m1_r0", "ACGTACGTACGTAAAACCCCGGGTTT"),
+        ("m1_r1", "TTTTGGGGCCCCAAAACGTACGTACGT"),
+        ("m1_r2", "GGCCTTAACCGGATTCAGCTAGGCATG"),
+    ]);
+    let member2 = mk_member(&[
+        ("m2_r0", "TTTTAAAACCCCGGGGACGTACGTACG"),
+        ("m2_r1", "CATGCATGCATGCGTAGCTAGCTAGGT"),
+        ("m2_r2", "AATTCCGGAATTCCGGTTGGCAGATCG"),
+    ]);
+
+    let encode_gzip = |text: &str| -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(text.as_bytes()).expect("gzip member write");
+        enc.finish().expect("gzip member finish")
+    };
+    let m1 = encode_gzip(&member1);
+    let m2 = encode_gzip(&member2);
+    assert_eq!(&m1[..2], &[0x1fu8, 0x8bu8][..], "member 1 must be gzip");
+    assert_eq!(&m2[..2], &[0x1fu8, 0x8bu8][..], "member 2 must be gzip");
+    let m1_len = m1.len();
+    let mut blob = m1;
+    blob.extend_from_slice(&m2);
+    assert_eq!(
+        &blob[m1_len..m1_len + 2],
+        &[0x1fu8, 0x8bu8][..],
+        "member 2 must start with its own independent gzip header inside the blob"
+    );
+    std::fs::write(&path, &blob).expect("write multi-member gzip FASTQ");
+
+    let mut reader = open_fastx(&path).expect("open multi-member gzip FASTQ");
+    let mut got: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    while let Some(rec) = reader.next() {
+        let rec = rec.expect("valid FASTQ record inside multi-member gzip");
+        got.push((rec.id().to_vec(), rec.seq().to_vec()));
+    }
+
+    let expected: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        (b"m1_r0".to_vec(), b"ACGTACGTACGTAAAACCCCGGGTTT".to_vec()),
+        (b"m1_r1".to_vec(), b"TTTTGGGGCCCCAAAACGTACGTACGT".to_vec()),
+        (b"m1_r2".to_vec(), b"GGCCTTAACCGGATTCAGCTAGGCATG".to_vec()),
+        (b"m2_r0".to_vec(), b"TTTTAAAACCCCGGGGACGTACGTACG".to_vec()),
+        (b"m2_r1".to_vec(), b"CATGCATGCATGCGTAGCTAGCTAGGT".to_vec()),
+        (b"m2_r2".to_vec(), b"AATTCCGGAATTCCGGTTGGCAGATCG".to_vec()),
+    ];
+    assert_eq!(
+        got.len(),
+        6,
+        "all records from both gzip members must be read completely"
+    );
+    assert_eq!(
+        got, expected,
+        "records must surface in member order with byte-exact ids and sequences"
+    );
 }
