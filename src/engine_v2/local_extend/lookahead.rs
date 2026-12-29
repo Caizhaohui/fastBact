@@ -61,7 +61,7 @@ fn aligned_read_matches_source(
     ov_end: usize,
 ) -> bool {
     let len = seq.len();
-    for s in ov_start..ov_end {
+    for (s, &src_b) in source_seq.iter().enumerate().take(ov_end).skip(ov_start) {
         let rel = s - start_i;
         let r = if align_is_rc {
             if rel >= len {
@@ -83,7 +83,7 @@ fn aligned_read_matches_source(
         } else {
             rb
         };
-        if sc != source_seq[s] {
+        if sc != src_b {
             return false;
         }
     }
@@ -197,6 +197,7 @@ pub(super) struct PairAnchorInfo {
 /// SR check) individually passes the unique-flank anchor check.  Evaluates all
 /// records without short-circuiting so per-record crediting provenance
 /// (`pe_anchored` / `sr_anchored`) is preserved.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn classify_pair_anchor(
     pair_id: u32,
     source_end: SeedEnd,
@@ -486,7 +487,7 @@ pub(super) fn find_dock_candidates(
             if provisional[b..source_len] != target_seq[..overlap] {
                 continue;
             }
-            if source_len + 0 >= b + target_seq.len() {
+            if source_len >= b + target_seq.len() {
                 // Target contained within source (or exactly abutting its
                 // start) is an invalid contained docking.
                 continue;

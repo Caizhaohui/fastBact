@@ -49,6 +49,7 @@ impl ExactTableBudget {
     }
 
     #[inline]
+    #[cfg(test)]
     pub(super) fn used(&self) -> usize {
         self.used.load(AtomicOrdering::Acquire)
     }
@@ -260,9 +261,7 @@ impl ExactCountTable {
             new_counts.resize(new_cap, 0);
             Ok(())
         })();
-        if let Err(e) = allocated {
-            return Err(e);
-        }
+        allocated?;
         // Rehash occupied entries verbatim: the raw u32 word (packed
         // `(rev << 16) | fwd` for transition tables) is copied unchanged.
         let new_mask = new_cap - 1;
@@ -472,8 +471,8 @@ pub(super) fn deterministic_exact_capacity(max_slots: usize) -> Result<usize> {
 }
 
 pub(super) fn choose_shard_bits() -> u32 {
-    let threads = rayon::current_num_threads().max(1).min(8);
-    usize::BITS - 1 - (threads as usize).leading_zeros()
+    let threads = rayon::current_num_threads().clamp(1, 8);
+    usize::BITS - 1 - threads.leading_zeros()
 }
 
 #[inline]
@@ -501,7 +500,7 @@ const MERGE_ENTRY_BYTES: usize = std::mem::size_of::<(PackedKey, u32)>();
 /// 131_070)` no matter when the ambiguous votes arrived.
 #[inline]
 pub(super) fn settle_raw_ambig(raw: u32, ambig_n: u32) -> u32 {
-    let (mut fwd, mut rev) = ((raw & 0xFFFF) as u32, (raw >> 16) as u32);
+    let (mut fwd, mut rev) = (raw & 0xFFFF, raw >> 16);
     let take_fwd = ambig_n.min((u16::MAX as u32) - fwd);
     fwd += take_fwd;
     let rem = ambig_n - take_fwd;

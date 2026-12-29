@@ -70,6 +70,7 @@ const VALIDATION_POSTING_CAP_FLOOR: usize = 512;
 /// `max(512, 24 * C1)`.
 const VALIDATION_POSTING_CAP_MULTIPLIER: f64 = 24.0;
 
+#[allow(clippy::excessive_precision)]
 const SQRT_2PI: f64 = 2.5066282746310005024157652848110452530069867406099;
 
 // ---------------------------------------------------------------------------
@@ -296,11 +297,11 @@ pub fn pair_lock1_proposals(outcomes: &[LocalExtensionOutcome]) -> (Vec<JoinCand
                 let a_out_only_b = !ambiguous_dock.contains(&a)
                     && outgoing
                         .get(&a)
-                        .map_or(false, |list| list.len() == 1 && list[0].target_end == b);
-                let b_has_no_outgoing = outgoing.get(&b).map_or(true, |list| list.is_empty())
+                        .is_some_and(|list| list.len() == 1 && list[0].target_end == b);
+                let b_has_no_outgoing = outgoing.get(&b).is_none_or(|list| list.is_empty())
                     && !ambiguous_dock.contains(&b);
-                let b_in_only_a = incoming.get(&b).map_or(false, |list| list.len() == 1);
-                let a_has_no_incoming = incoming.get(&a).map_or(true, |list| list.is_empty());
+                let b_in_only_a = incoming.get(&b).is_some_and(|list| list.len() == 1);
+                let a_has_no_incoming = incoming.get(&a).is_none_or(|list| list.is_empty());
                 if a_out_only_b && b_has_no_outgoing && b_in_only_a && a_has_no_incoming {
                     if let Some(cand) = promote_one_sided(p) {
                         candidates.push(cand);

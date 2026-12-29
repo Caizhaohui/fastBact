@@ -188,6 +188,7 @@ fn task_saturated(task: &TaskRuntime, cfg: &LocalExtensionConfig) -> bool {
     task.recruited_pairs.len() >= target
 }
 
+#[allow(clippy::too_many_arguments)]
 fn do_recruitment_pass(
     task: &mut TaskRuntime,
     pass: usize,
@@ -338,7 +339,7 @@ fn do_recruitment_pass(
         let anchored_pairs = &task.anchored_pairs;
         task.new_frontier_records.retain(|rec| {
             rec.pair_id(sr)
-                .map_or(false, |pair_id| anchored_pairs.contains_key(&pair_id))
+                .is_some_and(|pair_id| anchored_pairs.contains_key(&pair_id))
         });
     }
     // Extract all minimizer keys of newly admitted records for the next pass.
@@ -432,6 +433,7 @@ impl WalkGraphCache {
         best.map(|(_, slot)| slot)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_or_build(
         &mut self,
         idx: usize,
@@ -735,9 +737,9 @@ fn resolve_tip_or_bubble_lookahead(
         if ok && anchored_active {
             let a_winner = anchor_sup[win];
             let mut max_other = 0u32;
-            for i in 0..ns {
-                if i != win && anchor_sup[i] > max_other {
-                    max_other = anchor_sup[i];
+            for (i, &sup) in anchor_sup.iter().enumerate().take(ns) {
+                if i != win && sup > max_other {
+                    max_other = sup;
                 }
             }
             if a_winner < ANCHOR_BRANCH_MIN_SUPPORT || a_winner <= max_other {
@@ -960,17 +962,15 @@ fn attempt_walk(
             EvalState::Multiple(_) => {
                 attempted_mask |= 1u16 << (k_idx as u16 % 16);
                 let mut saw_branch = true;
-                let mut found_larger = false;
                 let mut dissent_bases: u8 = 0;
                 // P1-05: track feasible Multiple branch indices independently
                 // of cache residency so evicted higher-k dissenters are never
                 // silently skipped.
                 let mut multiple_branch_indices: Vec<usize> = vec![k_idx];
-                for idx in (k_idx + 1)..schedule.len() {
+                for (idx, &k2) in schedule.iter().enumerate().skip(k_idx + 1) {
                     if idx >= 16 || (attempted_mask & (1u16 << idx)) != 0 {
                         continue;
                     }
-                    let k2 = schedule[idx];
                     if let Err(reason) = cache.get_or_build(idx, k_idx, k2, task, pe, sr, cfg) {
                         terminal_reason = Some(reason);
                         break;
@@ -990,7 +990,6 @@ fn attempt_walk(
                         attempted_mask |= 1u16 << idx;
                         continue;
                     }
-                    found_larger = true;
                     max_k_loc = max_k_loc.max(k2);
                     let Some(suffix_g2) = suffix_kmer(&provisional, k2) else {
                         attempted_mask |= 1u16 << idx;
@@ -1052,8 +1051,7 @@ fn attempt_walk(
                             let mut top1_base = 0u8;
                             let mut top1 = 0u32;
                             let mut top2 = 0u32;
-                            for i in 0..ns {
-                                let (base, _) = surviving[i];
+                            for &(base, _) in surviving.iter().take(ns) {
                                 let a = anchored_transition_support(g, &suffix_g, base);
                                 if a > top1 {
                                     top2 = top1;
@@ -1127,8 +1125,7 @@ fn attempt_walk(
                             if idx > k_idx {
                                 let g = cache.graph(idx);
                                 let (branches, nb) = surviving_transitions(g, &suffix_g);
-                                for i in 0..nb {
-                                    let base = branches[i].0;
+                                for &(base, _) in branches.iter().take(nb) {
                                     let a_b = anchored_transition_support(g, &suffix_g, base);
                                     if a_b >= 2 {
                                         dissent_bases |= 1u8 << base;
@@ -1174,9 +1171,7 @@ fn attempt_walk(
                     }
                 }
                 if chosen.is_none() && terminal_reason.is_none() {
-                    if saw_branch && found_larger {
-                        terminal_reason = Some(StopReason::AmbiguousBranch);
-                    } else if saw_branch {
+                    if saw_branch {
                         terminal_reason = Some(StopReason::AmbiguousBranch);
                     } else {
                         terminal_reason = Some(StopReason::MissingSupport);
@@ -1188,11 +1183,10 @@ fn attempt_walk(
                 let mut saw_branch = false;
                 let mut found_larger = false;
                 // Try larger feasible k contexts first.
-                for idx in (k_idx + 1)..schedule.len() {
+                for (idx, &k2) in schedule.iter().enumerate().skip(k_idx + 1) {
                     if idx >= 16 || (attempted_mask & (1u16 << idx)) != 0 {
                         continue;
                     }
-                    let k2 = schedule[idx];
                     if let Err(reason) = cache.get_or_build(idx, k_idx, k2, task, pe, sr, cfg) {
                         terminal_reason = Some(reason);
                         break;
@@ -1466,6 +1460,7 @@ fn entered_different_k(advanced: &mut usize, _changed: bool) {
 /// seed terminus.  `initial_index` is the terminal-window minimizer CSR built
 /// by the caller; frontier-specific CSR batches are deterministically expanded
 /// inside this function when needed.
+#[allow(clippy::too_many_arguments)]
 pub fn run_local_extension_round(
     pool: &rayon::ThreadPool,
     seeds: &[SeedSeq],

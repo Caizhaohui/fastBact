@@ -167,7 +167,7 @@ pub fn build_extend_map(table: KmerTable) -> CompactExtendMap {
     let solid_min = table.solid_min();
     let n = table
         .iter_occupied()
-        .filter(|slot| table.slot_is_solid(*slot))
+        .filter(|slot| table.slot_is_solid(slot))
         .count();
     if n == 0 {
         drop(table);
@@ -717,6 +717,7 @@ impl SearchStep {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_search(
     map: &CompactExtendMap,
     l_min: usize,
@@ -1078,7 +1079,7 @@ fn nearest_rank(sorted: &[usize], pct: f64) -> usize {
 
 fn sample_read_len(bank: &ReadBank, limit: usize) -> usize {
     let mut lens: Vec<usize> = Vec::new();
-    let n = bank.pe_forward.len().min(bank.pe_reverse.len()) as usize;
+    let n = bank.pe_forward.len().min(bank.pe_reverse.len());
     for id in 0..n.min(limit.max(1)) as u32 {
         lens.push(bank.pe_forward.get_len(id) as usize);
     }
@@ -1094,7 +1095,7 @@ fn estimate_insert_size(
     bank: &ReadBank,
     cfg: &Stage2Config,
 ) -> (f64, f64, usize, usize) {
-    let n_pairs = bank.pe_forward.len().min(bank.pe_reverse.len()) as usize;
+    let n_pairs = bank.pe_forward.len().min(bank.pe_reverse.len());
     let sample = cfg.sample_pairs.min(n_pairs);
     let mut r1 = Vec::with_capacity(512);
     let mut r2 = Vec::with_capacity(512);
@@ -1204,7 +1205,7 @@ pub fn stage2_build_superreads(
         pe_forward,
         pe_reverse,
     } = corrected_bank;
-    let n_pairs = pe_forward.len().min(pe_reverse.len()) as usize;
+    let n_pairs = pe_forward.len().min(pe_reverse.len());
 
     // Never pre-allocate output PE arenas for 100% of n_pairs: grow from
     // actual batch outcomes.
@@ -1429,7 +1430,7 @@ pub fn stage2_build_superreads_to_sr_writer(
         pe_forward,
         pe_reverse,
     } = corrected_bank;
-    let n_pairs = pe_forward.len().min(pe_reverse.len()) as usize;
+    let n_pairs = pe_forward.len().min(pe_reverse.len());
 
     let mut stats = Stage2Stats {
         total_pe: n_pairs,

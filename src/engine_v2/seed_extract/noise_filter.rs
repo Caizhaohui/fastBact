@@ -1,5 +1,3 @@
-use super::*;
-
 // Immutable-count noise filter calibration (§2.3)
 // ---------------------------------------------------------------------------
 
@@ -22,8 +20,8 @@ fn five_bin_means(hist: &[u64; 4096]) -> (Vec<u128>, Vec<u128>) {
         let lo = c.saturating_sub(2).max(2);
         let hi = (c + 2).min(4094);
         let mut sum = 0u128;
-        for v in lo..=hi {
-            sum = sum.saturating_add(hist[v] as u128);
+        for &h in &hist[lo..=hi] {
+            sum = sum.saturating_add(h as u128);
         }
         d_sum[c] = sum;
         d_cnt[c] = (hi - lo + 1) as u128;
@@ -48,8 +46,8 @@ pub fn calibrate_noise_histogram(hist: &[u64; 4096]) -> NoiseCalibration {
 
     let mut c_mode = 0usize;
     let mut best_weight = 0u128;
-    for c in 3..=4094usize {
-        let weight = (hist[c] as u128).saturating_mul(c as u128);
+    for (c, &h) in hist.iter().enumerate().take(4095).skip(3) {
+        let weight = (h as u128).saturating_mul(c as u128);
         if weight > best_weight {
             best_weight = weight;
             c_mode = c;

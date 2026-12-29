@@ -443,12 +443,10 @@ impl TempSpillFile {
 
 fn buffered_write(file: &mut File, buf: &mut Vec<u8>, crc: &mut Crc, data: &[u8]) -> Result<()> {
     crc.update(data);
-    if buf.len() + data.len() > SPILL_BUFFER_BYTES {
-        if !buf.is_empty() {
-            file.write_all(buf)
-                .context("failed to flush spill output buffer")?;
-            buf.clear();
-        }
+    if buf.len() + data.len() > SPILL_BUFFER_BYTES && !buf.is_empty() {
+        file.write_all(buf)
+            .context("failed to flush spill output buffer")?;
+        buf.clear();
     }
     if data.len() >= SPILL_BUFFER_BYTES {
         file.write_all(data)
@@ -869,7 +867,7 @@ fn validate_file(file: &mut File) -> Result<SpillInfo> {
         .read_exact_into(&mut header_bytes)
         .context("failed to read spill header")?;
     ensure!(
-        &header_bytes[0..8] == &SPILL_MAGIC[..],
+        header_bytes[0..8] == SPILL_MAGIC[..],
         "invalid spill magic: expected {:?}, found {:?}",
         SPILL_MAGIC,
         &header_bytes[0..8]

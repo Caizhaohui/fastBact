@@ -73,7 +73,7 @@ pub fn pass1_query_window(seed_len: usize, mu_sigma: Option<(f64, f64)>) -> usiz
         Some((mu, sigma)) => crate::engine_v2::local_index::terminal_window_w(seed_len, mu, sigma),
         None => seed_len.min(crate::engine_v2::local_index::PRE_CALIBRATION_TERMINAL_WINDOW_BASES),
     };
-    w.min(500).max(1).min(seed_len)
+    w.clamp(1, 500).min(seed_len)
 }
 
 /// Scans canonical `(k=21, w=15)` minimizer occurrences with positions and

@@ -43,7 +43,6 @@ pub use path_extract::{
 // sibling submodules through `use super::*`.
 use bloom::*;
 use exact_table::*;
-use noise_filter::*;
 use path_extract::*;
 
 /// Maximum bases representable in a `PackedKey` (5 x 64 bits = 320 bits).
@@ -217,7 +216,7 @@ pub fn revcomp_key(key: &PackedKey, len_bases: usize) -> PackedKey {
     if total_bits == 0 {
         return PackedKey::zero();
     }
-    let nwords = (total_bits + 63) / 64;
+    let nwords = total_bits.div_ceil(64);
     let pad = nwords * 64 - total_bits;
     let mut shifted = key.masked_copy(len_bases);
     if pad > 0 {
@@ -254,7 +253,7 @@ pub struct WindowRoller {
 
 impl WindowRoller {
     pub fn new(len: usize) -> Self {
-        debug_assert!(len >= 1 && len <= PACKED_KEY_MAX_BASES);
+        debug_assert!((1..=PACKED_KEY_MAX_BASES).contains(&len));
         Self {
             len,
             m: 0,
@@ -691,6 +690,7 @@ fn stream_pair_key_batches_bloom(
 /// counted per key here instead of feeding a biased forward/reverse vote
 /// into the shard table, so [`build_exact_from_shards`] can settle them
 /// order-independently and RC-symmetrically inside the unified sorted merge.
+#[allow(clippy::too_many_arguments)]
 fn stream_pair_key_batches_exact(
     pe_file: &mut File,
     sr_file: &mut File,
@@ -859,7 +859,7 @@ pub fn extract_seeds_from_spills_with_median(
     };
     for &k in schedule.iter() {
         ensure!(
-            k >= 3 && k % 2 == 1 && k + 1 <= PACKED_KEY_MAX_BASES,
+            k >= 3 && k % 2 == 1 && k < PACKED_KEY_MAX_BASES,
             "invalid scheduled k={} (must be odd >=3 and k+1 <= {})",
             k,
             PACKED_KEY_MAX_BASES
@@ -1166,8 +1166,7 @@ mod t2_stage1_tests {
         }
         let err = table
             .increment(&distinct_key(200_000))
-            .err()
-            .expect("grow beyond the budget must fail");
+            .expect_err("grow beyond the budget must fail");
         let msg = format!("{err:#}");
         assert!(msg.contains("ResourceLimit"), "unexpected error: {msg}");
         assert_eq!(table.capacity(), 1024, "failed grow must not resize");
@@ -1629,8 +1628,7 @@ mod t2_stage1_tests {
         assert_eq!(tt2.len, 1740);
         let err = tt2
             .increment(&distinct_key(1740))
-            .err()
-            .expect("1741st key must be rejected at max_cap 2048");
+            .expect_err("1741st key must be rejected at max_cap 2048");
         let msg = format!("{err:#}");
         assert!(msg.contains("ResourceLimit"), "unexpected error: {msg}");
         assert_eq!(tt2.len, 1740, "rejected insert must not count");

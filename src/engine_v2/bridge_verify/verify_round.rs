@@ -116,6 +116,7 @@ struct VerifyCoreResult {
     lock4_rej: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_candidates_core(
     pool: &rayon::ThreadPool,
     seeds: &[SeedSeq],
@@ -289,6 +290,7 @@ pub struct VerifyBatchReport {
     pub max_index_build_keys: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_join_batch_impl(
     pool: &rayon::ThreadPool,
     seeds: &[SeedSeq],
@@ -334,14 +336,14 @@ fn verify_join_batch_impl(
     let mut batches: Vec<(usize, usize)> = Vec::new();
     let mut batch_start = 0usize;
     let mut batch_set: FxHashSet<u64> = FxHashSet::default();
-    for i in 0..candidates.len() {
-        let new_keys = per_candidate_keys[i].as_ref().map_or(0, |ks| ks.len());
+    for (i, keys_opt) in per_candidate_keys.iter().enumerate() {
+        let new_keys = keys_opt.as_ref().map_or(0, |ks| ks.len());
         if i > batch_start && batch_set.len().saturating_add(new_keys) > effective_limit {
             batches.push((batch_start, i));
             batch_start = i;
             batch_set.clear();
         }
-        if let Some(keys) = &per_candidate_keys[i] {
+        if let Some(keys) = keys_opt {
             for &key in keys {
                 batch_set.insert(key);
             }
@@ -364,8 +366,8 @@ fn verify_join_batch_impl(
     let max_index_build_keys_counter = AtomicUsize::new(0);
     for (start, end) in batches {
         let mut union_keys: Vec<u64> = Vec::new();
-        for idx in start..end {
-            if let Some(keys) = per_candidate_keys[idx].take() {
+        for slot in per_candidate_keys.iter_mut().take(end).skip(start) {
+            if let Some(keys) = slot.take() {
                 union_keys.extend(keys);
             }
         }
@@ -496,6 +498,7 @@ pub fn verify_join_batch(
 
 /// Same as [`verify_join_batch`] with an explicit per-batch unique union-key
 /// ceiling.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_join_batch_with_key_limit(
     pool: &rayon::ThreadPool,
     seeds: &[SeedSeq],
@@ -662,6 +665,7 @@ fn join_oriented_bridge(
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn commit_components(
     seeds: &[SeedSeq],
     selected: &[VerifiedJoin],
@@ -905,7 +909,7 @@ fn commit_components(
             let free_endpoint = opposite_end(next_endpoint);
             if incident
                 .get(&free_endpoint)
-                .map_or(false, |v| v.iter().any(|j| !used_joins.contains(j)))
+                .is_some_and(|v| v.iter().any(|j| !used_joins.contains(j)))
             {
                 current_seed_id = next_seed_id;
                 current_join_endpoint = free_endpoint;

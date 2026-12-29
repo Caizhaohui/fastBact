@@ -334,8 +334,7 @@ pub(super) fn surviving_transitions(graph: &LocalGraph, suffix: &Kmer9) -> ([(u8
     }
     let mut surviving: [(u8, u32); 4] = [(0, 0); 4];
     let mut ns = 0usize;
-    for i in 0..count {
-        let (base, sup) = supported[i];
+    for &(base, sup) in supported.iter().take(count) {
         if suppressed_by_relative_noise(sup, s_main) {
             continue;
         }

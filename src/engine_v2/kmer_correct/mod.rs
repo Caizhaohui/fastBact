@@ -39,7 +39,6 @@ mod prefilter;
 mod q_correct;
 
 pub use hist_calib::{estimate_solid_min_from_hist, ThresholdEstimate};
-pub(crate) use prefilter::KmerSlot;
 pub use prefilter::{CountingBloom, KmerTable};
 
 use prefilter::{for_each_kmer, for_each_kmer_q_aware};
@@ -294,7 +293,7 @@ fn run_stage1_legacy_pipeline(
     table.apply_solid_min(solid_min);
     let solid_kmers = table
         .iter_occupied()
-        .filter(|s| table.slot_is_solid(*s))
+        .filter(|s| table.slot_is_solid(s))
         .count();
 
     // ---------------- Pass 3: anchor-and-extend correction ----------------
@@ -530,7 +529,7 @@ fn run_stage1_q_aware_pipeline(
     table.set_dual_signal(true);
     let solid_kmers = table
         .iter_occupied()
-        .filter(|s| table.slot_is_solid(*s))
+        .filter(|s| table.slot_is_solid(s))
         .count();
     let dual_rejected_kmers = table.count_dual_rejected();
 

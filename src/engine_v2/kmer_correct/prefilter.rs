@@ -4,7 +4,7 @@ use super::*;
 ///
 /// Three deterministic distinct hash positions are incremented per observed
 /// k-mer.  A k-mer is admitted to Pass 2 only when all three counters are
-/// >= 2.  The default production allocation is exactly 1 GiB (4 counters per
+/// at least 2.  The default production allocation is exactly 1 GiB (4 counters per
 /// byte, `2^32` counters); `try_with_bytes` provides a small test constructor.
 pub struct CountingBloom {
     counters: Vec<u8>,

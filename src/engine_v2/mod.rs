@@ -58,7 +58,7 @@ fn read_proc_status_kib(field: &str) -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix(field) {
-            return rest.trim().split_whitespace().next()?.parse::<u64>().ok();
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
         }
     }
     None
@@ -112,7 +112,7 @@ pub fn lower_median_mate_len(bank: &ReadBank) -> usize {
             .or_insert(0) += 1;
     }
     let total = (n_pairs as u64) * 2;
-    let target_rank = (total + 1) / 2;
+    let target_rank = total.div_ceil(2);
     let mut cumulative = 0u64;
     for (len, count) in counts {
         cumulative = cumulative.saturating_add(count);
@@ -319,7 +319,7 @@ pub fn run(args: &Cli) -> Result<()> {
     // ---------------- Stage 2 Super-Read closure streamed to FBCBSR01 ----------------
     let mut sr_spill = TempSpillFile::create(&args.outdir)?;
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(args.threads.max(1).min(8))
+        .num_threads(args.threads.clamp(1, 8))
         .build()
         .context("failed to build dedicated skesa-v2 rayon ThreadPool")?;
     let mut sr_writer = SrSpillWriter::new(sr_spill.file_mut(), pair_count as u64, false)?;
@@ -460,6 +460,7 @@ pub fn run(args: &Cli) -> Result<()> {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_s2_tail(
     args: &Cli,
     pool: &rayon::ThreadPool,
@@ -492,8 +493,10 @@ fn run_s2_tail(
     log_s2_stage_rss("AfterPools", 0);
 
     // ---------------- Phase S2: three rounds + island reclamation ----------------
-    let mut s2_cfg = S2Config::default();
-    s2_cfg.s1_c1 = s1_c1;
+    let s2_cfg = S2Config {
+        s1_c1,
+        ..Default::default()
+    };
     let s2 = run_s2_rounds(pool, s2_seeds, &s2_islands, &pe_pool, &sr_pool, &s2_cfg)?;
     for round in &s2.rounds {
         let sc = &round.stop_counts;
@@ -636,7 +639,7 @@ fn run_resume_s1(args: &Cli, resume_dir: &Path) -> Result<()> {
     drop(outcome);
 
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(args.threads.max(1).min(8))
+        .num_threads(args.threads.clamp(1, 8))
         .build()
         .context("failed to build dedicated skesa-v2 rayon ThreadPool")?;
     run_s2_tail(

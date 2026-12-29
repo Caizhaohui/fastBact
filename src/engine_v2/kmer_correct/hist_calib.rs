@@ -57,8 +57,8 @@ pub fn estimate_solid_min_from_hist(hist: &[u64; HIST_BINS]) -> ThresholdEstimat
         let lo = c.saturating_sub(2).max(2);
         let hi = (c + 2).min(HIST_MAX - 1);
         let mut sum: u128 = 0;
-        for v in lo..=hi {
-            sum = sum.saturating_add(hist[v] as u128);
+        for &h in &hist[lo..=hi] {
+            sum = sum.saturating_add(h as u128);
         }
         d_sum[c] = sum;
         d_cnt[c] = (hi - lo + 1) as u128;
@@ -77,8 +77,8 @@ pub fn estimate_solid_min_from_hist(hist: &[u64; HIST_BINS]) -> ThresholdEstimat
     // Peak = lowest argmax(c * H[c]) over c = 3..=4094 (overflow ignored).
     let mut c_peak = 0usize;
     let mut best_weight: u128 = 0;
-    for c in 3..=HIST_MAX - 1 {
-        let weight = (hist[c] as u128).saturating_mul(c as u128);
+    for (c, &h) in hist.iter().enumerate().take(HIST_MAX).skip(3) {
+        let weight = (h as u128).saturating_mul(c as u128);
         if weight > best_weight {
             best_weight = weight;
             c_peak = c;

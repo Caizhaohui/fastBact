@@ -128,7 +128,7 @@ fn linear_admission(seq_len: usize, depth: &[u32], k: usize, c1: u32, min_len: u
     if seq_len < min_len || c1 == 0 || depth.len() != seq_len + 1 - k {
         return false;
     }
-    if depth.is_empty() || depth.iter().any(|&d| d == 0) {
+    if depth.is_empty() || depth.contains(&0) {
         return false;
     }
     let c1_128 = c1 as u128;
@@ -1419,7 +1419,7 @@ pub(super) fn process_k(
     cfg: &SeedExtractConfig,
 ) -> Result<PerKProcessed> {
     ensure!(
-        k >= 3 && k % 2 == 1 && k + 1 <= PACKED_KEY_MAX_BASES,
+        k >= 3 && k % 2 == 1 && k < PACKED_KEY_MAX_BASES,
         "invalid seed extraction k={} (must be odd >=3 and k+1 <= {})",
         k,
         PACKED_KEY_MAX_BASES
@@ -1563,11 +1563,11 @@ pub(super) fn process_k(
     // Dense vertex ids for entries with exact d(v) >= 2.
     let mut slot_to_vid: Vec<u32> = vec![u32::MAX; vtable.capacity()];
     let mut vid_slot: Vec<u32> = Vec::new();
-    for slot in 0..vtable.capacity() {
+    for (slot, slot_vid) in slot_to_vid.iter_mut().enumerate() {
         if vtable.count_at(slot) >= 2 {
             let vid = u32::try_from(vid_slot.len())
                 .context("ResourceLimit: high-k vertex count overflows u32")?;
-            slot_to_vid[slot] = vid;
+            *slot_vid = vid;
             vid_slot.push(slot as u32);
         }
     }
@@ -1604,7 +1604,7 @@ pub(super) fn process_k(
     }
 
     // Second pass: simultaneous immutable-count removal mask.
-    let bit_words = (ttable.capacity() + 63) / 64;
+    let bit_words = ttable.capacity().div_ceil(64);
     let mut removed: Vec<u64> = vec![0u64; bit_words];
     let mut consumed: Vec<u64> = vec![0u64; bit_words];
     let mut removed_abs = 0usize;
@@ -1988,7 +1988,7 @@ pub(super) fn process_k(
     let mut c1: Option<u32> = None;
     let mut calib_ok = false;
     if calib_vertices >= cfg.min_calib_vertices && total_weight > 0 {
-        let target = (total_weight + 1) / 2;
+        let target = total_weight.div_ceil(2);
         let mut cumulative = 0u128;
         let mut weighted_median = 0u32;
         for (&depth, &weight) in depth_weights.iter() {

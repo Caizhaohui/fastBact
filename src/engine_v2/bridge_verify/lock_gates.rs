@@ -37,7 +37,7 @@ fn exact_31_hash_map(seq: &[u8]) -> FxHashMap<u64, Vec<usize>> {
     map
 }
 
-fn maximal_exact_matches<'a>(
+fn maximal_exact_matches(
     j: &[u8],
     j_map: &FxHashMap<u64, Vec<usize>>,
     t: &[u8],
@@ -176,7 +176,7 @@ pub(super) fn canonical_31_key_at(seq: &[u8], start: usize, circular: bool) -> O
         return None;
     }
     let mut buf = [0u8; 31];
-    for i in 0..31 {
+    for (i, slot) in buf.iter_mut().enumerate() {
         let idx = if circular {
             (start + i) % len
         } else {
@@ -185,7 +185,7 @@ pub(super) fn canonical_31_key_at(seq: &[u8], start: usize, circular: bool) -> O
             }
             start + i
         };
-        buf[i] = seq[idx];
+        *slot = seq[idx];
     }
     let kmer = Kmer9::from_ascii(&buf, 31)?;
     let (canon, _) = kmer.canonicalize(31);
@@ -314,7 +314,7 @@ fn count_exact_physical_loci(seeds: &[SeedSeq], pattern: &[u8]) -> usize {
             for _ in 0..repeats {
                 text.extend_from_slice(&seed.seq);
             }
-            for pat in [&pattern[..], &rc[..]] {
+            for pat in [pattern, &rc[..]] {
                 if text.len() < pat.len() {
                     continue;
                 }
@@ -325,7 +325,7 @@ fn count_exact_physical_loci(seeds: &[SeedSeq], pattern: &[u8]) -> usize {
                 }
             }
         } else {
-            for pat in [&pattern[..], &rc[..]] {
+            for pat in [pattern, &rc[..]] {
                 if pat.len() > seed.seq.len() {
                     continue;
                 }
@@ -572,6 +572,7 @@ pub(super) fn max_record_len_in_pools(pe: &PackedPePool, sr: &PackedSuperReadPoo
     max_len
 }
 
+#[allow(clippy::too_many_arguments)]
 fn alignment_flank_has_two_unique_anchors(
     x_seq: &[u8],
     aligned_forward: &[u8],
@@ -904,6 +905,7 @@ pub fn lock4_discordance_veto(
 /// Collects the exact validation query key union (`x_keys`) and the full
 /// candidate validation key set (`all_keys`, including matched-seed support
 /// and flank keys) for an already-validated join geometry.
+#[allow(clippy::too_many_arguments)]
 fn collect_join_validation_keys(
     seeds: &[SeedSeq],
     x_seq: &[u8],
@@ -916,7 +918,7 @@ fn collect_join_validation_keys(
     max_record_len: usize,
 ) -> (Vec<u64>, Vec<u64>) {
     let x_len = x_seq.len();
-    let pad = max_record_len.min(4096).max(256);
+    let pad = max_record_len.clamp(256, 4096);
     let mut x_keys: Vec<u64> = Vec::new();
     collect_31_keys_around_x(
         x_seq,
@@ -1763,7 +1765,7 @@ pub(super) fn verify_join_with_index(
     if b_all == 0 || b_linked == 0 {
         return Ok(s.reject("BaselineZero"));
     }
-    if d_all.iter().any(|&v| v == 0) {
+    if d_all.contains(&0) {
         return Ok(s.reject("Lock4CoverageHole"));
     }
     for (jidx, &cnt) in junction_supports.iter().enumerate() {

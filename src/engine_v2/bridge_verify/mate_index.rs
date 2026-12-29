@@ -160,6 +160,7 @@ impl GlobalSeedAnchorIndex {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_placement_at(
     seq: &[u8],
     len: usize,
@@ -177,9 +178,8 @@ fn evaluate_placement_at(
     let mut subs = 0u32;
     let max_subs = (max_mismatch_pct as u64 * read_len as u64) / 100;
     let mut mismatch_offsets: Vec<usize> = Vec::new();
-    for i in 0..read_len {
+    for (i, &rb) in oriented.iter().enumerate() {
         let seq_i = if circular { (st + i) % len } else { st + i };
-        let rb = oriented[i];
         let sb = seq[seq_i];
         let mismatch = !is_acgt_ascii(rb) || !is_acgt_ascii(sb) || rb != sb;
         if mismatch {
@@ -397,16 +397,14 @@ impl<'a> PlacementEngine<'a> {
                                 let m = start_i.rem_euclid(len_i) as usize;
                                 starts_by_seed.entry(seed_idx).or_default().insert(m)
                             }
+                        } else if start_i < 0 {
+                            false
                         } else {
-                            if start_i < 0 {
-                                false
+                            let st = start_i as usize;
+                            if st + read_len <= seed.seq.len() {
+                                starts_by_seed.entry(seed_idx).or_default().insert(st)
                             } else {
-                                let st = start_i as usize;
-                                if st + read_len <= seed.seq.len() {
-                                    starts_by_seed.entry(seed_idx).or_default().insert(st)
-                                } else {
-                                    false
-                                }
+                                false
                             }
                         };
                         if inserted {
@@ -672,6 +670,7 @@ fn unique_anchor_positions_in_x_interval(
     positions
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rightmost_anchorable_boundary(
     x_seq: &[u8],
     interval_start: usize,
@@ -714,6 +713,7 @@ pub(super) fn rightmost_anchorable_boundary(
     best
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn leftmost_anchorable_boundary(
     x_seq: &[u8],
     interval_start: usize,

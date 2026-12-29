@@ -252,6 +252,7 @@ impl PackedBasesBuilder {
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
     fn finish(self) -> Result<(Vec<u8>, Vec<u64>, Option<Vec<u8>>)> {
         ensure!(
             self.records_pushed == self.record_count,
@@ -284,9 +285,9 @@ fn decode_record_into(
         out.reserve_exact(len);
     }
     out.resize(len, 0);
-    for pos in 0..len {
+    for (pos, slot) in out.iter_mut().enumerate() {
         let g = start + pos as u64;
-        out[pos] = match packed_base_global(bases, nmask, g) {
+        *slot = match packed_base_global(bases, nmask, g) {
             Some(code) => TWO_BIT_TO_ASCII[code as usize],
             None => b'N',
         };
@@ -343,7 +344,7 @@ fn is_masked_from(
         Some(mask) => {
             let mask_byte = (g >> 3) as usize;
             mask.get(mask_byte)
-                .map_or(true, |&b| ((b >> ((g & 7) as u32)) & 1) != 0)
+                .is_none_or(|&b| ((b >> ((g & 7) as u32)) & 1) != 0)
         }
         None => {
             let byte_idx = (g >> 2) as usize;
@@ -1200,6 +1201,7 @@ fn scan_packed_record_keys<F>(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn collect_record_matching_rows(
     mode: CsrScanMode,
     bases: &[u8],
@@ -1298,8 +1300,7 @@ fn build_csr_tables_with_wave_chunks(
     ensure_posting_ordinal_spaces(pe_pool, sr_pool)?;
     let query_keys = prepare_query_keys(query_keys_in)?;
     if query_keys.is_empty() {
-        let mut offsets = Vec::new();
-        offsets.push(0u32);
+        let offsets = vec![0u32];
         return Ok((Vec::new(), offsets, Vec::new()));
     }
     let query_count = query_keys.len();
@@ -2039,8 +2040,7 @@ pub struct MinimizerIndex {
 
 impl MinimizerIndex {
     pub fn empty() -> Self {
-        let mut offsets = Vec::new();
-        offsets.push(0u32);
+        let offsets = vec![0u32];
         Self {
             keys: Vec::new(),
             offsets,
@@ -2839,7 +2839,7 @@ impl SeedUniqIndex {
                         return;
                     }
                     let start = start_i as usize;
-                    if start.checked_add(read_len).map_or(true, |end| end > period) {
+                    if start.checked_add(read_len).is_none_or(|end| end > period) {
                         return;
                     }
                     start
@@ -2883,7 +2883,7 @@ impl SeedUniqIndex {
 }
 
 #[inline]
-fn find_seed_by_id<'a>(seeds: &'a [SeedSeq], seed_id: u32) -> Option<&'a SeedSeq> {
+fn find_seed_by_id(seeds: &[SeedSeq], seed_id: u32) -> Option<&SeedSeq> {
     if let Some(seed) = seeds.get(seed_id as usize) {
         if seed.id == seed_id {
             return Some(seed);
@@ -3123,8 +3123,7 @@ pub struct ValidationIndex {
 
 impl ValidationIndex {
     pub fn empty() -> Self {
-        let mut offsets = Vec::new();
-        offsets.push(0u32);
+        let offsets = vec![0u32];
         Self {
             keys: Vec::new(),
             offsets,

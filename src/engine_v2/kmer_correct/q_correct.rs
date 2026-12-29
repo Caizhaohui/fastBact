@@ -35,10 +35,10 @@ fn unique_valid_substitution(
             continue;
         }
         let mut ok = true;
-        for s in lo..=hi {
+        for (s, &kmer) in fwd_kmers.iter().enumerate().take(hi + 1).skip(lo) {
             let shift = 2 * (ENGINE_C_K - 1 - (p - s));
             let clear = !(3u64 << shift);
-            let x = (fwd_kmers[s] & clear) | ((cand as u64) << shift);
+            let x = (kmer & clear) | ((cand as u64) << shift);
             if !table.is_solid_kmer(x) {
                 ok = false;
                 break;

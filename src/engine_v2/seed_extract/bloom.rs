@@ -53,12 +53,10 @@ impl CountingBloom2Bit {
             .context("Bloom counter size overflow")?;
         let counters_pow2 = if wanted_counters.is_power_of_two() {
             wanted_counters
+        } else if wanted_counters == 0 {
+            1024
         } else {
-            if wanted_counters == 0 {
-                1024
-            } else {
-                1usize << (usize::BITS - 1 - wanted_counters.leading_zeros())
-            }
+            1usize << (usize::BITS - 1 - wanted_counters.leading_zeros())
         };
         let counter_count = counters_pow2.max(1024);
         let byte_len = counter_count / 4;
@@ -270,6 +268,7 @@ impl AtomicCountingBloom2Bit {
     /// Legacy admission predicate: all three addressed counters are >= 2
     /// (delegates to [`Self::passes_min`] with `min_count = 2`).
     #[inline]
+    #[cfg(test)]
     pub(super) fn passes(&self, key: &PackedKey, len_bases: usize, kind: u8) -> bool {
         self.passes_min(key, len_bases, kind, 2)
     }
