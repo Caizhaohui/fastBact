@@ -17,9 +17,9 @@ use crate::common::bitseq::{
     is_acgt_ascii, BitSeqArena, ReadBank, ASCII_TO_2BIT, TWO_BIT_TO_ASCII,
 };
 use crate::common::kmer::KmerInt;
-use crate::skesa_v2::kmer_correct::{KmerTable, ENGINE_C_K, G1_MAX_TRIM};
-use crate::skesa_v2::spill::SrSpillWriter;
-use crate::skesa_v2::vmhwm_mib;
+use crate::engine_v2::kmer_correct::{KmerTable, ENGINE_C_K, G1_MAX_TRIM};
+use crate::engine_v2::spill::SrSpillWriter;
+use crate::engine_v2::vmhwm_mib;
 use rayon::prelude::*;
 use tracing::info;
 
@@ -1395,7 +1395,7 @@ pub fn stage2_build_superreads(
     Ok((out_bank, stats))
 }
 
-/// Streaming Stage 2 entry point for `--engine skesa-v2`.
+/// Streaming Stage 2 entry point for `--engine v2`.
 ///
 /// Equivalent to `stage2_build_superreads` for insert calibration, G1-G5
 /// closure and 8,192-pair ordered batches, except that closed Super-Reads are
@@ -1540,7 +1540,7 @@ pub fn stage2_build_superreads_to_sr_writer(
         stats.vmhwm_mib,
     );
     info!(
-        "[SKESA_V2_STAGE2] total_pe={} closed_total={} closed_overlap={} closed_graph={} unclosed_total={} closed_rate={:.6} p25={} median={} p90={} max_len={} mu={:.1} sigma={:.1} read_len={} window=[{},{}] map_entries={} map_mib={:.2} vmhwm_mib={:.1} sr_spill=streamed",
+        "[FASTBACT_V2_STAGE2] total_pe={} closed_total={} closed_overlap={} closed_graph={} unclosed_total={} closed_rate={:.6} p25={} median={} p90={} max_len={} mu={:.1} sigma={:.1} read_len={} window=[{},{}] map_entries={} map_mib={:.2} vmhwm_mib={:.1} sr_spill=streamed",
         stats.total_pe,
         stats.closed_total,
         stats.closed_overlap,

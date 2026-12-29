@@ -28,7 +28,7 @@ impl From<CorrectionModeArg> for CorrectionMode {
 pub enum EngineArg {
     #[default]
     Default,
-    #[value(name = "skesa-v2")]
+    #[value(name = "v2", alias = "skesa-v2")]
     SkesaV2,
 }
 

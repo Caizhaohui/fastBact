@@ -1,4 +1,4 @@
-//! Clean-room `--engine skesa-v2` Phase S1 entry point.
+//! Clean-room `--engine v2` Phase S1 entry point.
 //!
 //! Isolated implementation root: this module tree has zero imports or calls
 //! into the prohibited legacy graph builder/simplifier/multik and resolver
@@ -30,23 +30,23 @@ pub mod super_read;
 
 use crate::cli::Cli;
 use crate::common::bitseq::ReadBank;
-use crate::ingest::trim_merge::ingest_reads_ext_with_seed_and_qual;
-use crate::skesa_v2::bridge_verify::{run_s2_rounds, S2Config};
-use crate::skesa_v2::finalize::finalize_and_write;
-use crate::skesa_v2::kmer_correct::{stage1_correct_with_qual, Stage1Config, Stage1Outcome};
-use crate::skesa_v2::local_index::{PackedPePool, PackedSuperReadPool, SeedSeq};
-use crate::skesa_v2::s1_checkpoint::{
+use crate::engine_v2::bridge_verify::{run_s2_rounds, S2Config};
+use crate::engine_v2::finalize::finalize_and_write;
+use crate::engine_v2::kmer_correct::{stage1_correct_with_qual, Stage1Config, Stage1Outcome};
+use crate::engine_v2::local_index::{PackedPePool, PackedSuperReadPool, SeedSeq};
+use crate::engine_v2::s1_checkpoint::{
     load_s1_checkpoint, save_s1_checkpoint, S1CheckpointManifest, S1_CHECKPOINT_VERSION,
 };
-use crate::skesa_v2::seed_extract::{
+use crate::engine_v2::seed_extract::{
     extract_seeds_from_spills_with_median, SeedExtractConfig, SeedExtractOutcome, SeedRecord,
 };
-use crate::skesa_v2::spill::{
+use crate::engine_v2::spill::{
     ensure_disk_backed_outdir, SpillTotals, SpillWriter, SrSpillWriter, TempSpillFile,
 };
-use crate::skesa_v2::super_read::{
+use crate::engine_v2::super_read::{
     stage2_build_superreads_to_sr_writer, Stage2Config, Stage2Stats,
 };
+use crate::ingest::trim_merge::ingest_reads_ext_with_seed_and_qual;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
@@ -87,7 +87,7 @@ pub fn vmrss_mib() -> f64 {
 /// Logs sub-stage peak (`VmHWM`) and instantaneous (`VmRSS`) residency in MiB.
 pub fn log_s2_stage_rss(stage: &str, round: usize) {
     info!(
-        "[SKESA_V2_S2_STAGE_RSS] stage={} round={} vmhwm_mib={:.1} vmrss_mib={:.1}",
+        "[FASTBACT_V2_S2_STAGE_RSS] stage={} round={} vmhwm_mib={:.1} vmrss_mib={:.1}",
         stage,
         round,
         vmhwm_mib(),
@@ -206,7 +206,7 @@ fn write_s1_outputs(
         )?;
     }
     info!(
-        "[SKESA_V2_S1_OUTPUT] outdir={:?} total_seeds={} linear_ge1k={} circles={} islands_500_999={}",
+        "[FASTBACT_V2_S1_OUTPUT] outdir={:?} total_seeds={} linear_ge1k={} circles={} islands_500_999={}",
         args.outdir,
         outcome.seeds.len(),
         linear_ge1k,
@@ -218,7 +218,7 @@ fn write_s1_outputs(
 
 /// Runs the complete Phase S1 clean-room V2 pipeline and writes S1 outputs.
 pub fn run(args: &Cli) -> Result<()> {
-    info!("[SKESA_V2] engine=skesa-v2 phase=S1 k_schedule=auto");
+    info!("[FASTBACT_V2] engine=v2 phase=S1 k_schedule=auto");
     ensure_disk_backed_outdir(&args.outdir)?;
     anyhow::ensure!(
         !(args.save_s1_spill.is_some() && args.resume_s1_spill.is_some()),
@@ -260,7 +260,7 @@ pub fn run(args: &Cli) -> Result<()> {
     );
     let median_mate_len = lower_median_mate_len(&bank);
     info!(
-        "[SKESA_V2_INGEST] input_pairs={} retained_pairs={} bases_before_trim={} bases_after_trim={} merged_pairs={} unmerged_pairs={} median_mate_len={}",
+        "[FASTBACT_V2_INGEST] input_pairs={} retained_pairs={} bases_before_trim={} bases_after_trim={} merged_pairs={} unmerged_pairs={} median_mate_len={}",
         ingest_stats.input_read_pairs,
         ingest_stats.retained_read_pairs,
         ingest_stats.bases_before_trim,
@@ -281,7 +281,7 @@ pub fn run(args: &Cli) -> Result<()> {
         &Stage1Config::default(),
     )?;
     info!(
-        "[SKESA_V2_S1_CORRECT] corrected_bases={} modified_reads={} solid_min={} solid_kmers={} bloom_occupancy={:.6} table_entries={} table_mib={:.2} q_aware={} hq_base_frac={:.4} lowq_corrected_bases={}",
+        "[FASTBACT_V2_S1_CORRECT] corrected_bases={} modified_reads={} solid_min={} solid_kmers={} bloom_occupancy={:.6} table_entries={} table_mib={:.2} q_aware={} hq_base_frac={:.4} lowq_corrected_bases={}",
         stage1_stats.corrected_bases,
         stage1_stats.modified_reads,
         stage1_stats.solid_min,
@@ -330,7 +330,7 @@ pub fn run(args: &Cli) -> Result<()> {
     let sr_info = sr_writer.finish()?;
     sr_spill.refresh_len()?;
     info!(
-        "[SKESA_V2_SPILL] pe_pairs={} pe_total_bases={} pe_payload_bytes={} pe_crc32={:#010x} sr_count={} sr_total_bases={} sr_payload_bytes={} sr_crc32={:#010x} anonymous_nlink0=true",
+        "[FASTBACT_V2_SPILL] pe_pairs={} pe_total_bases={} pe_payload_bytes={} pe_crc32={:#010x} sr_count={} sr_total_bases={} sr_payload_bytes={} sr_crc32={:#010x} anonymous_nlink0=true",
         pe_info.header.pair_count,
         pe_info.header.total_bases,
         pe_info.header.payload_bytes,
@@ -341,7 +341,7 @@ pub fn run(args: &Cli) -> Result<()> {
         sr_info.crc32
     );
     info!(
-        "[SKESA_V2_S1_CLOSURE] total_pe={} closed_total={} closed_rate={:.6} p25={} median={} p90={} max_len={} mu={:.1} sigma={:.1} map_mib={:.2}",
+        "[FASTBACT_V2_S1_CLOSURE] total_pe={} closed_total={} closed_rate={:.6} p25={} median={} p90={} max_len={} mu={:.1} sigma={:.1} map_mib={:.2}",
         stage2_stats.total_pe,
         stage2_stats.closed_total,
         stage2_stats.closed_rate,
@@ -371,7 +371,7 @@ pub fn run(args: &Cli) -> Result<()> {
     let circle_count = outcome.seeds.iter().filter(|s| s.is_circular).count();
     write_s1_outputs(args, &outcome, linear_ge1k, circle_count)?;
     info!(
-        "[SKESA_V2_S1_SUMMARY] schedule={:?} median_mate_len={} seeds={} linear_ge1k={} circles={} islands_500_999={} vmhwm_mib={:.1}",
+        "[FASTBACT_V2_S1_SUMMARY] schedule={:?} median_mate_len={} seeds={} linear_ge1k={} circles={} islands_500_999={} vmhwm_mib={:.1}",
         outcome.schedule,
         outcome.median_mate_len,
         outcome.seeds.len(),
@@ -439,7 +439,7 @@ pub fn run(args: &Cli) -> Result<()> {
             &s2_islands,
         )?;
         info!(
-            "[SKESA_V2_S1_SAVED] dir={:?} pe_pairs={} sr_count={} seeds={} islands={}",
+            "[FASTBACT_V2_S1_SAVED] dir={:?} pe_pairs={} sr_count={} seeds={} islands={}",
             save_dir,
             manifest.pe_pairs,
             manifest.sr_count,
@@ -480,7 +480,7 @@ fn run_s2_tail(
     let pe_pool = PackedPePool::from_spill_file(pe_spill.file_mut())?;
     let sr_pool = PackedSuperReadPool::from_spill_file(sr_spill.file_mut(), pe_pair_count)?;
     info!(
-        "[SKESA_V2_S2_POOLS] pe_pairs={} pe_mates={} pe_total_bases={} pe_bytes={} sr_count={} sr_total_bases={} sr_bytes={}",
+        "[FASTBACT_V2_S2_POOLS] pe_pairs={} pe_mates={} pe_total_bases={} pe_bytes={} sr_count={} sr_total_bases={} sr_bytes={}",
         pe_pool.pair_count(),
         pe_pool.mate_count(),
         pe_pool.total_bases(),
@@ -498,7 +498,7 @@ fn run_s2_tail(
     for round in &s2.rounds {
         let sc = &round.stop_counts;
         info!(
-            "[SKESA_V2_S2_ROUND] round={} endpoints={} recruited={} walks_ok={} max_k_loc={} stop_Docked={} stop_MissingSupport={} stop_AmbiguousBranch={} stop_NoFeasibleK={} stop_Cycle={} stop_AmbiguousDock={} stop_ExtensionLimit={} stop_RecruitmentLimit={} stop_GraphLimit={} stop_ScratchLimit={} stop_Undocked={} accepted_joins={} accepted_reciprocal={} accepted_onesided={} circles_closed={} calibratable={} mu={:.2} sigma={:.2} rho={:.6e} lock2_rej={} lock2_no_anchor={} lock2_moments={} lock2_raw_lt3={} lock2_ht_min={} lock2_med_mis={} lock3_rej={} lock4_rej={} lock4_dup_rej={} lock4_rep_exempt={} anchored_pairs_admitted={} repeat_tail_anchors_rejected={} anchor_resolved_branches={} tip_resolved_branches={} bubble_resolved_branches={} graph_cache_evictions={} vmhwm_mib={:.1}",
+            "[FASTBACT_V2_S2_ROUND] round={} endpoints={} recruited={} walks_ok={} max_k_loc={} stop_Docked={} stop_MissingSupport={} stop_AmbiguousBranch={} stop_NoFeasibleK={} stop_Cycle={} stop_AmbiguousDock={} stop_ExtensionLimit={} stop_RecruitmentLimit={} stop_GraphLimit={} stop_ScratchLimit={} stop_Undocked={} accepted_joins={} accepted_reciprocal={} accepted_onesided={} circles_closed={} calibratable={} mu={:.2} sigma={:.2} rho={:.6e} lock2_rej={} lock2_no_anchor={} lock2_moments={} lock2_raw_lt3={} lock2_ht_min={} lock2_med_mis={} lock3_rej={} lock4_rej={} lock4_dup_rej={} lock4_rep_exempt={} anchored_pairs_admitted={} repeat_tail_anchors_rejected={} anchor_resolved_branches={} tip_resolved_branches={} bubble_resolved_branches={} graph_cache_evictions={} vmhwm_mib={:.1}",
             round.round,
             round.endpoints,
             round.recruited_pairs,
@@ -563,7 +563,7 @@ fn run_s2_tail(
         &args.outdir,
     )?;
     info!(
-        "[SKESA_V2_S2_SUMMARY] final_seeds={} reclaimed_islands={} rounds={} total_walks_ok={} final_contigs={} final_bp={} vmhwm_mib={:.1}",
+        "[FASTBACT_V2_S2_SUMMARY] final_seeds={} reclaimed_islands={} rounds={} total_walks_ok={} final_contigs={} final_bp={} vmhwm_mib={:.1}",
         final_seed_count,
         reclaimed_islands,
         total_rounds,
@@ -581,7 +581,7 @@ fn run_resume_s1(args: &Cli, resume_dir: &Path) -> Result<()> {
     let s2_seeds = loaded.seeds;
     let s2_islands = loaded.islands;
     info!(
-        "[SKESA_V2_S1_RESUMED] dir={:?} pe_pairs={} sr_count={} seeds={} islands={} median_mate_len={} k_schedule={:?} c1={} mu={:.1} sigma={:.1}",
+        "[FASTBACT_V2_S1_RESUMED] dir={:?} pe_pairs={} sr_count={} seeds={} islands={} median_mate_len={} k_schedule={:?} c1={} mu={:.1} sigma={:.1}",
         resume_dir,
         manifest.pe_pairs,
         manifest.sr_count,
@@ -624,7 +624,7 @@ fn run_resume_s1(args: &Cli, resume_dir: &Path) -> Result<()> {
     let circle_count = outcome.seeds.iter().filter(|s| s.is_circular).count();
     write_s1_outputs(args, &outcome, linear_ge1k, circle_count)?;
     info!(
-        "[SKESA_V2_S1_SUMMARY] schedule={:?} median_mate_len={} seeds={} linear_ge1k={} circles={} islands_500_999={} vmhwm_mib={:.1}",
+        "[FASTBACT_V2_S1_SUMMARY] schedule={:?} median_mate_len={} seeds={} linear_ge1k={} circles={} islands_500_999={} vmhwm_mib={:.1}",
         outcome.schedule,
         outcome.median_mate_len,
         outcome.seeds.len(),

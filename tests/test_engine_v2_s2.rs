@@ -1,4 +1,4 @@
-//! Phase S2 adversarial acceptance tests (`SKESA_V2_SPEC_V1_1` §8 + V1.2
+//! Phase S2 adversarial acceptance tests (`FASTBACT_V2_SPEC_V1_1` §8 + V1.2
 //! `RT-S0-10`).
 //!
 //! Covers S-U2 (high-k local resolution, k275/276 `[u64; 9]`, MissingSupport
@@ -11,8 +11,7 @@
 
 use fastbact::common::bitseq::reverse_complement_ascii;
 use fastbact::common::sketch::splitmix64;
-use fastbact::polish::output::{curate_contigs, write_outputs};
-use fastbact::skesa_v2::bridge_verify::{
+use fastbact::engine_v2::bridge_verify::{
     calibrate_insert, check_reciprocal, competition_support_for_endpoint, crossing_moments,
     crossing_moments_empirical, crossing_moments_for_candidate, crossing_moments_for_z,
     effective_rho_local, lock4_discordance_veto, pair_lock1_proposals, promote_one_sided,
@@ -20,26 +19,27 @@ use fastbact::skesa_v2::bridge_verify::{
     InsertCalibration, JoinCandidate, JoinVerification, Lock2RejectReason,
     PersistentMinimizerCache, S2Config, VALIDATION_BATCH_MAX_UNION_KEYS,
 };
-use fastbact::skesa_v2::finalize::{build_final_graph, finalize_and_write, FinalContigSpec};
-use fastbact::skesa_v2::local_extend::{
+use fastbact::engine_v2::finalize::{build_final_graph, finalize_and_write, FinalContigSpec};
+use fastbact::engine_v2::local_extend::{
     mix64, run_local_extension_round, run_local_extension_round_with_cache,
     suppressed_by_relative_noise, DockProposal, Kmer9, LocalExtensionConfig, LocalExtensionOutcome,
     SeedEnd, StopReason, TerminusSide,
 };
-use fastbact::skesa_v2::local_index::{
+use fastbact::engine_v2::local_index::{
     extract_minimizer_keys_k21_w15, minimizer_index_bytes, tag_sr_ord,
     terminal_minimizer_keys_calibrated, terminal_minimizer_keys_uncalibrated, MinimizerIndex,
     PackedPePool, PackedSuperReadPool, SeedDockIndex, SeedSeq, SeedUniqIndex, ValidationIndex,
     CSR_FILL_WAVE_CHUNKS, MINIMIZER_INDEX_BUDGET_BYTES, MINIMIZER_MAX_FREQUENCY,
 };
-use fastbact::skesa_v2::spill::{SpillTotals, SpillWriter, TempSpillFile};
+use fastbact::engine_v2::spill::{SpillTotals, SpillWriter, TempSpillFile};
+use fastbact::polish::output::{curate_contigs, write_outputs};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn test_dir(name: &str) -> PathBuf {
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let dir = base.join(format!("skesa_v2_s2_{}_{}", name, std::process::id()));
+    let dir = base.join(format!("engine_v2_s2_{}_{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create test directory");
     dir
@@ -1006,7 +1006,7 @@ fn run_synthetic_s2_rounds_for_threads(threads: usize) -> (String, String) {
         .expect("thread pool");
     let mut cfg = S2Config::for_tests();
     cfg.num_rounds = 3;
-    let outcome = fastbact::skesa_v2::bridge_verify::run_s2_rounds(
+    let outcome = fastbact::engine_v2::bridge_verify::run_s2_rounds(
         &pool,
         seeds,
         &[],
@@ -1360,7 +1360,7 @@ fn local_ext_round(
     srs: &[(u32, Vec<u8>)],
     mu_sigma: Option<(f64, f64)>,
     cfg: &LocalExtensionConfig,
-) -> fastbact::skesa_v2::local_extend::LocalExtensionRoundResult {
+) -> fastbact::engine_v2::local_extend::LocalExtensionRoundResult {
     let pe = make_pool(pairs);
     let sr = make_sr_pool(srs);
     let uniq = SeedUniqIndex::build(seeds).expect("uniq");
@@ -1482,7 +1482,7 @@ fn ma2_round(
     unrelated: usize,
     unanchored_b_len: usize,
     unanchored_d_len: usize,
-) -> fastbact::skesa_v2::local_extend::LocalExtensionRoundResult {
+) -> fastbact::engine_v2::local_extend::LocalExtensionRoundResult {
     let tag = 0x8A20_0000u64;
     let au = random_dna(tag + 1, 1000);
     let r = random_dna(tag + 2, 200);
@@ -1779,7 +1779,7 @@ fn s_u8_rt_ma3_graph_cache_single_walk_determinism_and_4t_8t_sha256() {
             .expect("pool");
         let mut cfg = S2Config::for_tests();
         cfg.num_rounds = 3;
-        let outcome = fastbact::skesa_v2::bridge_verify::run_s2_rounds(
+        let outcome = fastbact::engine_v2::bridge_verify::run_s2_rounds(
             &pool,
             fx.seeds.clone(),
             &[],
@@ -1858,7 +1858,7 @@ fn s_u8_s2_round_early_stop_and_lock2_subreason_breakdown() {
         .expect("pool");
     let mut cfg = S2Config::for_tests();
     cfg.num_rounds = 3;
-    let outcome = fastbact::skesa_v2::bridge_verify::run_s2_rounds(
+    let outcome = fastbact::engine_v2::bridge_verify::run_s2_rounds(
         &pool,
         vec![seed(0, a.clone())],
         &islands,
@@ -1885,7 +1885,7 @@ fn s_u8_s2_round_early_stop_and_lock2_subreason_breakdown() {
     let a2 = random_dna(tag + 3, 1200);
     let pe2 = make_pool(&[(random_dna(tag + 4, 50), random_dna(tag + 5, 50))]);
     let island2 = random_dna(tag + 6, 700);
-    let outcome2 = fastbact::skesa_v2::bridge_verify::run_s2_rounds(
+    let outcome2 = fastbact::engine_v2::bridge_verify::run_s2_rounds(
         &pool,
         vec![seed(0, a2)],
         &[seed(1, island2.clone())],
@@ -1997,7 +1997,7 @@ fn s_u8_s2_round_early_stop_and_lock2_subreason_breakdown() {
         let cycle_pe = make_pool(&cycle_pairs);
         let cycle_sr = make_sr_pool(&[]);
         let cycle_island = random_dna(tag + 5, 800);
-        let outcome_cycle = fastbact::skesa_v2::bridge_verify::run_s2_rounds(
+        let outcome_cycle = fastbact::engine_v2::bridge_verify::run_s2_rounds(
             &pool,
             vec![seed(0, a.clone()), seed(1, b.clone())],
             &[seed(2, cycle_island.clone())],
@@ -2156,7 +2156,7 @@ fn s_u9_tip_and_micro_bubble_lookahead_and_repeat_guard() {
     cfg.k_schedule = vec![41];
     let run_round = |seeds: &[SeedSeq],
                      pairs: &[(Vec<u8>, Vec<u8>)]|
-     -> fastbact::skesa_v2::local_extend::LocalExtensionRoundResult {
+     -> fastbact::engine_v2::local_extend::LocalExtensionRoundResult {
         local_ext_round(4, seeds, pairs, &[], Some((520.0, 1.0)), &cfg)
     };
     let make_seeds = |tag: u64| -> (Vec<u8>, Vec<u8>, Vec<SeedSeq>) {
@@ -3200,7 +3200,7 @@ fn r1_s2_local_extend_1x_bubble_vs_2x_repeat_and_rt_tb2_a_winner_lt3() {
     let run = |seeds: &[SeedSeq], pairs: &[(Vec<u8>, Vec<u8>)]| {
         local_ext_round(4, seeds, pairs, &[], Some((520.0, 1.0)), &cfg)
     };
-    let find_a_right = |res: &fastbact::skesa_v2::local_extend::LocalExtensionRoundResult| {
+    let find_a_right = |res: &fastbact::engine_v2::local_extend::LocalExtensionRoundResult| {
         res.outcomes
             .iter()
             .find(|o| o.source_end == SeedEnd::new(0, TerminusSide::Right))
@@ -3578,7 +3578,7 @@ fn r1_s2_rt_tb1_persistent_cache_reset_shrink_budget_and_dedicated_pool() {
 
     // Structural guard: both persistent-cache ensure_keys and delta
     // build_for_seed_set calls are wrapped in pool.install closures.
-    let src = include_str!("../src/skesa_v2/local_extend.rs");
+    let src = include_str!("../src/engine_v2/local_extend/walk.rs");
     let lines: Vec<&str> = src.lines().collect();
     for needle in [
         "cache_ref.ensure_keys(",
@@ -3788,8 +3788,8 @@ fn assert_join_verification_bit_identical(a: &JoinVerification, b: &JoinVerifica
 }
 
 fn assert_batch_report_scientific_eq(
-    a: &fastbact::skesa_v2::bridge_verify::VerifyBatchReport,
-    b: &fastbact::skesa_v2::bridge_verify::VerifyBatchReport,
+    a: &fastbact::engine_v2::bridge_verify::VerifyBatchReport,
+    b: &fastbact::engine_v2::bridge_verify::VerifyBatchReport,
 ) {
     assert_eq!(a.verifications.len(), b.verifications.len());
     for (va, vb) in a.verifications.iter().zip(b.verifications.iter()) {
@@ -4460,7 +4460,7 @@ fn s2_unblock_rule_a_per_branch_dissent_and_dominance_145_guard() {
 }
 
 // ---------------------------------------------------------------------------
-// SKESA-v2-Lock24-Cert targeted certification tests (Step 1)
+// fastBact-v2-Lock24-Cert targeted certification tests (Step 1)
 // ---------------------------------------------------------------------------
 
 #[test]

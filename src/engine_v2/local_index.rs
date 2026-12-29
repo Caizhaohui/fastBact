@@ -1,4 +1,4 @@
-//! Phase S2 immutable packed evidence and local indexes (`SKESA_V2_SPEC_V1_1` §3).
+//! Phase S2 immutable packed evidence and local indexes (`FASTBACT_V2_SPEC_V1_1` §3).
 //!
 //! This module owns:
 //! - streaming exact-header-sized 2-bit packed `PackedPePool` and
@@ -16,7 +16,7 @@
 
 use crate::common::bitseq::{is_acgt_ascii, ASCII_TO_2BIT, TWO_BIT_TO_ASCII};
 use crate::common::sketch::splitmix64;
-use crate::skesa_v2::spill::{SpillReader, SrSpillReader, TempSpillFile};
+use crate::engine_v2::spill::{SpillReader, SrSpillReader, TempSpillFile};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};

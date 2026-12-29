@@ -1,4 +1,4 @@
-//! Phase S1 adversarial acceptance tests for the clean-room `skesa-v2` engine.
+//! Phase S1 adversarial acceptance tests for the clean-room fastBact v2 engine.
 //!
 //! Covers S-U1 (correction calibration/overflow/solid_min=25), S-U4 (Bloom,
 //! per-pair dedup, immutable-count noise filtering, branch-stop preservation,
@@ -10,24 +10,24 @@ use fastbact::cli::{Cli, EngineArg};
 use fastbact::common::bitseq::{reverse_complement_ascii, ReadBank};
 use fastbact::common::kmer::KmerInt;
 use fastbact::common::sketch::splitmix64;
-use fastbact::ingest::trim_merge::{
-    ingest_reads_ext_with_seed_and_qual, open_fastx, ReadBankLowQMask, MIN_HQ_BASE_FRAC,
-};
-use fastbact::skesa_v2::kmer_correct::{
+use fastbact::engine_v2::kmer_correct::{
     estimate_solid_min_from_hist, stage1_correct_with_qual, KmerTable, Stage1Config, Stage1Stats,
     ENGINE_C_K, HIST_BINS,
 };
-use fastbact::skesa_v2::seed_extract::{
+use fastbact::engine_v2::seed_extract::{
     calibrate_noise_histogram, extract_seeds_from_spills_with_median, is_subordinate_edge,
     minimal_rotation, packed_to_ascii, revcomp_key, CountingBloom2Bit, PackedKey,
     SeedExtractConfig, SeedExtractOutcome, WindowRoller, KEY_KIND_TRANSITION, KEY_KIND_VERTEX,
 };
-use fastbact::skesa_v2::spill::{
+use fastbact::engine_v2::spill::{
     ensure_disk_backed_from_mountinfo, SpillInfo, SpillReader, SpillTotals, SpillWriter,
     SrSpillInfo, SrSpillReader, SrSpillWriter, TempSpillFile, SPILL_HEADER_LEN,
 };
-use fastbact::skesa_v2::super_read::{
+use fastbact::engine_v2::super_read::{
     build_extend_map, close_superread_pair, g1_max_trim, CloseOutcome, UnclosedReason,
+};
+use fastbact::ingest::trim_merge::{
+    ingest_reads_ext_with_seed_and_qual, open_fastx, ReadBankLowQMask, MIN_HQ_BASE_FRAC,
 };
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 
 fn test_dir(name: &str) -> PathBuf {
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let dir = base.join(format!("skesa_v2_s1_{}_{}", name, std::process::id()));
+    let dir = base.join(format!("engine_v2_s1_{}_{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create test directory");
     dir
@@ -226,7 +226,7 @@ fn s_u4_counting_bloom_saturation_collision_and_false_positive_boundary() {
     assert!(bloom.counter_count() >= 1024);
 
     // Packed key with known value (all A = zero words, domain separated by kind).
-    let key = fastbact::skesa_v2::seed_extract::PackedKey::default();
+    let key = fastbact::engine_v2::seed_extract::PackedKey::default();
     assert!(!bloom.passes(&key, 51, KEY_KIND_VERTEX));
     assert!(bloom.increment(&key, 51, KEY_KIND_VERTEX));
     assert!(
@@ -252,7 +252,7 @@ fn s_u4_counting_bloom_saturation_collision_and_false_positive_boundary() {
     assert!(!bloom.passes(&key, 52, KEY_KIND_VERTEX));
     // Zero false negatives over many distinct keys incremented twice.
     for i in 0..200u64 {
-        let mut k = fastbact::skesa_v2::seed_extract::PackedKey::default();
+        let mut k = fastbact::engine_v2::seed_extract::PackedKey::default();
         k.w[0] = i.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         bloom.increment(&k, 51, KEY_KIND_VERTEX);
         bloom.increment(&k, 51, KEY_KIND_VERTEX);
@@ -948,18 +948,26 @@ fn s_u7_mountinfo_rejects_tmpfs_ramfs_and_unverifiable_storage() {
 }
 
 #[test]
-fn s_u7_cli_engine_skesa_v2_and_kmers_auto_contract() {
+fn s_u7_cli_engine_v2_and_kmers_auto_contract() {
     let required = ["fastBact", "-1", "r1.fq.gz", "-2", "r2.fq.gz"];
     let cli_default = Cli::try_parse_from(required).expect("default engine parses");
     assert_eq!(cli_default.engine, EngineArg::Default);
     let cli_v2 = Cli::try_parse_from(
         required
             .into_iter()
-            .chain(["--engine", "skesa-v2", "--kmers", "AUTO"]),
+            .chain(["--engine", "v2", "--kmers", "AUTO"]),
     )
-    .expect("skesa-v2 engine parses");
+    .expect("v2 engine parses");
     assert_eq!(cli_v2.engine, EngineArg::SkesaV2);
     assert_eq!(cli_v2.kmers, "AUTO");
+    let cli_v2_alias = Cli::try_parse_from(
+        required
+            .into_iter()
+            .chain(["--engine", "skesa-v2", "--kmers", "AUTO"]),
+    )
+    .expect("skesa-v2 alias parses");
+    assert_eq!(cli_v2_alias.engine, EngineArg::SkesaV2);
+    assert_eq!(cli_v2_alias.kmers, "AUTO");
 }
 
 #[test]
@@ -1010,7 +1018,7 @@ fn s_u7_s1_checkpoint_save_resume_identical_output_sha256() {
     let common = vec![
         "fastBact".to_string(),
         "--engine".to_string(),
-        "skesa-v2".to_string(),
+        "v2".to_string(),
         "-1".to_string(),
         r1_path.to_string_lossy().to_string(),
         "-2".to_string(),
@@ -1026,7 +1034,7 @@ fn s_u7_s1_checkpoint_save_resume_identical_output_sha256() {
         save_dir.to_string_lossy().to_string(),
     ]);
     let args_full = Cli::try_parse_from(args_full_argv).expect("parse full+save CLI");
-    fastbact::skesa_v2::run(&args_full).expect("full pipeline with --save-s1-spill");
+    fastbact::engine_v2::run(&args_full).expect("full pipeline with --save-s1-spill");
 
     for name in [
         "manifest.json",
@@ -1052,7 +1060,7 @@ fn s_u7_s1_checkpoint_save_resume_identical_output_sha256() {
         save_dir.to_string_lossy().to_string(),
     ]);
     let args_resume = Cli::try_parse_from(args_resume_argv).expect("parse resume CLI");
-    fastbact::skesa_v2::run(&args_resume).expect("resume pipeline with --resume-s1-spill");
+    fastbact::engine_v2::run(&args_resume).expect("resume pipeline with --resume-s1-spill");
 
     for fname in ["contigs.fa", "assembly_graph.gfa"] {
         let full_path = out_full.join(fname);
@@ -1079,8 +1087,8 @@ fn s_u7_s1_checkpoint_save_resume_identical_output_sha256() {
 
 #[test]
 fn s_u7_s1_checkpoint_v2_crc32_corruption_missing_and_v1_compat() {
-    use fastbact::skesa_v2::local_index::SeedSeq;
-    use fastbact::skesa_v2::s1_checkpoint::{
+    use fastbact::engine_v2::local_index::SeedSeq;
+    use fastbact::engine_v2::s1_checkpoint::{
         load_s1_checkpoint, save_s1_checkpoint, S1CheckpointManifest, S1_CHECKPOINT_VERSION,
     };
 
@@ -1208,7 +1216,7 @@ fn s_u7_s1_checkpoint_v2_crc32_corruption_missing_and_v1_compat() {
 // Breakthrough R1 S1 adversarial tests
 // ---------------------------------------------------------------------------
 
-fn build_test_extend_map(reference: &[u8]) -> fastbact::skesa_v2::super_read::CompactExtendMap {
+fn build_test_extend_map(reference: &[u8]) -> fastbact::engine_v2::super_read::CompactExtendMap {
     let mut table = KmerTable::with_slots(1usize << 16);
     table.apply_solid_min(1);
     let mask = (1u64 << (2 * ENGINE_C_K)) - 1;
@@ -1493,7 +1501,7 @@ fn force_snp_at(seq: &mut [u8], at: usize) {
 }
 
 fn assert_bubble_counters(
-    tel: &fastbact::skesa_v2::seed_extract::SeedKTelemetry,
+    tel: &fastbact::engine_v2::seed_extract::SeedKTelemetry,
     collapsed: usize,
     rej_depth: usize,
     rej_ratio: usize,

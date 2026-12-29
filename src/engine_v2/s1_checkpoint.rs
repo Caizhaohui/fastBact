@@ -8,8 +8,8 @@
 //! - `seeds.bin`: serialized `Vec<SeedSeq>` (all exact struct fields)
 //! - `islands.bin`: serialized isolated 500..=999 bp island `Vec<SeedSeq>`
 
-use crate::skesa_v2::local_index::SeedSeq;
-use crate::skesa_v2::spill::{SpillReader, SrSpillReader, TempSpillFile};
+use crate::engine_v2::local_index::SeedSeq;
+use crate::engine_v2::spill::{SpillReader, SrSpillReader, TempSpillFile};
 use anyhow::{bail, ensure, Context, Result};
 use flate2::Crc;
 use std::fs::File;
@@ -561,7 +561,7 @@ pub fn load_s1_checkpoint(dir: &Path, outdir: &Path) -> Result<LoadedS1Checkpoin
     let islands_path = dir.join("islands.bin");
     if manifest.version == S1_CHECKPOINT_VERSION_V1 {
         tracing::info!(
-            "[SKESA_V2_S1_CHECKPOINT] manifest_version=v1_compat dir={:?}",
+            "[FASTBACT_V2_S1_CHECKPOINT] manifest_version=v1_compat dir={:?}",
             dir
         );
     } else {

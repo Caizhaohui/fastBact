@@ -148,9 +148,9 @@ fn main() -> Result<()> {
     if args.engine == EngineArg::SkesaV2 {
         anyhow::ensure!(
             args.kmers.trim().eq_ignore_ascii_case("auto"),
-            "--engine skesa-v2 requires --kmers auto (explicit numeric k-mer schedules are rejected)"
+            "--engine v2 requires --kmers auto (explicit numeric k-mer schedules are rejected)"
         );
-        return fastbact::skesa_v2::run(&args);
+        return fastbact::engine_v2::run(&args);
     }
 
     // M1A-02 (FB-AUD-019.1): validate the -k/--kmers schedule strictly and

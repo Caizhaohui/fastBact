@@ -1,4 +1,4 @@
-//! Phase S2 finalization (`SKESA_V2_SPEC_V1_1` §6).
+//! Phase S2 finalization (`FASTBACT_V2_SPEC_V1_1` §6).
 //!
 //! Computes exact `u64`-summed mean `k=31` depth per final contig **before**
 //! releasing `PackedPePool`, explicitly drops it, builds the fresh `CdbgGraph`
@@ -7,12 +7,12 @@
 //! invokes the existing `curate_contigs` / `write_outputs` implementation.
 
 use crate::common::bitseq::reverse_complement_ascii;
+use crate::engine_v2::local_index::{PackedPePool, SeedSeq};
+use crate::engine_v2::seed_extract::minimal_rotation;
+use crate::engine_v2::spill::{SpillReader, TempSpillFile};
 use crate::graph::cdbg::{CdbgGraph, DirUnitigId, GraphEdge, UnitigNode};
 use crate::polish::consensus::{polish_contigs, PolishStats};
 use crate::polish::output::{curate_contigs, write_outputs, AssembledContig};
-use crate::skesa_v2::local_index::{PackedPePool, SeedSeq};
-use crate::skesa_v2::seed_extract::minimal_rotation;
-use crate::skesa_v2::spill::{SpillReader, TempSpillFile};
 use anyhow::{bail, Context, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
@@ -419,7 +419,7 @@ pub fn finalize_and_write(
         circular_contigs,
     };
     info!(
-        "[SKESA_V2_FINALIZE] final_contigs={} final_bp={} circular={} mean_cov={:.3} polished={}",
+        "[FASTBACT_V2_FINALIZE] final_contigs={} final_bp={} circular={} mean_cov={:.3} polished={}",
         outcome.contigs,
         outcome.contigs_bp,
         outcome.circular_contigs,
