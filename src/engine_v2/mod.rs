@@ -321,7 +321,7 @@ pub fn run(args: &Cli) -> Result<()> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(args.threads.clamp(1, 8))
         .build()
-        .context("failed to build dedicated skesa-v2 rayon ThreadPool")?;
+        .context("failed to build dedicated engine_v2 rayon ThreadPool")?;
     let mut sr_writer = SrSpillWriter::new(sr_spill.file_mut(), pair_count as u64, false)?;
     let stage2_cfg = Stage2Config::default();
     let stage2_stats: Stage2Stats = pool.install(|| {
@@ -641,7 +641,7 @@ fn run_resume_s1(args: &Cli, resume_dir: &Path) -> Result<()> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(args.threads.clamp(1, 8))
         .build()
-        .context("failed to build dedicated skesa-v2 rayon ThreadPool")?;
+        .context("failed to build dedicated engine_v2 rayon ThreadPool")?;
     run_s2_tail(
         args,
         &pool,

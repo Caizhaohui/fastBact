@@ -78,7 +78,7 @@ impl fmt::Display for KmerCorrectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             KmerCorrectError::AllocationFailed(msg) => {
-                write!(f, "skesa_v2 allocation failed: {msg}")
+                write!(f, "engine_v2 allocation failed: {msg}")
             }
             KmerCorrectError::TableCapacityExhausted {
                 capacity,
