@@ -446,6 +446,240 @@ pub struct IngestStats {
     pub unmerged_pairs_count: usize,
 }
 
+// ---------------------------------------------------------------------------
+// Q-aware companion channel (SKESA-v2 Stage 1 low-Q mask)
+// ---------------------------------------------------------------------------
+
+/// Phred threshold below which a base carries the `low_q` bit (`Q < 20`).
+pub const LOW_Q_PHRED_THRESHOLD: u8 = 20;
+/// Minimum fraction of high-quality (`Q >= 20`) retained bases required to
+/// activate the Q-aware correction channel.
+pub const MIN_HQ_BASE_FRAC: f64 = 0.50;
+
+/// Compact 1-bit-per-base low-quality channel mirroring one `BitSeqArena`.
+///
+/// Bit index `i` corresponds to base `i` of the mirrored arena in packing
+/// order (`arena.offsets[read_id] + pos`). Bit `1` iff
+/// `q.saturating_sub(33) < LOW_Q_PHRED_THRESHOLD`. RAM footprint is
+/// `ceil(total_bases / 64) * 8` bytes (~74 MB for 593 Mb).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArenaLowQBits {
+    words: Vec<u64>,
+    num_bits: usize,
+}
+
+impl ArenaLowQBits {
+    /// Creates an empty bit channel.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of bits (== mirrored bases) pushed so far.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.num_bits
+    }
+
+    /// Returns true when no bits have been pushed.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.num_bits == 0
+    }
+
+    /// Appends the low-Q bits for one retained read's quality scores.
+    ///
+    /// The caller must push quality slices for retained reads in exactly the
+    /// same order the sequences were packed into the mirrored `BitSeqArena`.
+    pub fn push_qual_slice(&mut self, qual: &[u8]) {
+        for &q in qual {
+            let word = self.num_bits / 64;
+            if word >= self.words.len() {
+                self.words.push(0);
+            }
+            if q.saturating_sub(33) < LOW_Q_PHRED_THRESHOLD {
+                self.words[word] |= 1u64 << (self.num_bits % 64);
+            }
+            self.num_bits += 1;
+        }
+    }
+
+    /// Returns true when base `idx` carries the `low_q` bit.
+    ///
+    /// Out-of-range indices report `false` (never low quality).
+    #[inline]
+    pub fn is_low_q(&self, idx: usize) -> bool {
+        self.words
+            .get(idx / 64)
+            .map_or(false, |w| (w >> (idx % 64)) & 1 == 1)
+    }
+
+    /// Clears all bits (used by the immediate-invalidate rule when any
+    /// retained read lacks a length-aligned quality track).
+    pub fn clear(&mut self) {
+        self.words.clear();
+        self.num_bits = 0;
+    }
+}
+
+/// Low-quality bit channels mirroring `ReadBank`'s three `BitSeqArena`s 1:1.
+///
+/// `merged_reads` / `pe_forward` / `pe_reverse` map base `pos` of read `id` to
+/// bit index `offsets[id] + pos` of the same-named channel.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadBankLowQMask {
+    pub merged_reads: ArenaLowQBits,
+    pub pe_forward: ArenaLowQBits,
+    pub pe_reverse: ArenaLowQBits,
+}
+
+/// Counts high-quality (`Q >= LOW_Q_PHRED_THRESHOLD`) bases in a quality slice.
+#[inline]
+fn count_hq_bases(qual: &[u8]) -> usize {
+    qual.iter()
+        .filter(|&&q| q.saturating_sub(33) >= LOW_Q_PHRED_THRESHOLD)
+        .count()
+}
+
+/// Byte range of the longest contiguous ACGT-only subslice of `seq`.
+///
+/// Tie-breaking uses `>=` (last maximal run wins), matching the
+/// `Iterator::max_by_key` last-max semantics of [`longest_clean_acgt_segment`],
+/// so slicing `seq` with the returned range yields exactly the same bytes that
+/// the legacy segment helper selects. Slicing the read's quality track with the
+/// same range keeps seq/qual base-for-base aligned with zero off-by-one.
+fn longest_clean_acgt_range(seq: &[u8]) -> std::ops::Range<usize> {
+    if seq.iter().all(|&b| is_acgt_ascii(b)) {
+        return 0..seq.len();
+    }
+    let mut best = 0..0usize;
+    let mut start: Option<usize> = None;
+    for (i, &b) in seq.iter().enumerate() {
+        if is_acgt_ascii(b) {
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if let Some(s) = start.take() {
+            if i - s >= best.end - best.start {
+                best = s..i;
+            }
+        }
+    }
+    if let Some(s) = start {
+        if seq.len() - s >= best.end - best.start {
+            best = s..seq.len();
+        }
+    }
+    best
+}
+
+/// Byte ranges of all maximal contiguous ACGT-only runs of `seq`, in order.
+///
+/// Equivalent to the non-empty segments produced by
+/// `seq.split(|&b| !is_acgt_ascii(b))`, expressed as `(start..end)` ranges so
+/// the aligned quality slice can be cut with the identical bounds.
+fn acgt_run_ranges(seq: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, &b) in seq.iter().enumerate() {
+        if is_acgt_ascii(b) {
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if let Some(s) = start.take() {
+            ranges.push(s..i);
+        }
+    }
+    if let Some(s) = start {
+        ranges.push(s..seq.len());
+    }
+    ranges
+}
+
+/// FLASH-style paired-end overlap merge that also emits the quality track
+/// aligned base-for-base with the merged consensus sequence.
+///
+/// The overlap selection and merged sequence are produced by the legacy
+/// [`merge_read_pair`] (guaranteeing byte-identical consensus), and the merged
+/// quality is derived position-by-position with the same consensus decision
+/// inputs:
+/// - ACGT match (case-insensitive equal bases): `max(q1, q2)`;
+/// - ACGT mismatch with unequal qualities: the winning base's quality;
+/// - ACGT mismatch with an equal-quality tie: the consensus keeps R1's base at
+///   Phred 0 (`33`) because the conflict is unresolved;
+/// - exactly one side ACGT: the non-ambiguous side's quality;
+/// - both sides ambiguous: `max(q1, q2)` (the base is split out later anyway).
+///
+/// Returns `None` when [`merge_read_pair`] reports [`MergeResult::Unmerged`].
+fn merge_read_pair_with_qual(
+    r1: &[u8],
+    q1: &[u8],
+    r2: &[u8],
+    q2: &[u8],
+    min_overlap: usize,
+    max_mismatch_ratio: f64,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let l1 = r1.len();
+    let l2 = r2.len();
+    match merge_read_pair(r1, q1, r2, q2, min_overlap, max_mismatch_ratio) {
+        MergeResult::Unmerged => None,
+        MergeResult::Merged {
+            seq,
+            overlap_len: best_d,
+            ..
+        } => {
+            // Same RC construction as `merge_read_pair` so the overlap quality
+            // indices map 1:1 onto the consensus bases.
+            let rc2 = reverse_complement_ascii(r2);
+            let mut merged_qual = Vec::with_capacity(seq.len());
+
+            // 1. Prefix from R1 (before overlap)
+            for i in 0..(l1 - best_d) {
+                merged_qual.push(q1.get(i).copied().unwrap_or(b'I'));
+            }
+
+            // 2. Overlap region: quality follows the legacy consensus decision.
+            for i in 0..best_d {
+                let b1 = r1[l1 - best_d + i];
+                let b2 = rc2[i];
+                let qual1 = q1.get(l1 - best_d + i).copied().unwrap_or(b'I');
+                let qual2 = if i < l2 {
+                    q2.get(l2 - 1 - i).copied().unwrap_or(b'I')
+                } else {
+                    b'I'
+                };
+                let q_out = match (is_acgt_ascii(b1), is_acgt_ascii(b2)) {
+                    (true, true) => {
+                        if b1.eq_ignore_ascii_case(&b2) {
+                            qual1.max(qual2)
+                        } else if qual1 > qual2 {
+                            qual1
+                        } else if qual2 > qual1 {
+                            qual2
+                        } else {
+                            // Equal-Q mismatch tie: consensus keeps R1's base,
+                            // quality is Phred 0 (unresolved conflict).
+                            33
+                        }
+                    }
+                    (true, false) => qual1,
+                    (false, true) => qual2,
+                    (false, false) => qual1.max(qual2),
+                };
+                merged_qual.push(q_out);
+            }
+
+            // 3. Suffix from RC(R2) (after overlap); position i of the merged
+            //    suffix corresponds to R2 index `l2 - 1 - i`.
+            for i in best_d..l2 {
+                merged_qual.push(q2.get(l2 - 1 - i).copied().unwrap_or(b'I'));
+            }
+
+            debug_assert_eq!(merged_qual.len(), seq.len());
+            Some((seq, merged_qual))
+        }
+    }
+}
+
 /// Streams paired-end FASTQ files, applies adapter & quality trimming,
 /// subsampling, and overlap merging, storing all retained reads directly in `ReadBank`.
 pub fn ingest_reads<P: AsRef<Path>>(
@@ -515,11 +749,74 @@ pub fn ingest_reads_ext_with_seed<P: AsRef<Path>>(
     enable_merge: bool,
     seed: u64,
 ) -> Result<(ReadBank, IngestStats)> {
-    // M9C-02 Layer 1: reject the same physical file passed as both -1 and -2.
-    ensure_distinct_mate_files(&r1_path, &r2_path)?;
+    ingest_reads_core(
+        &r1_path,
+        &r2_path,
+        subsample_factor,
+        min_len,
+        min_qual,
+        enable_trim,
+        enable_merge,
+        seed,
+        false,
+    )
+    .map(|(bank, stats, _, _)| (bank, stats))
+}
 
-    let mut r1_reader = open_fastx(&r1_path)?;
-    let mut r2_reader = open_fastx(&r2_path)?;
+/// Configurable read ingest that additionally collects the 1-bit low-quality
+/// companion channel aligned with the packed `ReadBank` arenas.
+///
+/// Same parameters and trimming/merging behavior as
+/// [`ingest_reads_ext_with_seed`]. Returns `(bank, stats, low_q_mask,
+/// hq_base_frac)` where `low_q_mask` is `None` when any retained read has a
+/// quality track not aligned with its sequence (e.g. FASTA input with
+/// `enable_trim = false`) or when the global high-quality base fraction
+/// (`Q >= LOW_Q_PHRED_THRESHOLD`) is below [`MIN_HQ_BASE_FRAC`]; `hq_base_frac`
+/// is `0.0` in the former case and the measured fraction in the latter.
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_reads_ext_with_seed_and_qual<P: AsRef<Path>>(
+    r1_path: P,
+    r2_path: P,
+    subsample_factor: f64,
+    min_len: usize,
+    min_qual: u8,
+    enable_trim: bool,
+    enable_merge: bool,
+    seed: u64,
+) -> Result<(ReadBank, IngestStats, Option<ReadBankLowQMask>, f64)> {
+    ingest_reads_core(
+        &r1_path,
+        &r2_path,
+        subsample_factor,
+        min_len,
+        min_qual,
+        enable_trim,
+        enable_merge,
+        seed,
+        true,
+    )
+}
+
+/// Shared ingest core: `collect_qual == false` reproduces the legacy
+/// `v0.2.3` behavior byte-for-byte; `collect_qual == true` additionally
+/// packs the 1-bit low-Q mask aligned with every base pushed into `ReadBank`.
+#[allow(clippy::too_many_arguments)]
+fn ingest_reads_core<P: AsRef<Path>>(
+    r1_path: &P,
+    r2_path: &P,
+    subsample_factor: f64,
+    min_len: usize,
+    min_qual: u8,
+    enable_trim: bool,
+    enable_merge: bool,
+    seed: u64,
+    collect_qual: bool,
+) -> Result<(ReadBank, IngestStats, Option<ReadBankLowQMask>, f64)> {
+    // M9C-02 Layer 1: reject the same physical file passed as both -1 and -2.
+    ensure_distinct_mate_files(r1_path, r2_path)?;
+
+    let mut r1_reader = open_fastx(r1_path)?;
+    let mut r2_reader = open_fastx(r2_path)?;
 
     let mut bank = ReadBank::with_capacity(500_000, 150);
     let mut pair_idx: u64 = 0;
@@ -527,6 +824,11 @@ pub fn ingest_reads_ext_with_seed<P: AsRef<Path>>(
 
     let should_subsample = subsample_factor < 0.999;
     let keep_threshold = (subsample_factor * (u64::MAX as f64)) as u64;
+
+    let mut low_q_mask = ReadBankLowQMask::default();
+    let mut has_qual = collect_qual;
+    let mut total_retained_bases = 0usize;
+    let mut hq_retained_bases = 0usize;
 
     loop {
         let rec1_opt = r1_reader.next();
@@ -597,10 +899,76 @@ pub fn ingest_reads_ext_with_seed<P: AsRef<Path>>(
                 if let (Some(t1_s), Some(t1_q_val), Some(t2_s), Some(t2_q_val)) =
                     (t1_seq, t1_q, t2_seq, t2_q)
                 {
+                    // Immediate-invalidate rule: a retained read without a
+                    // length-aligned quality track (e.g. FASTA with
+                    // `enable_trim = false`) disables the whole mask channel.
+                    if has_qual
+                        && (t1_q_val.len() != t1_s.len() || t2_q_val.len() != t2_s.len())
+                    {
+                        has_qual = false;
+                        low_q_mask.merged_reads.clear();
+                        low_q_mask.pe_forward.clear();
+                        low_q_mask.pe_reverse.clear();
+                        total_retained_bases = 0;
+                        hq_retained_bases = 0;
+                    }
+
                     let mut merged_handled = false;
                     if enable_merge {
-                        // 3. FLASH overlap merge attempt
-                        if let MergeResult::Merged { seq, .. } =
+                        if collect_qual {
+                            // Q-aware path: legacy-identical merged consensus
+                            // plus a base-for-base aligned quality track.
+                            if let Some((seq, merged_qual)) = merge_read_pair_with_qual(
+                                t1_s, t1_q_val, t2_s, t2_q_val, 15, 0.10,
+                            ) {
+                                merged_handled = true;
+                                if seq.iter().all(|&b| is_acgt_ascii(b)) {
+                                    if seq.len() >= min_len {
+                                        stats.retained_read_pairs += 1;
+                                        stats.bases_after_trim += t1_s.len() + t2_s.len();
+                                        stats.merged_pairs_count += 1;
+                                        stats.merged_bases += seq.len();
+                                        bank.merged_reads
+                                            .push_seq_checked(&seq)
+                                            .expect("validated ACGT merged read");
+                                        if has_qual {
+                                            low_q_mask
+                                                .merged_reads
+                                                .push_qual_slice(&merged_qual);
+                                            total_retained_bases += merged_qual.len();
+                                            hq_retained_bases +=
+                                                count_hq_bases(&merged_qual);
+                                        }
+                                    }
+                                } else {
+                                    // M1B-01: split on ambiguous bases before 2-bit packing
+                                    let mut pushed_bases = 0usize;
+                                    for range in acgt_run_ranges(&seq) {
+                                        let (s, e) = (range.start, range.end);
+                                        if e - s >= min_len {
+                                            bank.merged_reads
+                                                .push_seq_checked(&seq[s..e])
+                                                .expect("validated ACGT merged segment");
+                                            pushed_bases += e - s;
+                                            if has_qual {
+                                                low_q_mask
+                                                    .merged_reads
+                                                    .push_qual_slice(&merged_qual[s..e]);
+                                                total_retained_bases += e - s;
+                                                hq_retained_bases +=
+                                                    count_hq_bases(&merged_qual[s..e]);
+                                            }
+                                        }
+                                    }
+                                    if pushed_bases > 0 {
+                                        stats.retained_read_pairs += 1;
+                                        stats.bases_after_trim += pushed_bases;
+                                        stats.merged_pairs_count += 1;
+                                        stats.merged_bases += pushed_bases;
+                                    }
+                                }
+                            }
+                        } else if let MergeResult::Merged { seq, .. } =
                             merge_read_pair(t1_s, t1_q_val, t2_s, t2_q_val, 15, 0.10)
                         {
                             merged_handled = true;
@@ -639,18 +1007,48 @@ pub fn ingest_reads_ext_with_seed<P: AsRef<Path>>(
                         // M1B-01: strip/split ambiguous bases before 2-bit packing while
                         // preserving strict 1:1 PE mate lockstep (`pe_forward.len() == pe_reverse.len()`).
                         // If either mate has no clean ACGT segment >= `min_len`, drop the pair together.
-                        let c1 = longest_clean_acgt_segment(t1_s);
-                        let c2 = longest_clean_acgt_segment(t2_s);
-                        if c1.len() >= min_len && c2.len() >= min_len {
-                            stats.retained_read_pairs += 1;
-                            stats.bases_after_trim += c1.len() + c2.len();
-                            stats.unmerged_pairs_count += 1;
-                            bank.pe_forward
-                                .push_seq_checked(c1)
-                                .expect("validated ACGT R1 segment");
-                            bank.pe_reverse
-                                .push_seq_checked(c2)
-                                .expect("validated ACGT R2 segment");
+                        if collect_qual {
+                            // Q-aware path: cut seq and qual with the identical
+                            // longest-clean range (last-max tie-break matches
+                            // `longest_clean_acgt_segment` exactly).
+                            let r1_range = longest_clean_acgt_range(t1_s);
+                            let r2_range = longest_clean_acgt_range(t2_s);
+                            let c1 = &t1_s[r1_range.clone()];
+                            let c2 = &t2_s[r2_range.clone()];
+                            if c1.len() >= min_len && c2.len() >= min_len {
+                                stats.retained_read_pairs += 1;
+                                stats.bases_after_trim += c1.len() + c2.len();
+                                stats.unmerged_pairs_count += 1;
+                                bank.pe_forward
+                                    .push_seq_checked(c1)
+                                    .expect("validated ACGT R1 segment");
+                                bank.pe_reverse
+                                    .push_seq_checked(c2)
+                                    .expect("validated ACGT R2 segment");
+                                if has_qual {
+                                    let q1_seg = &t1_q_val[r1_range];
+                                    let q2_seg = &t2_q_val[r2_range];
+                                    low_q_mask.pe_forward.push_qual_slice(q1_seg);
+                                    low_q_mask.pe_reverse.push_qual_slice(q2_seg);
+                                    total_retained_bases += q1_seg.len() + q2_seg.len();
+                                    hq_retained_bases +=
+                                        count_hq_bases(q1_seg) + count_hq_bases(q2_seg);
+                                }
+                            }
+                        } else {
+                            let c1 = longest_clean_acgt_segment(t1_s);
+                            let c2 = longest_clean_acgt_segment(t2_s);
+                            if c1.len() >= min_len && c2.len() >= min_len {
+                                stats.retained_read_pairs += 1;
+                                stats.bases_after_trim += c1.len() + c2.len();
+                                stats.unmerged_pairs_count += 1;
+                                bank.pe_forward
+                                    .push_seq_checked(c1)
+                                    .expect("validated ACGT R1 segment");
+                                bank.pe_reverse
+                                    .push_seq_checked(c2)
+                                    .expect("validated ACGT R2 segment");
+                            }
                         }
                     }
                 }
@@ -701,7 +1099,18 @@ pub fn ingest_reads_ext_with_seed<P: AsRef<Path>>(
         );
     }
 
-    Ok((bank, stats))
+    let hq_base_frac = if has_qual && total_retained_bases > 0 {
+        hq_retained_bases as f64 / total_retained_bases as f64
+    } else {
+        0.0
+    };
+    let low_q_mask_out = if has_qual && hq_base_frac >= MIN_HQ_BASE_FRAC {
+        Some(low_q_mask)
+    } else {
+        None
+    };
+
+    Ok((bank, stats, low_q_mask_out, hq_base_frac))
 }
 
 #[cfg(test)]

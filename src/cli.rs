@@ -23,6 +23,15 @@ impl From<CorrectionModeArg> for CorrectionMode {
     }
 }
 
+/// Engine selection for the CLI (additive; default engine remains legacy).
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EngineArg {
+    #[default]
+    Default,
+    #[value(name = "v2", alias = "skesa-v2")]
+    SkesaV2,
+}
+
 /// Widest k-mer size supported by any `KmerInt` implementation
 /// (`[u64; 4]::MAX_K`). Enforced at runtime (M1A-02, FB-AUD-019.1);
 /// `debug_assert!`-only checks in `kmer.rs` are not sufficient because
@@ -204,6 +213,18 @@ pub struct Cli {
     /// Lightweight pre-assembly read error correction mode (off, auto, on)
     #[arg(long = "read-correction", value_enum, default_value_t = CorrectionModeArg::Off)]
     pub read_correction: CorrectionModeArg,
+
+    /// Assembly engine selection (default preserves the v0.2.3 frozen path)
+    #[arg(long = "engine", value_enum, default_value_t = EngineArg::Default)]
+    pub engine: EngineArg,
+
+    /// Save a versioned S1 checkpoint (spills + seeds + islands) into DIR
+    #[arg(long = "save-s1-spill", value_name = "DIR")]
+    pub save_s1_spill: Option<PathBuf>,
+
+    /// Resume S1 from a previously saved checkpoint in DIR and jump to S2
+    #[arg(long = "resume-s1-spill", value_name = "DIR")]
+    pub resume_s1_spill: Option<PathBuf>,
 }
 
 #[cfg(test)]

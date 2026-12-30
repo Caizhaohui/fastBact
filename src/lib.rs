@@ -4,6 +4,7 @@
 pub mod cli;
 pub mod common;
 pub mod diag;
+pub mod engine_v2;
 pub mod graph;
 pub mod ingest;
 pub mod polish;
